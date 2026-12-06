@@ -1,0 +1,11 @@
+// A counter: the state is a number, keys change it, q quits.
+use zyth.tui
+
+tui.run(init: 0,
+    update: fn(n, m) {
+        return match m.key { "up" | "+" => n + 1, "down" | "-" => n - 1, "q" => tui.quit(), _ => n }
+    },
+    view: fn(n) {
+        return tui.panel(tui.text("Count: {n}\n\n+/- or arrows to change, q to quit", align: "center"), title: "Counter")
+    },
+)

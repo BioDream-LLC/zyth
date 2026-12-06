@@ -1,0 +1,155 @@
+// Frame times for items 47 and 56 (gfx-flow): a loop of 20 MB radar volumes drawn as a blended
+// composite while a new volume arrives (all at once, in blocks written directly, or streamed
+// through the uploader's ring), and wind particles with trails. Off screen; every frame ends
+// with a small read-back, so a frame's time includes the GPU finishing it.
+//
+//     zyth run packages/scene3d/examples/flow_bench.zyth            (1280 x 720, 256 x 256 x 80)
+//     zyth run packages/scene3d/examples/flow_bench.zyth -- small    (640 x 360, 128 x 128 x 40)
+// In a browser build: 640 x 360 with the full-size volumes, and no composite (A2).
+use zyth.gfx
+use zyth.time
+use scene3d.playback.{ScanLoop}
+use scene3d.wind.{WindField, Particles, Trails, ortho}
+
+let web = gfx.adapter() == Some("WebGPU (browser)")
+let small = web || args().contains("small")
+let (W, H) = if small { (640, 360) } else { (1280, 720) }
+let (NX, NZ) = if small && !web { (128, 40) } else { (256, 80) }
+let s = gfx.surface(width: W, height: H)
+let sync = gfx.buffer([0.0, 0.0, 0.0, 0.0])
+print("adapter", gfx.adapter(), "surface", W, "x", H)
+
+fn pct(xs: f64[], p: f64) -> f64 {
+    let v = xs.sorted()
+    return v[min(((v.len() as f64) * p) as i64, v.len() - 1)]
+}
+fn ms(x: f64) -> f64 = round(x * 100000.0) / 100.0
+fn summary(name: str, xs: f64[]) {
+    print("{name}: frames {xs.len()}, median {ms(pct(xs, 0.5))} ms, 95% {ms(pct(xs, 0.95))} ms, worst {ms(pct(xs, 1.0))} ms")
+}
+
+// a made-up storm volume: cells of up to 60 dBZ, `shift` moving them
+fn storm(nx: i64, nz: i64, shift: f64) -> any {
+    let g = tensor.arange(nx).to(f32) / (nx as f32)
+    let x = g.reshape(1, 1, nx)
+    let y = g.reshape(1, nx, 1)
+    let z = (tensor.arange(nz).to(f32) / (nz as f32)).reshape(nz, 1, 1)
+    var v = tensor.zeros(nz, nx, nx) + 0.0
+    for c in [[0.3, 0.4, 0.09], [0.6, 0.55, 0.12], [0.45, 0.7, 0.07]] {
+        let dx = x - (c[0] as f32 + shift as f32)
+        let dy = y - c[1] as f32
+        v = v + (((dx * dx + dy * dy) / (c[2] * c[2]) as f32 + z * z * 4.0) * -1.0).exp() * 60.0
+    }
+    return v
+}
+
+let vols = [storm(NX, NZ, 0.0), storm(NX, NZ, 0.03), storm(NX, NZ, 0.06), storm(NX, NZ, 0.09)]
+let bytes = NX * NX * NZ * 4
+print("volume", NX, "x", NX, "x", NZ, "r32f:", bytes, "bytes")
+var scans = ScanLoop.new(s, kind: "3d", width: NX, height: NX, depth: NZ, capacity: 4)
+for k in 0..3 {
+    scans.add(600.0 * (k as f64), vols[k])?
+}
+scans.timeline.set_speed(60.0)
+scans.timeline.play()
+
+// (a slice: cheap to draw, so the frame time shows what the uploads cost)
+fn frame(scans: ScanLoop, s: any, sync: any, z: f64 = 20.0) {
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> scans.draw(f, z: z) }
+    let _ = sync.read()
+}
+
+// warm up
+for _ in 0..10 {
+    scans.update(1.0 / 60.0)
+    frame(scans, s, sync)
+}
+
+// A. no uploads: a slice, and the composite (the highest value of each column)
+var steady: f64[] = []
+var comp: f64[] = []
+for _ in 0..60 {
+    let t0 = time.now()
+    scans.update(1.0 / 60.0)
+    frame(scans, s, sync)
+    steady.push(time.now() - t0)
+}
+for _ in 0..(if web { 0 } else { 20 }) {
+    let t0 = time.now()
+    scans.update(1.0 / 60.0)
+    frame(scans, s, sync, z: -1.0)
+    comp.push(time.now() - t0)
+}
+summary("A. a slice of the blended pair, no uploads", steady)
+if !web { summary("A2. the composite of the blended pair ({NZ} slices), no uploads", comp) }
+
+// B. a new volume written in one go (`scans.add`, one `t.write` of 20 MB)
+var oneshot: f64[] = []
+for k in 0..5 {
+    let t0 = time.now()
+    scans.add(1800.0 + 600.0 * (k as f64), vols[(k + 3) % 4])?
+    scans.update(1.0 / 60.0)
+    frame(scans, s, sync)
+    oneshot.push(time.now() - t0)
+}
+summary("B. frame with a whole volume written at once", oneshot)
+
+// C. the same volume in blocks of 2 MB a frame, written directly (`t.write(block, z:)`)
+let blk = max((2 << 20) / (NX * NX * 4), 1)
+var direct: f64[] = []
+for k in 0..3 {
+    let tex = scans.textures[0]
+    let v = vols[k]
+    var z = 0
+    while z < NZ {
+        let n = min(blk, NZ - z)
+        let t0 = time.now()
+        tex.write(v[z..z + n], z: z)
+        scans.update(1.0 / 60.0)
+        frame(scans, s, sync)
+        direct.push(time.now() - t0)
+        z += n
+    }
+}
+summary("C. frames writing 2 MB blocks directly ({blk} slices each)", direct)
+
+// D. streamed through the ring: 3 slots of 2 MB, one slot a frame
+let up = gfx.uploader(bytes: blk * NX * NX * 4, slots: 3)
+scans.stream(up)
+var streamed: f64[] = []
+var spent = 0
+for k in 0..3 {
+    scans.send(5000.0 + 600.0 * (k as f64), vols[k])?
+    while scans.pending() > 0 {
+        let t0 = time.now()
+        scans.update(1.0 / 60.0)
+        frame(scans, s, sync)
+        streamed.push(time.now() - t0)
+        spent += 1
+    }
+}
+summary("D. frames streaming through the uploader (2 MB slots x 3)", streamed)
+let st = up.stats()
+print("   uploads", st["uploads"], "bytes", st["bytes"], "refused (ring full)", st["refused"], "frames per volume", spent / 3)
+
+// E. wind particles with trails
+let n = 129
+let g = tensor.arange(n).to(f64) / 64.0 - 1.0
+let ys = g.reshape(n, 1) * tensor.ones(1, n).to(f64)
+let xs = tensor.ones(n, 1).to(f64) * g.reshape(1, n)
+let field = WindField.new(-ys + (xs * 3.0).sin() * 0.3, xs + (ys * 2.0).cos() * 0.3, scale: 0.3)
+let view = ortho(field.bounds)
+for count in if small { [16384, 65536] } else { [65536, 262144, 1048576] } {
+    var ps = Particles.new(field, count: count, life: 3.0)
+    var tr = Trails.new(s, fade: 0.95)
+    var times: f64[] = []
+    for i in 0..70 {
+        let t0 = time.now()
+        ps.step(1.0 / 60.0)
+        tr.update(ps, view)
+        s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> tr.draw(f) }
+        let _ = sync.read()
+        if i >= 10 { times.push(time.now() - t0) }
+    }
+    summary("E. {count} particles: step, fade, draw, lay over", times)
+}

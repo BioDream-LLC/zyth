@@ -1,0 +1,96 @@
+// scene3d globe example (STATUS items 36, 38, 45, 53, 54): a globe of map tiles with level of
+// detail, a made-up mountain as terrain, a GeoJSON warning area, a flight route and an airport,
+// and a smooth change to a flat map.
+//
+//   zyth run examples/map_globe.zyth                     made-up tiles (no network)
+//   zyth run examples/map_globe.zyth --url TEMPLATE      real imagery, e.g. "https://.../{z}/{x}/{y}.png"
+//                                                    (fetched in the background, kept in tiles/)
+//   zyth run examples/map_globe.zyth --png out.png       one view drawn off screen (--map: as a flat map)
+//
+// Mouse: drag to move, right-drag to turn and tilt, wheel for height. Keys: m globe/map,
+// p next projection (Web Mercator, Lambert conformal conic, polar stereographic, plate carree).
+use zyth.gfx
+use geo.{distance}
+use geo.tiles.{row_lat}
+use geo.geojson.{parse}
+use geo.proj.{web_mercator, plate_carree, lambert_conformal, polar_stereographic}
+use scene3d.globe.{Globe, GlobeControl, made_tiles, elevation, terrain_rgb}
+use scene3d.tilenet.{url_tiles}
+use scene3d.vector.{VectorLayer, rules}
+
+// made-up imagery: a checkerboard whose colour says the zoom
+fn tile(z: i64, x: i64, y: i64) -> any {
+    let c = [0.15 + 0.035 * (z as f32), if (x + y) % 2 == 0 { 0.55 } else { 0.4 }, 0.3]
+    return tensor.stack([tensor.ones(256, 256) * c[0], tensor.ones(256, 256) * c[1], tensor.ones(256, 256) * c[2]], axis: 2)
+}
+
+// a mountain 4000 m high (Gaussian, sigma 5 km) at 46 N 7 E, as Terrain-RGB tiles
+fn mountain(z: i64, x: i64, y: i64) -> any {
+    let n = (1 << z) as f32
+    let i = (tensor.arange(256).to(f32) + 0.5) / 256.0
+    let lon = (i + (x as f32)) / n * 360.0 - 180.0
+    var rows: f64[] = []
+    for r in 0..256 { rows.push(row_lat((y as f64) + ((r as f64) + 0.5) / 256.0, z)) }
+    let dx = (lon - 7.0) * 77330.0
+    let dy = (tensor.from(rows) - 46.0) * 111150.0
+    let d2 = dy.reshape(256, 1) ** 2.0 + dx.reshape(1, 256) ** 2.0
+    return terrain_rgb((d2 / (-2.0 * 5000.0 * 5000.0)).exp() * 4000.0)
+}
+
+let a = args()
+let opt = |name: str| -> ?str {
+    for i in 0..a.len() {
+        if a[i] == name && i + 1 < a.len() { return Some(a[i + 1]) }
+    }
+    return None
+}
+let png = opt("--png")
+let imagery = match opt("--url") {
+    Some(u) => url_tiles(u, cache: "tiles"),
+    None => made_tiles(tile),
+}
+let s = if png != None { gfx.surface(width: 640, height: 400) } else { gfx.window(title: "globe", width: 1280, height: 800) }
+var globe = Globe.new(s, imagery, terrain: Some(elevation(made_tiles(mountain, max_zoom: 12))))
+globe.shading = 1.0
+globe.light = [0.7, -0.6, 0.4]
+
+let areas = parse(r"""{"type": "FeatureCollection", "features": [
+ {"type": "Feature", "properties": {"kind": "warning"}, "geometry": {"type": "Polygon", "coordinates": [[[4, 44], [10, 44], [10, 48], [4, 48], [4, 44]]]}},
+ {"type": "Feature", "properties": {"kind": "route"}, "geometry": {"type": "LineString", "coordinates": [[2.55, 49.01], [8.56, 47.45], [12.25, 41.8]]}},
+ {"type": "Feature", "properties": {"kind": "airport"}, "geometry": {"type": "MultiPoint", "coordinates": [[2.55, 49.01], [8.56, 47.45], [12.25, 41.8]]}}
+]}""").unwrap()
+var vec = VectorLayer.new(s)
+vec.add(areas, globe, rules([
+    { where: { kind: "warning" }, fill: [1.0, 0.3, 0.1, 0.3], stroke: [1.0, 0.3, 0.1, 1.0] },
+    { where: { kind: "route" }, stroke: [0.2, 1.0, 1.0, 1.0] },
+    { point: [1.0, 1.0, 0.2, 1.0], radius: 8000.0 },
+]))
+print("Paris to Zurich along the great circle: {distance(49.01, 2.55, 47.45, 8.56) / 1000.0:.1f} km")
+
+let projections = [web_mercator(), lambert_conformal(40.0, 50.0, 46.0, 7.0), polar_stereographic(lon0: 7.0), plate_carree()]
+var which = 0
+var to_map = a.contains("--map")
+var control = GlobeControl { lat: 44.5, lon: 7.0, alt: 600000.0, pitch: -50.0 }
+let frames = s.run(frames: if png != None { 400 } else { 1000000000 }, clear: [0.02, 0.02, 0.05, 1.0]) { f ->
+    control.handle(f.events)
+    for e in f.events {
+        if e["kind"] == "key_down" && e["key"] == "m" { to_map = !to_map }
+        if e["kind"] == "key_down" && e["key"] == "p" {
+            which = (which + 1) % projections.len()
+            globe.set_projection(projections[which])
+        }
+    }
+    // the change between globe and map takes about a second
+    globe.morph = (globe.morph + if to_map { 0.02 } else { -0.02 }).clamp(0.0, 1.0)
+    let cam = control.camera_on(globe)
+    globe.update(cam, f.width, f.height)
+    globe.draw(f, cam)
+    vec.draw(f, cam, globe)
+}
+match png {
+    Some(p) => {
+        s.save(p)
+        print("saved {p}: {globe.stats.tiles} tiles, zoom {globe.stats.min_zoom}-{globe.stats.max_zoom}")
+    }
+    None => print("{frames} frames")
+}

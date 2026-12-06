@@ -1,0 +1,41 @@
+// zyth.term's rich output: Markdown (also streamed), highlighted code, pretty printing,
+// trees, tables, diffs and pictures. Run it in a terminal for colour, or pipe it for plain text.
+use zyth.term
+
+struct Point { x: f64, y: f64, name: str }
+
+let answer = r"""# Rich output
+
+Markdown is drawn with **bold**, *italic*, `code` and [links](https://zyth.io).
+
+- lists, nested
+  - [x] and task lists
+1. numbered
+
+```zyth
+fn twice(x: i64) -> i64 = x * 2
+```
+
+| tool | what |
+|:-----|:-----|
+| show | values |
+| diff | changes |
+"""
+
+print(term.markdown(answer))
+
+// a streamed answer: finished blocks print once, the last one is redrawn as text arrives
+let m = term.markdown_stream()
+for piece in ["## Stre", "amed\n\nWords arrive ", "a few at a time.\n\n", "- one\n- two\n"] {
+    m.feed(piece)
+}
+m.end()
+
+print(term.highlight("let n = 3  // three\nprint(\"n = {{n}}\")", lang: "zyth", line_numbers: true))
+print(term.show(Point { x: 1.0, y: 2.5, name: "p" }))
+print(term.show(tensor.from([[1.0, 2.0], [3.0, 4.0]])))
+print(term.tree({"src": {"main.zyth": None, "util.zyth": None}, "README.md": None}, label: "project"))
+print(term.table([["show", "values"], ["tree", "nested data"]], headers: ["call", "draws"]))
+print(term.diff("one\ntwo\nthree\n", "one\n2\nthree\n"))
+let info = term.image(tensor.ones(8, 16, 3) * 0.5, width: 16)
+print("drawn with {info["protocol"]}")

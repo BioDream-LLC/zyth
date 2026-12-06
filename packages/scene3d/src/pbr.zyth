@@ -1,0 +1,1335 @@
+//! Physically based materials, sunlight with cascaded shadows and lighting from an
+//! environment (STATUS items 50 and 51).
+//!
+//!     use scene3d.pbr.{Renderer, Camera, Environment, material, geometry_of}
+//!     let hdr = gfx.surface(width: 800, height: 600, format: "rgba16f")
+//!     var r = Renderer.new(hdr, shadows: true)
+//!     r.sun([0.3, 1.0, 0.2], intensity: 3.0)
+//!     r.environment(Environment.from_sky(r, [0.3, 1.0, 0.2]))
+//!     let ball = r.add(geometry_of(sphere()), material(base_color: [0.9, 0.1, 0.1, 1.0], metallic: 0.0, roughness: 0.4))
+//!     let cam = Camera { eye: [0.0, 2.0, 5.0], target: [0.0, 0.0, 0.0], aspect: 800.0 / 600.0 }
+//!     r.prepare(cam)                 // the shadow maps for this camera
+//!     hdr.frame { f -> r.draw(f) }   // then tone map with scene3d.post
+//!
+//! Materials are glTF's metal/roughness model and its BRDF (glTF 2.0 appendix B): base colour,
+//! metalness and roughness (factors times textures: blue is metal, green roughness), normal
+//! maps (with the geometry's tangents: the file's, or MikkTSpace's made by scene3d.model; a
+//! frame made from the screen-space derivatives when it has none), occlusion, emission, alpha
+//! (opaque, mask with a cut-off, blend) and two-sided surfaces, each texture with its own
+//! sampler and texture transform. Light comes from a sun (a directional light with cascaded
+//! shadows, blended at the cascades' borders, alpha-masked casters cutting their shadows, and a
+//! planet's shadow with `planet(center, radius)`), up to 8 punctual lights (KHR_lights_punctual,
+//! without shadows) and from an environment: an irradiance map for the diffuse part and a prefiltered map for the specular
+//! part (split sum, with a BRDF lookup table), made on the GPU from an equirectangular image,
+//! a uniform colour or scene3d.sky's atmosphere.
+//!
+//! Without mip levels (they come with item 40), the prefiltered levels are bands of one
+//! `rgba16f` surface, and the source image is filtered down through five smaller surfaces.
+//! Colours out are linear HDR: draw on an `rgba16f` surface and tone map (scene3d.post), or give
+//! `exposure:` to tone map here for an sRGB surface.
+
+use zyth.gfx
+use scene3d.{mul, perspective, look_at, identity, Mesh}
+use scene3d.mat.{invert, normal_matrix, unit3, sub3, add3, scale3, length3, transform_point, mul_vec, ortho, dot3}
+use scene3d.shadows.{fit, Cascade}
+use scene3d.sky.{ATMOSPHERE_WGSL, multiple_scattering}
+
+// ------------------------------------------------------------------ the camera
+
+/// A perspective camera. `jitter` moves the image by a fraction of a pixel (for TAA).
+pub struct Camera {
+    eye: f64[],
+    target: f64[],
+    up: f64[] = [0.0, 1.0, 0.0],
+    /// vertical field of view in radians
+    fov: f64 = 0.9,
+    aspect: f64 = 1.0,
+    near: f64 = 0.1,
+    far: f64 = 1000.0,
+    /// [x, y] in pixels, and the image size they are measured in
+    jitter: f64[] = [0.0, 0.0],
+    width: f64 = 1.0,
+    height: f64 = 1.0,
+    /// an orthographic camera: half the view's width and height ([xmag, ymag], glTF's);
+    /// empty: perspective
+    ortho: f64[] = [],
+}
+
+impl Camera {
+    pub fn view(self) -> f64[] = look_at(self.eye, self.target, self.up)
+
+    pub fn proj(self) -> f64[] {
+        var p = if self.ortho.len() == 2 { ortho(-self.ortho[0], self.ortho[0], -self.ortho[1], self.ortho[1], self.near, self.far) } else { perspective(self.fov, self.aspect, self.near, self.far) }
+        // (a shift in clip space of 2 / size per pixel, times w)
+        p[8] = p[8] - 2.0 * self.jitter[0] / self.width
+        p[9] = p[9] - 2.0 * self.jitter[1] / self.height
+        return p
+    }
+
+    pub fn view_proj(self) -> f64[] = mul(self.proj(), self.view())
+
+    /// The same camera without jitter.
+    pub fn steady(self) -> Camera {
+        var c = self
+        c.jitter = [0.0, 0.0]
+        return c
+    }
+}
+
+// ------------------------------------------------------------------ geometry and materials
+
+/// Vertices on the GPU: position, normal, two texture coordinate sets, tangent, colour,
+/// joints and weights (26 numbers a vertex), and the triangles' corners.
+pub struct Geometry {
+    vertices: any,
+    indices: any,
+    count: i64,
+    has_tangents: bool = false,
+    has_colors: bool = false,
+    skinned: bool = false,
+    min: f64[] = [0.0, 0.0, 0.0],
+    max: f64[] = [0.0, 0.0, 0.0],
+}
+
+/// Geometry from flat lists (as a glTF primitive holds them); only `positions` and `indices`
+/// are needed (normals then point up). `min` and `max`, the box around the positions, are
+/// found when not given.
+pub fn geometry(positions: f64[], indices: i64[], normals: f64[] = [], uvs: f64[] = [], uvs1: f64[] = [], tangents: f64[] = [], colors: f64[] = [], joints: f64[] = [], weights: f64[] = [], min: f64[] = [], max: f64[] = []) -> Geometry {
+    let n = positions.len() / 3
+    var lo = min
+    var hi = max
+    if lo.len() != 3 || hi.len() != 3 {
+        lo = [1e300, 1e300, 1e300]
+        hi = [-1e300, -1e300, -1e300]
+        var k = 0
+        while k + 2 < positions.len() {
+            for c in 0..3 {
+                lo[c] = lo[c].min(positions[k + c])
+                hi[c] = hi[c].max(positions[k + c])
+            }
+            k += 3
+        }
+    }
+    // (interleaved in Rust: position, normal, uv0, uv1, tangent, colour, joints, weights)
+    let d = gfx.interleave([[positions, 3, [0.0, 0.0, 0.0]], [normals, 3, [0.0, 1.0, 0.0]], [uvs, 2, [0.0, 0.0]], [uvs1, 2, [0.0, 0.0]],
+        [tangents, 4, [1.0, 0.0, 0.0, 1.0]], [colors, 4, [1.0, 1.0, 1.0, 1.0]], [joints, 4, [0.0, 0.0, 0.0, 0.0]], [weights, 4, [0.0, 0.0, 0.0, 0.0]]], n)
+    return Geometry { vertices: gfx.buffer(d), indices: gfx.buffer(indices, type: "u32"), count: indices.len(), has_tangents: tangents.len() > 0, has_colors: colors.len() > 0, skinned: joints.len() > 0, min: lo, max: hi }
+}
+
+/// Geometry of a scene3d mesh (`cube()`, `sphere()`, `plane()`).
+pub fn geometry_of(m: Mesh) -> Geometry {
+    var p: f64[] = []
+    var n: f64[] = []
+    var ix: i64[] = []
+    for i in 0..m.count {
+        for c in 0..3 {
+            p.push(m.data[i * 6 + c])
+            n.push(m.data[i * 6 + 3 + c])
+        }
+    }
+    // (some meshes of lib.zyth wind their triangles clockwise seen from outside: each
+    // triangle is turned so it winds anticlockwise about its normals, WebGPU's front)
+    var t = 0
+    while t + 2 < m.count {
+        let a = [p[t * 3], p[t * 3 + 1], p[t * 3 + 2]]
+        let u = sub3([p[t * 3 + 3], p[t * 3 + 4], p[t * 3 + 5]], a)
+        let v = sub3([p[t * 3 + 6], p[t * 3 + 7], p[t * 3 + 8]], a)
+        let fc = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+        let nn = [n[t * 3] + n[t * 3 + 3] + n[t * 3 + 6], n[t * 3 + 1] + n[t * 3 + 4] + n[t * 3 + 7], n[t * 3 + 2] + n[t * 3 + 5] + n[t * 3 + 8]]
+        if fc[0] * nn[0] + fc[1] * nn[1] + fc[2] * nn[2] < 0.0 {
+            ix.push(t)
+            ix.push(t + 2)
+            ix.push(t + 1)
+        } else {
+            ix.push(t)
+            ix.push(t + 1)
+            ix.push(t + 2)
+        }
+        t += 3
+    }
+    return geometry(p, ix, normals: n)
+}
+
+/// A material on the GPU: glTF's factors and textures (None: not used).
+pub struct Material {
+    base_color: f64[] = [1.0, 1.0, 1.0, 1.0],
+    metallic: f64 = 1.0,
+    roughness: f64 = 1.0,
+    emissive: f64[] = [0.0, 0.0, 0.0],
+    normal_scale: f64 = 1.0,
+    occlusion_strength: f64 = 1.0,
+    /// "OPAQUE", "MASK" or "BLEND"
+    alpha_mode: str = "OPAQUE",
+    alpha_cutoff: f64 = 0.5,
+    double_sided: bool = false,
+    unlit: bool = false,
+    base_texture: any = None,
+    metal_rough_texture: any = None,
+    normal_texture: any = None,
+    occlusion_texture: any = None,
+    emissive_texture: any = None,
+    /// the texture coordinate set (0 or 1) of each texture: base, metal/rough, normal, occlusion, emissive
+    uv_sets: i64[] = [0, 0, 0, 0, 0],
+    /// one sampler for all five textures (None: the renderer's linear, repeating one), or one
+    /// per texture in `samplers` (base, metal/rough, normal, occlusion, emissive; None entries
+    /// fall back to `sampler`)
+    sampler: any = None,
+    samplers: any[] = [],
+    /// a texture transform per texture (KHR_texture_transform): the two rows of a 2 x 3 matrix
+    /// (uv' = M * [u, v, 1]); empty: none
+    uv_transforms: f64[][] = [],
+}
+
+/// A material with glTF's defaults except where given.
+pub fn material(base_color: f64[] = [1.0, 1.0, 1.0, 1.0], metallic: f64 = 0.0, roughness: f64 = 0.5, emissive: f64[] = [0.0, 0.0, 0.0], double_sided: bool = false) -> Material =
+    Material { base_color: base_color, metallic: metallic, roughness: roughness, emissive: emissive, double_sided: double_sided }
+
+// ------------------------------------------------------------------ shaders
+
+const COMMON_WGSL: str = r"""
+struct F {
+    vp: mat4x4f,
+    cam: vec4f,
+    sun_dir: vec4f,
+    sun_color: vec4f,
+    // intensity, prefiltered levels, debug view (1: cascades), exposure (0: HDR out)
+    env: vec4f,
+    // cascades, map size, normal offset (texels), depth bias
+    shadow: vec4f,
+    splits: vec4f,
+    texels: vec4f,
+    view_row: vec4f,
+    light_vp: array<mat4x4f, 4>,
+    // the planet whose shadow falls on the scene: centre, radius (0: none)
+    planet: vec4f,
+    // the sun's angular radius (radians), the part of each cascade blended into the next,
+    // the number of punctual lights, 1 when alpha-masked casters cut their shadows
+    more: vec4f,
+    lights: array<PLight, 8>,
+}
+// a punctual light (KHR_lights_punctual): position and kind (1 point, 2 spot, 3 directional),
+// the direction it shines and its range (0: none), colour times intensity, spot cone scale and offset
+struct PLight { pos: vec4f, dir: vec4f, color: vec4f, cone: vec4f }
+struct O {
+    model: mat4x4f,
+    normal: mat4x4f,
+    base: vec4f,
+    // emissive rgb, unlit
+    emissive: vec4f,
+    // metallic, roughness, normal scale, occlusion strength
+    mr: vec4f,
+    // alpha mode (0 opaque, 1 mask, 2 blend), cut-off, skinned, double sided
+    alpha: vec4f,
+    // normal map, tangents given, vertex colours, mask colour (outlines)
+    maps: vec4f,
+    // texture coordinate set of base, metal/rough, normal, occlusion
+    uvs: vec4f,
+    // of emissive; 3 spare
+    uvs2: vec4f,
+    // texture transforms: two rows of a 2 x 3 matrix for each of the five textures
+    uvm: array<vec4f, 10>,
+    // the model matrix of the frame before (motion vectors)
+    prev_model: mat4x4f,
+}
+struct J { m: array<mat4x4f, 64> }
+struct VIn {
+    @location(0) p: vec3f,
+    @location(1) n: vec3f,
+    @location(2) uv0: vec2f,
+    @location(3) uv1: vec2f,
+    @location(4) t: vec4f,
+    @location(5) c: vec4f,
+    @location(6) j: vec4f,
+    @location(7) w: vec4f,
+}
+fn skin_matrix(skinned: f32, j: vec4f, w: vec4f) -> mat4x4f {
+    if (skinned < 0.5) { return mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0); }
+    return joints.m[u32(j.x)] * w.x + joints.m[u32(j.y)] * w.y + joints.m[u32(j.z)] * w.z + joints.m[u32(j.w)] * w.w;
+}
+"""
+
+const PBR_WGSL: str = r"""
+@group(0) @binding(0) var<uniform> f: F;
+@group(0) @binding(1) var<uniform> o: O;
+@group(0) @binding(2) var<uniform> joints: J;
+@group(0) @binding(3) var base_tex: texture_2d<f32>;
+@group(0) @binding(4) var mr_tex: texture_2d<f32>;
+@group(0) @binding(5) var normal_tex: texture_2d<f32>;
+@group(0) @binding(6) var occ_tex: texture_2d<f32>;
+@group(0) @binding(7) var emis_tex: texture_2d<f32>;
+@group(0) @binding(8) var smp: sampler;
+@group(0) @binding(9) var sm0: texture_depth_2d;
+@group(0) @binding(10) var sm1: texture_depth_2d;
+@group(0) @binding(11) var sm2: texture_depth_2d;
+@group(0) @binding(12) var sm3: texture_depth_2d;
+@group(0) @binding(13) var cmp: sampler_comparison;
+@group(0) @binding(14) var irr_tex: texture_2d<f32>;
+@group(0) @binding(15) var spec_tex: texture_2d<f32>;
+@group(0) @binding(16) var lut_tex: texture_2d<f32>;
+@group(0) @binding(17) var esmp: sampler;
+@group(0) @binding(18) var csmp: sampler;
+// each texture's own sampler (binding 8 is the base colour's)
+@group(0) @binding(19) var smp_mr: sampler;
+@group(0) @binding(20) var smp_n: sampler;
+@group(0) @binding(21) var smp_o: sampler;
+@group(0) @binding(22) var smp_e: sampler;
+
+struct V {
+    @builtin(position) pos: vec4f,
+    @location(0) wp: vec3f,
+    @location(1) n: vec3f,
+    @location(2) uv0: vec2f,
+    @location(3) uv1: vec2f,
+    @location(4) t: vec4f,
+    @location(5) c: vec4f,
+}
+@vertex fn vs(i: VIn) -> V {
+    let s = skin_matrix(o.alpha.z, i.j, i.w);
+    let wp = o.model * s * vec4f(i.p, 1.0);
+    var v: V;
+    v.pos = f.vp * wp;
+    v.wp = wp.xyz;
+    v.n = (o.normal * s * vec4f(i.n, 0.0)).xyz;
+    v.t = vec4f((o.model * s * vec4f(i.t.xyz, 0.0)).xyz, i.t.w);
+    v.uv0 = i.uv0;
+    v.uv1 = i.uv1;
+    v.c = i.c;
+    return v;
+}
+
+const PI = 3.14159265;
+fn pick_uv(which: f32, v: V) -> vec2f { return select(v.uv0, v.uv1, which > 0.5); }
+// texture k's coordinates: its set, then its transform (KHR_texture_transform)
+fn tuv(k: i32, which: f32, v: V) -> vec2f {
+    let uv = pick_uv(which, v);
+    let r0 = o.uvm[k * 2];
+    let r1 = o.uvm[k * 2 + 1];
+    return vec2f(dot(r0.xy, uv) + r0.z, dot(r1.xy, uv) + r1.z);
+}
+fn equirect(d: vec3f) -> vec2f { return vec2f(atan2(d.z, d.x) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI); }
+fn spec_band(uv: vec2f, level: f32) -> vec3f {
+    let n = f.env.y;
+    let h = 0.5 / f32(textureDimensions(spec_tex).y);
+    let y = (level + clamp(uv.y, h * n, 1.0 - h * n)) / n;
+    return textureSampleLevel(spec_tex, esmp, vec2f(uv.x, y), 0.0).rgb;
+}
+fn specular_env(r: vec3f, rough: f32) -> vec3f {
+    let lv = clamp(rough, 0.0, 1.0) * (f.env.y - 1.0);
+    let l0 = floor(lv);
+    let l1 = min(l0 + 1.0, f.env.y - 1.0);
+    let uv = equirect(r);
+    return mix(spec_band(uv, l0), spec_band(uv, l1), lv - l0);
+}
+fn shadow_tap(c: i32, uv: vec2f, d: f32) -> f32 {
+    if (c == 0) { return textureSampleCompareLevel(sm0, cmp, uv, d); }
+    if (c == 1) { return textureSampleCompareLevel(sm1, cmp, uv, d); }
+    if (c == 2) { return textureSampleCompareLevel(sm2, cmp, uv, d); }
+    return textureSampleCompareLevel(sm3, cmp, uv, d);
+}
+fn cascade_of(wp: vec3f) -> i32 {
+    let depth = -dot(f.view_row, vec4f(wp, 1.0));
+    var c = 0;
+    for (var k = 0; k < 3; k++) {
+        if (depth > f.splits[k]) { c = k + 1; }
+    }
+    return c;
+}
+// the shadow of cascade c at a point (1: lit), 3 x 3 filtered
+fn cascade_shadow(c: i32, wp: vec3f, n: vec3f) -> f32 {
+    let l = normalize(f.sun_dir.xyz);
+    // (moved along the normal, more where the light grazes the surface: no acne)
+    let slope = 1.0 - max(dot(n, l), 0.0);
+    let p = wp + n * f.texels[c] * f.shadow.z * (0.5 + slope);
+    let lp = f.light_vp[c] * vec4f(p, 1.0);
+    let uv = vec2f(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || lp.z > 1.0) { return 1.0; }
+    let d = lp.z - f.shadow.w;
+    let step = 1.0 / f.shadow.y;
+    var s = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            s += shadow_tap(c, uv + vec2f(f32(x), f32(y)) * step, d);
+        }
+    }
+    return s / 9.0;
+}
+// the shadow maps' shadow; near the far end of a cascade it is blended into the next one
+// (the last `f.more.y` of the slice), so no seam shows where one cascade ends
+fn sun_shadow(wp: vec3f, n: vec3f) -> f32 {
+    let count = i32(f.shadow.x);
+    if (count == 0) { return 1.0; }
+    let c = cascade_of(wp);
+    if (c >= count) { return 1.0; }
+    let s0 = cascade_shadow(c, wp, n);
+    let depth = -dot(f.view_row, vec4f(wp, 1.0));
+    let start = select(0.0, f.splits[max(c - 1, 0)], c > 0);
+    let band = (f.splits[c] - start) * f.more.y;
+    let t = clamp((depth - (f.splits[c] - band)) / max(band, 1e-6), 0.0, 1.0);
+    if (t <= 0.0 || band <= 0.0) { return s0; }
+    // (beyond the last cascade there is no shadow: fade out)
+    let s1 = select(1.0, cascade_shadow(min(c + 1, 3), wp, n), c + 1 < count);
+    return mix(s0, s1, t);
+}
+// the planet's own shadow (the night side, and the penumbra at the terminator): how much of
+// the sun's disc is seen past the planet's limb from wp
+fn planet_shadow(wp: vec3f) -> f32 {
+    let r = f.planet.w;
+    if (r <= 0.0) { return 1.0; }
+    let l = normalize(f.sun_dir.xyz);
+    let to_c = f.planet.xyz - wp;
+    let dist = length(to_c);
+    if (dist <= r) { return 0.0; }
+    let limb = asin(clamp(r / dist, 0.0, 1.0));
+    let apart = acos(clamp(dot(to_c / dist, l), -1.0, 1.0));
+    let sun = max(f.more.x, 1e-5);
+    // (the overlap of two discs, approximated by a smooth step across the sun's width)
+    return smoothstep(limb - sun, limb + sun, apart);
+}
+// glTF 2.0 appendix B: Fresnel (Schlick), GGX distribution, Smith visibility (height-correlated)
+fn d_ggx(nh: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let k = nh * nh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * k * k);
+}
+fn v_smith(nl: f32, nv: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
+    let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
+    let s = gv + gl;
+    return select(0.0, 0.5 / s, s > 0.0);
+}
+// light arriving from direction l: glTF's BRDF times n.l
+fn direct(n: vec3f, vdir: vec3f, l: vec3f, c_diff: vec3f, f0: vec3f, a: f32, nv: f32) -> vec3f {
+    let nl = dot(n, l);
+    let h = normalize(l + vdir);
+    let vh = clamp(dot(vdir, h), 0.0, 1.0);
+    let fr = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+    let spec = fr * d_ggx(clamp(dot(n, h), 0.0, 1.0), a) * v_smith(nl, nv, a);
+    let diff = (1.0 - fr) * c_diff / PI;
+    return (diff + spec) * nl;
+}
+fn tone(c: vec3f) -> vec3f {
+    if (f.env.w <= 0.0) { return c; }
+    // Khronos PBR Neutral
+    let x = c * f.env.w;
+    let start = 0.8 - 0.04;
+    let lo = min(x.r, min(x.g, x.b));
+    let off = select(0.04, lo - 6.25 * lo * lo, lo < 0.08);
+    let y = x - off;
+    let peak = max(y.r, max(y.g, y.b));
+    if (peak < start) { return y; }
+    let d = 1.0 - start;
+    let np = 1.0 - d * d / (peak + d - start);
+    let g = 1.0 - 1.0 / (0.15 * (peak - np) + 1.0);
+    return mix(y * (np / peak), vec3f(np), g);
+}
+
+@fragment fn fs(v: V, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    // (every texture is read here, in uniform control flow; materials without one have white)
+    let base_s = textureSample(base_tex, smp, tuv(0, o.uvs.x, v));
+    let mr_s = textureSample(mr_tex, smp_mr, tuv(1, o.uvs.y, v));
+    let nuv = tuv(2, o.uvs.z, v);
+    let nrm_s = textureSample(normal_tex, smp_n, nuv);
+    let occ_s = textureSample(occ_tex, smp_o, tuv(3, o.uvs.w, v));
+    let emi_s = textureSample(emis_tex, smp_e, tuv(4, o.uvs2.x, v));
+    let dpx = dpdx(v.wp);
+    let dpy = dpdy(v.wp);
+    let dux = dpdx(nuv);
+    let duy = dpdy(nuv);
+    var base = o.base * base_s * select(vec4f(1.0), v.c, o.maps.z > 0.5);
+    if (o.alpha.x > 0.5 && o.alpha.x < 1.5 && base.a < o.alpha.y) { discard; }
+    let alpha = select(1.0, base.a, o.alpha.x > 1.5);
+    if (f.env.z > 0.5) {
+        // debug: which cascade covers the pixel
+        var cc = array(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0), vec3f(1.0, 1.0, 0.0), vec3f(0.0));
+        return vec4f(cc[min(cascade_of(v.wp), 4)], 1.0);
+    }
+    if (o.emissive.w > 0.5) { return vec4f(tone(base.rgb), alpha); }
+    let metal = clamp(o.mr.x * mr_s.b, 0.0, 1.0);
+    let rough = clamp(o.mr.y * mr_s.g, 0.03, 1.0);
+    var n = normalize(v.n);
+    if (!front && o.alpha.w > 0.5) { n = -n; }
+    if (o.maps.x > 0.5) {
+        var t: vec3f;
+        var b: vec3f;
+        if (o.maps.y > 0.5) {
+            t = normalize(v.t.xyz - n * dot(n, v.t.xyz));
+            b = cross(n, t) * v.t.w;
+        } else {
+            // a frame from the derivatives of position and texture coordinates
+            let r1 = cross(dpy, n);
+            let r2 = cross(n, dpx);
+            let tt = r1 * dux.x + r2 * duy.x;
+            let bb = r1 * dux.y + r2 * duy.y;
+            // (the tangent negated: the frame's y runs down the screen, the other way from the
+            // formula's; the bitangent twice, as glTF's v also runs down)
+            let s = inverseSqrt(max(max(dot(tt, tt), dot(bb, bb)), 1e-20));
+            t = -tt * s;
+            b = bb * s;
+        }
+        if (!front && o.alpha.w > 0.5) { t = -t; b = -b; }
+        let m = (nrm_s.xyz * 2.0 - 1.0) * vec3f(o.mr.z, o.mr.z, 1.0);
+        n = normalize(t * m.x + b * m.y + n * m.z);
+    }
+    let vdir = normalize(f.cam.xyz - v.wp);
+    let nv = clamp(dot(n, vdir), 1e-4, 1.0);
+    let c_diff = mix(base.rgb, vec3f(0.0), metal);
+    let f0 = mix(vec3f(0.04), base.rgb, metal);
+    let a = rough * rough;
+    var color = vec3f(0.0);
+    // the sun (with the shadow maps' shadow and the planet's)
+    let l = normalize(f.sun_dir.xyz);
+    if (dot(n, l) > 0.0 && f.sun_dir.w > 0.0) {
+        color += direct(n, vdir, l, c_diff, f0, a, nv) * f.sun_color.rgb * sun_shadow(v.wp, normalize(v.n)) * planet_shadow(v.wp);
+    }
+    // punctual lights (KHR_lights_punctual): no shadows
+    for (var i = 0; i < i32(f.more.z); i++) {
+        let pl = f.lights[i];
+        var ld = -pl.dir.xyz;
+        var att = 1.0;
+        if (pl.pos.w < 2.5) {
+            let to_l = pl.pos.xyz - v.wp;
+            let d2 = max(dot(to_l, to_l), 1e-8);
+            ld = to_l * inverseSqrt(d2);
+            // the inverse square law, windowed to zero at the range (the extension's formula)
+            att = 1.0 / d2;
+            if (pl.dir.w > 0.0) {
+                let q = d2 / (pl.dir.w * pl.dir.w);
+                att *= clamp(1.0 - q * q, 0.0, 1.0);
+            }
+            if (pl.pos.w > 1.5) {
+                let t = clamp(dot(pl.dir.xyz, -ld) * pl.cone.x + pl.cone.y, 0.0, 1.0);
+                att *= t * t;
+            }
+        }
+        if (dot(n, ld) > 0.0 && att > 0.0) {
+            color += direct(n, vdir, ld, c_diff, f0, a, nv) * pl.color.rgb * att;
+        }
+    }
+    // the environment
+    // (u wraps round; v is kept off the poles' edge, where repeat would mix in the other pole)
+    let eu = equirect(n);
+    let ih = 0.5 / f32(textureDimensions(irr_tex).y);
+    let irr = textureSampleLevel(irr_tex, esmp, vec2f(eu.x, clamp(eu.y, ih, 1.0 - ih)), 0.0).rgb;
+    let r = reflect(-vdir, n);
+    let pre = specular_env(r, rough);
+    let ab = textureSampleLevel(lut_tex, csmp, vec2f(nv, rough), 0.0).rg;
+    let fr_r = f0 + (max(vec3f(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
+    let occ = 1.0 + o.mr.w * (occ_s.r - 1.0);
+    color += (c_diff * irr + pre * (fr_r * ab.x + ab.y)) * occ * f.env.x;
+    color += o.emissive.rgb * emi_s.rgb;
+    return vec4f(tone(color), alpha);
+}
+
+// the objects' mask (outlines): the mask colour of each, depth tested against everything
+@fragment fn fs_mask(v: V) -> @location(0) vec4f {
+    return vec4f(o.maps.w, o.maps.w, o.maps.w, 1.0);
+}
+"""
+
+const DEPTH_WGSL: str = r"""
+struct S { vp: mat4x4f }
+@group(0) @binding(0) var<uniform> s: S;
+@group(0) @binding(1) var<uniform> o: O;
+@group(0) @binding(2) var<uniform> joints: J;
+@vertex fn vs(i: VIn) -> @builtin(position) vec4f {
+    return s.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
+}
+"""
+
+// depth of alpha-masked surfaces (glTF's MASK): the base colour's alpha cuts holes, in shadow
+// maps and in the depth TAA reprojects with
+const DEPTH_MASK_WGSL: str = r"""
+struct S { vp: mat4x4f }
+@group(0) @binding(0) var<uniform> s: S;
+@group(0) @binding(1) var<uniform> o: O;
+@group(0) @binding(2) var<uniform> joints: J;
+@group(0) @binding(3) var base_tex: texture_2d<f32>;
+@group(0) @binding(4) var smp: sampler;
+struct DV { @builtin(position) pos: vec4f, @location(0) uv0: vec2f, @location(1) uv1: vec2f, @location(2) c: vec4f }
+@vertex fn vs_mask(i: VIn) -> DV {
+    var v: DV;
+    v.pos = s.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
+    v.uv0 = i.uv0;
+    v.uv1 = i.uv1;
+    v.c = i.c;
+    return v;
+}
+@fragment fn fs_cut(v: DV) {
+    let uv = select(v.uv0, v.uv1, o.uvs.x > 0.5);
+    let r0 = o.uvm[0];
+    let r1 = o.uvm[1];
+    let t = vec2f(dot(r0.xy, uv) + r0.z, dot(r1.xy, uv) + r1.z);
+    let a = o.base.a * textureSample(base_tex, smp, t).a * select(1.0, v.c.a, o.maps.z > 0.5);
+    if (a < o.alpha.y) { discard; }
+}
+"""
+
+// motion vectors for TAA: where each pixel's surface was in the frame before (its model
+// matrix and joints then, and the camera then), as a change of texture coordinates
+const MOTION_WGSL: str = r"""
+struct M { vp: mat4x4f, prev_vp: mat4x4f }
+@group(0) @binding(0) var<uniform> m: M;
+@group(0) @binding(1) var<uniform> o: O;
+@group(0) @binding(2) var<uniform> joints: J;
+@group(0) @binding(3) var<uniform> prev_joints: J;
+struct MV { @builtin(position) pos: vec4f, @location(0) now: vec4f, @location(1) then: vec4f }
+fn prev_skin(skinned: f32, j: vec4f, w: vec4f) -> mat4x4f {
+    if (skinned < 0.5) { return mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0); }
+    return prev_joints.m[u32(j.x)] * w.x + prev_joints.m[u32(j.y)] * w.y + prev_joints.m[u32(j.z)] * w.z + prev_joints.m[u32(j.w)] * w.w;
+}
+@vertex fn vs(i: VIn) -> MV {
+    var v: MV;
+    v.now = m.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
+    v.then = m.prev_vp * o.prev_model * prev_skin(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
+    v.pos = v.now;
+    return v;
+}
+@fragment fn fs(v: MV) -> @location(0) vec4f {
+    let a = v.now.xy / v.now.w;
+    let b = v.then.xy / v.then.w;
+    // (in texture coordinates: x the same way, y down)
+    return vec4f((a.x - b.x) * 0.5, (b.y - a.y) * 0.5, 0.0, 1.0);
+}
+"""
+
+fn vertex_attrs() -> str[] = ["f32x3", "f32x3", "f32x2", "f32x2", "f32x4", "f32x4", "f32x4", "f32x4"]
+
+// ------------------------------------------------------------------ environment lighting
+
+const FULLSCREEN_WGSL: str = r"""
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: VO;
+    v.pos = vec4f(p[i], 0.0, 1.0);
+    v.uv = vec2f(p[i].x * 0.5 + 0.5, 0.5 - p[i].y * 0.5);
+    return v;
+}
+const PI = 3.14159265;
+// the direction of an equirectangular image's point (u to the right, v down; v = 0 is up)
+fn dir_of(uv: vec2f) -> vec3f {
+    let phi = (uv.x - 0.5) * 2.0 * PI;
+    let th = uv.y * PI;
+    return vec3f(sin(th) * cos(phi), cos(th), sin(th) * sin(phi));
+}
+fn equirect(d: vec3f) -> vec2f { return vec2f(atan2(d.z, d.x) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI); }
+// v kept half a texel off the top and bottom edges (the samplers repeat, for u; v must not
+// wrap from one pole to the other)
+fn off_poles(t: texture_2d<f32>, uv: vec2f) -> vec2f {
+    let h = 0.5 / f32(textureDimensions(t).y);
+    return vec2f(uv.x, clamp(uv.y, h, 1.0 - h));
+}
+fn hammersley(i: u32, n: u32) -> vec2f {
+    var b = i;
+    b = (b << 16u) | (b >> 16u);
+    b = ((b & 0x55555555u) << 1u) | ((b & 0xAAAAAAAAu) >> 1u);
+    b = ((b & 0x33333333u) << 2u) | ((b & 0xCCCCCCCCu) >> 2u);
+    b = ((b & 0x0F0F0F0Fu) << 4u) | ((b & 0xF0F0F0F0u) >> 4u);
+    b = ((b & 0x00FF00FFu) << 8u) | ((b & 0xFF00FF00u) >> 8u);
+    return vec2f(f32(i) / f32(n), f32(b) * 2.3283064365386963e-10);
+}
+// a GGX half vector about n (importance sampling)
+fn ggx_h(xi: vec2f, n: vec3f, a: f32) -> vec3f {
+    let phi = 2.0 * PI * xi.x;
+    let ct = sqrt((1.0 - xi.y) / (1.0 + (a * a - 1.0) * xi.y));
+    let st = sqrt(1.0 - ct * ct);
+    let h = vec3f(st * cos(phi), st * sin(phi), ct);
+    let up = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 0.0, 1.0), abs(n.z) < 0.999);
+    let tx = normalize(cross(up, n));
+    let ty = cross(n, tx);
+    return normalize(tx * h.x + ty * h.y + n * h.z);
+}
+"""
+
+// a constant colour, or an image (RGBE when u.k.x > 0.5) copied into the first source level
+const ENV_FILL_WGSL: str = r"""
+struct U { color: vec4f, k: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var img: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    if (u.k.y < 0.5) { return vec4f(u.color.rgb, 1.0); }
+    if (u.k.x > 0.5) {
+        // RGBE (Radiance .hdr): nearest texel, decoded here, then filtered as floats
+        let sz = vec2f(textureDimensions(img));
+        let t = textureLoad(img, vec2i(min(v.uv * sz, sz - 1.0)), 0);
+        let e = t.a * 255.0;
+        return vec4f(select(t.rgb * 255.0 * exp2(e - 136.0), vec3f(0.0), e == 0.0), 1.0);
+    }
+    return vec4f(textureSampleLevel(img, smp, off_poles(img, v.uv), 0.0).rgb * u.color.rgb, 1.0);
+}
+"""
+
+// the sky of scene3d.sky as an equirectangular image seen from u.eye (km, planet at the origin)
+const ENV_SKY_WGSL: str = r"""
+struct U { eye: vec4f, sun: vec4f, planet: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let d = dir_of(v.uv);
+    let sun = normalize(u.sun.xyz);
+    let s = scatter(u.eye.xyz, d, sun, u.planet.x, u.planet.y, u.planet.w, u.sun.w);
+    var c = s.light;
+    if (s.ground > 0.5) {
+        let n = normalize(s.hit);
+        let ts = sun_transmittance(s.hit + n * 0.01, sun, u.planet.x, u.planet.y);
+        c += s.trans * u.eye.w / PI * u.planet.w * ts * max(dot(n, sun), 0.0);
+    }
+    return vec4f(c, 1.0);
+}
+"""
+
+// 2 x 2 texels averaged (each level half the size of the one before)
+const ENV_DOWN_WGSL: str = r"""
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    return vec4f(textureSampleLevel(src, smp, off_poles(src, v.uv), 0.0).rgb, 1.0);
+}
+"""
+
+// diffuse: the cosine-weighted mean radiance about each direction, summed over every texel
+// of the smallest source level (with its solid angle)
+const ENV_IRR_WGSL: str = r"""
+@group(0) @binding(0) var src: texture_2d<f32>;
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let n = dir_of(v.uv);
+    let sz = textureDimensions(src);
+    var sum = vec3f(0.0);
+    var wsum = 0.0;
+    for (var y = 0u; y < sz.y; y++) {
+        let th = (f32(y) + 0.5) / f32(sz.y) * PI;
+        let sa = sin(th);
+        for (var x = 0u; x < sz.x; x++) {
+            let d = dir_of(vec2f((f32(x) + 0.5) / f32(sz.x), (f32(y) + 0.5) / f32(sz.y)));
+            let c = max(dot(d, n), 0.0) * sa;
+            sum += textureLoad(src, vec2u(x, y), 0).rgb * c;
+            wsum += sa;
+        }
+    }
+    // (the sum of cos * dA over the sphere is pi; of dA, 4 pi: mean radiance times cos, / pi)
+    return vec4f(sum / wsum * 4.0, 1.0);
+}
+"""
+
+// specular: GGX-filtered radiance for one roughness band (u.k.x the band, u.k.y the bands),
+// importance sampled from the source level whose texels match each sample's solid angle
+const ENV_SPEC_WGSL: str = r"""
+struct U { k: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var s0: texture_2d<f32>;
+@group(0) @binding(2) var s1: texture_2d<f32>;
+@group(0) @binding(3) var s2: texture_2d<f32>;
+@group(0) @binding(4) var s3: texture_2d<f32>;
+@group(0) @binding(5) var s4: texture_2d<f32>;
+@group(0) @binding(6) var s5: texture_2d<f32>;
+@group(0) @binding(7) var smp: sampler;
+fn level(l: i32, uv: vec2f) -> vec3f {
+    if (l <= 0) { return textureSampleLevel(s0, smp, off_poles(s0, uv), 0.0).rgb; }
+    if (l == 1) { return textureSampleLevel(s1, smp, off_poles(s1, uv), 0.0).rgb; }
+    if (l == 2) { return textureSampleLevel(s2, smp, off_poles(s2, uv), 0.0).rgb; }
+    if (l == 3) { return textureSampleLevel(s3, smp, off_poles(s3, uv), 0.0).rgb; }
+    if (l == 4) { return textureSampleLevel(s4, smp, off_poles(s4, uv), 0.0).rgb; }
+    return textureSampleLevel(s5, smp, off_poles(s5, uv), 0.0).rgb;
+}
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let bands = u.k.y;
+    let band = floor(v.uv.y * bands);
+    let uv = vec2f(v.uv.x, v.uv.y * bands - band);
+    let rough = band / max(bands - 1.0, 1.0);
+    let n = dir_of(uv);
+    if (rough < 0.01) { return vec4f(level(0, uv), 1.0); }
+    let a = rough * rough;
+    let count = 192u;
+    let sz = vec2f(textureDimensions(s0));
+    let texel_sa = 4.0 * PI / (sz.x * sz.y);
+    var sum = vec3f(0.0);
+    var w = 0.0;
+    for (var i = 0u; i < count; i++) {
+        let h = ggx_h(hammersley(i, count), n, a);
+        let l = normalize(2.0 * dot(n, h) * h - n);
+        let nl = dot(n, l);
+        if (nl > 0.0) {
+            let nh = max(dot(n, h), 0.0);
+            let a2 = a * a;
+            let k = nh * nh * (a2 - 1.0) + 1.0;
+            let dd = a2 / (PI * k * k);
+            // (n = v: the pdf of l is D / 4)
+            let pdf = dd / 4.0 + 1e-6;
+            let sa = 1.0 / (f32(count) * pdf);
+            let lod = clamp(0.5 * log2(sa / texel_sa) + 1.0, 0.0, 5.0);
+            let l0 = i32(floor(lod));
+            let c = mix(level(l0, equirect(l)), level(l0 + 1, equirect(l)), lod - floor(lod));
+            sum += c * nl;
+            w += nl;
+        }
+    }
+    return vec4f(sum / max(w, 1e-6), 1.0);
+}
+"""
+
+// the split-sum BRDF table: x = n.v, y = roughness; r = scale of F0, g = bias
+const BRDF_LUT_WGSL: str = r"""
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let nv = max(v.uv.x, 1e-3);
+    let rough = v.uv.y;
+    let a = rough * rough;
+    let vv = vec3f(sqrt(1.0 - nv * nv), 0.0, nv);
+    let n = vec3f(0.0, 0.0, 1.0);
+    var s = 0.0;
+    var b = 0.0;
+    let count = 512u;
+    for (var i = 0u; i < count; i++) {
+        let h = ggx_h(hammersley(i, count), n, max(a, 1e-4));
+        let l = normalize(2.0 * dot(vv, h) * h - vv);
+        let nl = max(l.z, 0.0);
+        let nh = max(h.z, 0.0);
+        let vh = max(dot(vv, h), 0.0);
+        if (nl > 0.0) {
+            let a2 = a * a;
+            let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
+            let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
+            let vis = 0.5 / (gv + gl);
+            // pdf = D nh / (4 vh): the sample's weight is Vis * 4 * nl * vh / nh
+            let g = vis * 4.0 * nl * vh / max(nh, 1e-6);
+            let fc = pow(1.0 - vh, 5.0);
+            s += (1.0 - fc) * g;
+            b += fc * g;
+        }
+    }
+    return vec4f(s / f32(count), b / f32(count), 0.0, 1.0);
+}
+"""
+
+/// Light from all around: an irradiance map (diffuse) and roughness bands of prefiltered
+/// radiance (specular), both equirectangular `rgba16f` surfaces.
+pub struct Environment {
+    irradiance: any,
+    specular: any,
+    bands: i64,
+    intensity: f64 = 1.0,
+}
+
+fn fill_pipe(s: any, code: str) -> any = s.pipeline(gfx.shader(FULLSCREEN_WGSL + code))
+
+/// The prefiltered maps of a source image drawn by `first` into a 512 x 256 surface.
+fn build_env(first: any, bands: i64 = 6, intensity: f64 = 1.0) -> Environment {
+    let lin = gfx.sampler(filter: "linear", wrap: "repeat")
+    // the source, filtered down five times
+    var chain = [first]
+    var w = 256
+    for _ in 0..5 {
+        let s = gfx.surface(width: w, height: w / 2, format: "rgba16f")
+        let p = fill_pipe(s, ENV_DOWN_WGSL)
+        let prev = chain[chain.len() - 1]
+        s.frame { fr -> fr.draw(p, count: 3, bind: [prev, lin]) }
+        chain.push(s)
+        w = w / 2
+    }
+    let irr = gfx.surface(width: 64, height: 32, format: "rgba16f")
+    let ip = fill_pipe(irr, ENV_IRR_WGSL)
+    irr.frame { fr -> fr.draw(ip, count: 3, bind: [chain[5]]) }
+    let spec = gfx.surface(width: 256, height: 128 * bands, format: "rgba16f")
+    let sp = fill_pipe(spec, ENV_SPEC_WGSL)
+    let u = gfx.buffer([0.0, bands as f64, 0.0, 0.0])
+    spec.frame { fr -> fr.draw(sp, count: 3, bind: [u, chain[0], chain[1], chain[2], chain[3], chain[4], chain[5], lin]) }
+    return Environment { irradiance: irr, specular: spec, bands: bands, intensity: intensity }
+}
+
+impl Environment {
+    /// The same radiance `color` from every direction.
+    pub fn uniform(color: f64[], intensity: f64 = 1.0) -> Environment {
+        // (filtering a constant changes nothing: both maps are filled with it directly)
+        let u = gfx.buffer([color[0], color[1], color[2], 1.0, 0.0, 0.0, 0.0, 0.0])
+        let t = gfx.texture(tensor.zeros(1, 1, 4))
+        let smp = gfx.sampler()
+        let irr = gfx.surface(width: 4, height: 2, format: "rgba16f")
+        let spec = gfx.surface(width: 4, height: 12, format: "rgba16f")
+        for s in [irr, spec] {
+            let p = fill_pipe(s, ENV_FILL_WGSL)
+            s.frame { fr -> fr.draw(p, count: 3, bind: [u, t, smp]) }
+        }
+        return Environment { irradiance: irr, specular: spec, bands: 6, intensity: intensity }
+    }
+
+    /// From an equirectangular image (a texture or a surface; left to right goes round from
+    /// -x through +z, top is +y); `rgbe: true` for the bytes of a Radiance `.hdr` image
+    /// stored in a linear texture, `scale` multiplies its colours.
+    pub fn from_image(image: any, rgbe: bool = false, scale: f64 = 1.0, intensity: f64 = 1.0) -> Environment {
+        let s = gfx.surface(width: 512, height: 256, format: "rgba16f")
+        let p = fill_pipe(s, ENV_FILL_WGSL)
+        let u = gfx.buffer([scale, scale, scale, 1.0, if rgbe { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0])
+        let smp = gfx.sampler(filter: "linear", wrap: "repeat")
+        s.frame { fr -> fr.draw(p, count: 3, bind: [u, image, smp]) }
+        return build_env(s, intensity: intensity)
+    }
+
+    /// The sky of scene3d.sky (with multiple scattering unless `multiple: false`) seen from `height_km` above the ground, the
+    /// sun in direction `sun` (y up); the sun's disc itself is left out (the sun is the
+    /// renderer's own light). `scale` converts the sky's radiance to the scene's units
+    /// (the sky's sun has radiance 20).
+    pub fn from_sky(sun: f64[], height_km: f64 = 0.01, scale: f64 = 1.0, ground_albedo: f64 = 0.3, intensity: f64 = 1.0, multiple: bool = true) -> Environment {
+        let s = gfx.surface(width: 512, height: 256, format: "rgba16f")
+        let p = fill_pipe(s, ATMOSPHERE_WGSL + ENV_SKY_WGSL)
+        let l = unit3(sun)
+        let u = gfx.buffer([0.0, 6360.0 + height_km, 0.0, ground_albedo, l[0], l[1], l[2], if multiple { 1.0 } else { 0.0 }, 6360.0, 6460.0, 1.0, 20.0 * scale])
+        let ms = multiple_scattering(ground_albedo: ground_albedo)
+        let smp = gfx.sampler(filter: "linear", wrap: "clamp")
+        s.frame { fr -> fr.draw(p, count: 3, bind: [u, ms, smp]) }
+        return build_env(s, intensity: intensity)
+    }
+}
+
+// ------------------------------------------------------------------ the renderer
+
+/// One thing drawn: geometry, its material, where it is, its joints (skins).
+pub struct Object {
+    geo: Geometry,
+    mat: Material,
+    model: f64[],
+    uniforms: any,
+    joints: any,
+    visible: bool = true,
+    /// 1: drawn white in `mask` (the outline of the selection)
+    selected: bool = false,
+    /// its uniforms need writing (moved, selected, new)
+    dirty: bool = true,
+    /// the bindings of its main draw, made once (None: to make)
+    binding: any = None,
+    /// the model matrix at the last `prepare` and at the one before (motion vectors)
+    shown: f64[] = [],
+    prev_model: f64[] = [],
+    /// the joints before the last `pose_joints` (skins; motion vectors)
+    prev_joints: any = None,
+    joint_data: f64[] = [],
+}
+
+/// A punctual light in a renderer (KHR_lights_punctual's kinds and units): "point" and "spot"
+/// in candela at `position`, "directional" in lux; spots and directional lights shine along
+/// `direction`; `range` 0 is unlimited; cone angles in radians.
+pub struct PunctualLight {
+    kind: str = "point",
+    position: f64[] = [0.0, 0.0, 0.0],
+    direction: f64[] = [0.0, 0.0, -1.0],
+    color: f64[] = [1.0, 1.0, 1.0],
+    intensity: f64 = 1.0,
+    range: f64 = 0.0,
+    inner_cone: f64 = 0.0,
+    outer_cone: f64 = 0.7853981633974483,
+}
+
+/// Draws objects with physically based materials, a sun with cascaded shadows and an
+/// environment.
+pub struct Renderer {
+    surface: any,
+    opaque: any,
+    opaque_two: any,
+    blend: any,
+    frame_u: any,
+    objects: Object[] = [],
+    white: any,
+    flat_normal: any,
+    no_joints: any,
+    sampler: any,
+    env_sampler: any,
+    clamp_sampler: any,
+    cmp: any,
+    lut: any,
+    env: Environment,
+    sun_dir: f64[] = [0.3, 1.0, 0.2],
+    sun_color: f64[] = [1.0, 1.0, 1.0],
+    sun_intensity: f64 = 3.0,
+    /// 0: HDR colours out; above 0: tone mapped here (Khronos PBR Neutral) with this exposure
+    exposure: f64 = 0.0,
+    /// shadows: cascades (0: none), map size, how far they reach from the camera
+    cascades: i64 = 3,
+    shadow_size: i64 = 1024,
+    shadow_distance: f64 = 50.0,
+    /// how far from the slices casters are caught (0: as far as the slice is wide)
+    shadow_reach: f64 = 0.0,
+    normal_offset: f64 = 1.5,
+    depth_bias: f64 = 0.0005,
+    shadow_maps: any[] = [],
+    shadow_pipes: any[] = [],
+    shadow_u: any[] = [],
+    fitted: Cascade[] = [],
+    /// 1: colour each pixel by its cascade (red, green, blue, yellow; black beyond)
+    debug_cascades: bool = false,
+    mask_surface: any = None,
+    mask_pipe: any = None,
+    depth_surface: any = None,
+    depth_pipe: any = None,
+    depth_cut_pipe: any = None,
+    depth_u: any = None,
+    camera: any = None,
+    /// alpha-masked shadow casters (MASK materials) cut their shadows with their texture
+    shadow_cut_pipes: any[] = [],
+    /// the part of each cascade's slice, at its far end, blended into the next cascade
+    cascade_blend: f64 = 0.1,
+    /// a planet whose shadow falls on the scene (`planet(center, radius)`): the night side
+    /// and the penumbra along the terminator; radius 0: none
+    planet_center: f64[] = [0.0, 0.0, 0.0],
+    planet_radius: f64 = 0.0,
+    /// the sun's angular radius (radians; the penumbra's width)
+    sun_angle: f64 = 0.004654,
+    /// punctual lights (up to 8)
+    lights: PunctualLight[] = [],
+    motion_surface: any = None,
+    motion_pipe: any = None,
+    motion_u: any = None,
+    prev_vp: f64[] = [],
+}
+
+fn white_texture(linear: bool = false) -> any = gfx.texture(tensor.from([[[1.0, 1.0, 1.0, 1.0]]]), linear: linear)
+
+impl Renderer {
+    /// A renderer drawing on `surface`. `cascades: 0` turns shadows off.
+    pub fn new(surface: any, cascades: i64 = 3, shadow_size: i64 = 1024, shadow_distance: f64 = 50.0, exposure: f64 = 0.0) -> Renderer {
+        let sh = gfx.shader(COMMON_WGSL + PBR_WGSL)
+        let bufs = [vertex_attrs()]
+        let op = surface.pipeline(sh, buffers: bufs, depth: true, cull: "back")
+        let op2 = surface.pipeline(sh, buffers: bufs, depth: true, cull: "none")
+        let bl = surface.pipeline(sh, buffers: bufs, depth: true, cull: "none", blend: "alpha")
+        // the BRDF table (once per renderer)
+        let lut = gfx.surface(width: 64, height: 64, format: "rgba16f")
+        let lp = fill_pipe(lut, BRDF_LUT_WGSL)
+        lut.frame { fr -> fr.draw(lp, count: 3) }
+        var r = Renderer {
+            surface: surface, opaque: op, opaque_two: op2, blend: bl,
+            frame_u: gfx.buffer([0.0; 248]),
+            white: white_texture(),
+            flat_normal: gfx.texture(tensor.from([[[0.5, 0.5, 1.0, 1.0]]]), linear: true),
+            no_joints: gfx.buffer([0.0; 1024]),
+            sampler: gfx.sampler(filter: "linear", wrap: "repeat"),
+            env_sampler: gfx.sampler(filter: "linear", wrap: "repeat"),
+            clamp_sampler: gfx.sampler(filter: "linear", wrap: "clamp"),
+            cmp: gfx.sampler(filter: "linear", wrap: "clamp", compare: "less_equal"),
+            lut: lut,
+            env: Environment.uniform([0.2, 0.2, 0.2]),
+            exposure: exposure,
+            cascades: cascades, shadow_size: shadow_size, shadow_distance: shadow_distance,
+        }
+        let dsh = gfx.shader(COMMON_WGSL + DEPTH_WGSL)
+        let csh = gfx.shader(COMMON_WGSL + DEPTH_MASK_WGSL)
+        for i in 0..4 {
+            if i < cascades {
+                let m = gfx.surface(width: shadow_size, height: shadow_size, format: "depth")
+                r.shadow_maps.push(m)
+                r.shadow_pipes.push(m.pipeline(dsh, buffers: bufs, cull: "none"))
+                r.shadow_cut_pipes.push(m.pipeline(csh, buffers: bufs, cull: "none", vertex: "vs_mask", fragment: "fs_cut"))
+                r.shadow_u.push(gfx.buffer(identity()))
+            }
+        }
+        if cascades == 0 {
+            // (a map that is never in shadow, for the bindings)
+            let m = gfx.surface(width: 1, height: 1, format: "depth")
+            let p = m.pipeline(dsh, buffers: bufs)
+            m.frame { fr -> let _ = p }
+            r.shadow_maps.push(m)
+        }
+        return r
+    }
+
+    /// The direction to the sun (it need not be of length 1), its colour and intensity
+    /// (illuminance, in the units the environment's radiance is in).
+    pub fn sun(mut self, direction: f64[], color: f64[] = [1.0, 1.0, 1.0], intensity: f64 = 3.0) {
+        self.sun_dir = unit3(direction)
+        self.sun_color = color
+        self.sun_intensity = intensity
+    }
+
+    /// A planet (centre, radius, in world units) whose shadow falls on the scene: things on
+    /// its night side get no sunlight, with a penumbra as wide as the sun (`sun_angle`).
+    pub fn planet(mut self, center: f64[], radius: f64) {
+        self.planet_center = center
+        self.planet_radius = radius
+    }
+
+    /// Add a punctual light (up to 8); gives its number.
+    pub fn light(mut self, l: PunctualLight) -> i64 {
+        self.lights.push(l)
+        return self.lights.len() - 1
+    }
+
+    /// Move light `i` (and turn it: `direction`).
+    pub fn move_light(mut self, i: i64, position: f64[], direction: f64[] = []) {
+        self.lights[i].position = position
+        if direction.len() == 3 { self.lights[i].direction = direction }
+    }
+
+    pub fn environment(mut self, env: Environment) {
+        self.env = env
+        for i in 0..self.objects.len() { self.objects[i].binding = None }
+    }
+
+    /// Add something to draw; gives its number.
+    pub fn add(mut self, geo: Geometry, mat: Material, model: f64[] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]) -> i64 {
+        let j = if geo.skinned { gfx.buffer([0.0; 1024]) } else { self.no_joints }
+        let pj = if geo.skinned { gfx.buffer([0.0; 1024]) } else { self.no_joints }
+        self.objects.push(Object { geo: geo, mat: mat, model: model, uniforms: gfx.buffer([0.0; 116]), joints: j, prev_joints: pj })
+        return self.objects.len() - 1
+    }
+
+    /// Move object `i` (its model matrix).
+    pub fn place(mut self, i: i64, model: f64[]) {
+        self.objects[i].model = model
+        self.objects[i].dirty = true
+    }
+
+    /// The joint matrices of a skinned object (up to 64).
+    pub fn pose_joints(mut self, i: i64, mats: f64[][]) {
+        var d: f64[] = []
+        for (k, m) in mats.enumerate() {
+            if k >= 64 { break }
+            d = d + m
+        }
+        while d.len() < 1024 { d.push(0.0) }
+        // (the joints before are kept for motion vectors)
+        let before = if self.objects[i].joint_data.len() == 1024 { self.objects[i].joint_data } else { d }
+        self.objects[i].prev_joints.write(before)
+        self.objects[i].joints.write(d)
+        self.objects[i].joint_data = d
+    }
+
+    pub fn show(mut self, i: i64, visible: bool) {
+        self.objects[i].visible = visible
+    }
+
+    pub fn select(mut self, i: i64, on: bool = true) {
+        self.objects[i].selected = on
+        self.objects[i].dirty = true
+    }
+
+    fn object_uniforms(self, ob: Object) -> f64[] {
+        let m = ob.mat
+        let mode = if m.alpha_mode == "MASK" { 1.0 } else if m.alpha_mode == "BLEND" { 2.0 } else { 0.0 }
+        let base = if m.base_color.len() > 3 { m.base_color } else { m.base_color + [1.0] }
+        let uv = m.uv_sets
+        var uvm: f64[] = []
+        for k in 0..5 {
+            let t = if k < m.uv_transforms.len() && m.uv_transforms[k].len() == 6 { m.uv_transforms[k] } else { [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] }
+            uvm = uvm + [t[0], t[1], t[2], 0.0, t[3], t[4], t[5], 0.0]
+        }
+        let prev = if ob.prev_model.len() == 16 { ob.prev_model } else { ob.model }
+        return (ob.model + normal_matrix(ob.model) + base
+            + [m.emissive[0], m.emissive[1], m.emissive[2], if m.unlit { 1.0 } else { 0.0 }]
+            + [m.metallic, m.roughness, m.normal_scale, m.occlusion_strength]
+            + [mode, m.alpha_cutoff, if ob.geo.skinned { 1.0 } else { 0.0 }, if m.double_sided { 1.0 } else { 0.0 }]
+            + [if m.normal_texture == None { 0.0 } else { 1.0 }, if ob.geo.has_tangents { 1.0 } else { 0.0 }, if ob.geo.has_colors { 1.0 } else { 0.0 }, if ob.selected { 1.0 } else { 0.0 }]
+            + [uv[0] as f64, uv[1] as f64, uv[2] as f64, uv[3] as f64]
+            + [uv[4] as f64, 0.0, 0.0, 0.0]
+            + uvm + prev)
+    }
+
+    /// Get ready to draw through `camera`: uniforms written and the shadow maps drawn. Call it
+    /// before the frame that draws (`draw`), outside of it.
+    pub fn prepare(mut self, camera: Camera) {
+        self.camera = camera
+        let view = camera.view()
+        let vp = camera.view_proj()
+        let n = min(self.cascades, 4)
+        if n > 0 {
+            let reach = if self.shadow_reach > 0.0 { self.shadow_reach } else { 0.0 }
+            self.fitted = fit(view, camera.fov, camera.aspect, camera.near, min(self.shadow_distance, camera.far), self.sun_dir, n: n, size: self.shadow_size, reach: reach)
+        }
+        var lv: f64[] = []
+        var splits = [1e30, 1e30, 1e30, 1e30]
+        var texels = [0.0, 0.0, 0.0, 0.0]
+        for i in 0..4 {
+            if i < n {
+                lv = lv + self.fitted[i].view_proj
+                splits[i] = self.fitted[i].far
+                texels[i] = self.fitted[i].texel
+            } else {
+                lv = lv + identity()
+            }
+        }
+        let sc = scale3(self.sun_color, self.sun_intensity)
+        self.frame_u.write(vp + [camera.eye[0], camera.eye[1], camera.eye[2], 1.0]
+            + [self.sun_dir[0], self.sun_dir[1], self.sun_dir[2], if self.sun_intensity > 0.0 { 1.0 } else { 0.0 }]
+            + [sc[0], sc[1], sc[2], 0.0]
+            + [self.env.intensity, self.env.bands as f64, if self.debug_cascades { 1.0 } else { 0.0 }, self.exposure]
+            + [n as f64, self.shadow_size as f64, self.normal_offset, self.depth_bias]
+            + splits + texels
+            + [view[2], view[6], view[10], view[14]]
+            + lv
+            + [self.planet_center[0], self.planet_center[1], self.planet_center[2], self.planet_radius]
+            + [self.sun_angle, self.cascade_blend, min(self.lights.len(), 8) as f64, 1.0]
+            + self.light_uniforms())
+        for i in 0..self.objects.len() {
+            // (the model matrix of the frame before, for motion vectors)
+            let ob = self.objects[i]
+            let before = if ob.shown.len() == 16 { ob.shown } else { ob.model }
+            if before != ob.prev_model || ob.model != ob.shown {
+                self.objects[i].prev_model = before
+                self.objects[i].shown = ob.model
+                self.objects[i].dirty = true
+            }
+            if self.objects[i].dirty {
+                self.objects[i].uniforms.write(self.object_uniforms(self.objects[i]))
+                self.objects[i].dirty = false
+            }
+            if self.objects[i].binding == None {
+                self.objects[i].binding = self.binds(self.objects[i])
+            }
+        }
+        for i in 0..n {
+            self.shadow_u[i].write(self.fitted[i].view_proj)
+            let pipe = self.shadow_pipes[i]
+            let cut = self.shadow_cut_pipes[i]
+            let me = self
+            let u = self.shadow_u[i]
+            self.shadow_maps[i].frame { fr ->
+                for ob in me.objects {
+                    if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
+                    if ob.mat.alpha_mode == "MASK" {
+                        // (alpha-masked casters cut holes in their shadows)
+                        fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)])
+                    } else {
+                        fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints])
+                    }
+                }
+            }
+        }
+    }
+
+    fn light_uniforms(self) -> f64[] {
+        var d: f64[] = []
+        for k in 0..8 {
+            if k >= self.lights.len() {
+                d = d + [0.0; 16]
+                continue
+            }
+            let l = self.lights[k]
+            let kind = if l.kind == "spot" { 2.0 } else if l.kind == "directional" { 3.0 } else { 1.0 }
+            let dir = unit3(l.direction)
+            // (spot: KHR_lights_punctual's scale and offset of the cosine between the cones)
+            let ci = cos(l.inner_cone)
+            let co = cos(l.outer_cone)
+            let scale = 1.0 / max(0.001, ci - co)
+            d = d + [l.position[0], l.position[1], l.position[2], kind, dir[0], dir[1], dir[2], l.range,
+                l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity, 0.0, scale, -co * scale, 0.0, 0.0]
+        }
+        return d
+    }
+
+    /// The sampler of texture k (0 base, 1 metal/rough, 2 normal, 3 occlusion, 4 emissive).
+    fn sampler_of(self, m: Material, k: i64) -> any {
+        // (`??`: an element of an `any[]` that is None does not compare equal to None)
+        let fallback = m.sampler ?? self.sampler
+        if k < m.samplers.len() { return m.samplers[k] ?? fallback }
+        return fallback
+    }
+
+    fn binds(self, ob: Object) -> any[] {
+        let m = ob.mat
+        let sm = self.shadow_maps
+        let k = sm.len()
+        return [self.frame_u, ob.uniforms, ob.joints,
+            m.base_texture ?? self.white, m.metal_rough_texture ?? self.white, m.normal_texture ?? self.flat_normal,
+            m.occlusion_texture ?? self.white, m.emissive_texture ?? self.white, self.sampler_of(m, 0),
+            sm[0], sm[min(1, k - 1)], sm[min(2, k - 1)], sm[min(3, k - 1)], self.cmp,
+            self.env.irradiance, self.env.specular, self.lut, self.env_sampler, self.clamp_sampler,
+            self.sampler_of(m, 1), self.sampler_of(m, 2), self.sampler_of(m, 3), self.sampler_of(m, 4)]
+    }
+
+    /// Draw everything in frame `f` (of the renderer's surface): opaque things first, then
+    /// blended ones from the farthest to the nearest.
+    pub fn draw(self, f: any) {
+        var blended: (f64, Object)[] = []
+        let eye = self.camera.eye
+        for ob in self.objects {
+            if !ob.visible { continue }
+            if ob.mat.alpha_mode == "BLEND" {
+                let c = transform_point(ob.model, scale3(add3(ob.geo.min, ob.geo.max), 0.5))
+                blended.push((length3(sub3(c, eye)), ob))
+                continue
+            }
+            let p = if ob.mat.double_sided { self.opaque_two } else { self.opaque }
+            f.draw(p, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: ob.binding ?? self.binds(ob))
+        }
+        blended.sort_by_key(|x| -x.0)
+        for (_, ob) in blended {
+            f.draw(self.blend, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: ob.binding ?? self.binds(ob))
+        }
+    }
+
+    /// The selected objects' visible parts drawn white over black on an `rgba8` surface of the
+    /// frame's size (made on first use): what scene3d.post outlines. Call after `prepare`.
+    pub fn mask(mut self) -> any {
+        let w = self.surface.width
+        let h = self.surface.height
+        if self.mask_surface == None || self.mask_surface.width != w || self.mask_surface.height != h {
+            self.mask_surface = gfx.surface(width: w, height: h, format: "rgba8")
+            self.mask_pipe = self.mask_surface.pipeline(gfx.shader(COMMON_WGSL + PBR_WGSL), buffers: [vertex_attrs()], depth: true, cull: "none", fragment: "fs_mask")
+        }
+        let pipe = self.mask_pipe
+        let me = self
+        self.mask_surface.frame(clear: [0.0, 0.0, 0.0, 1.0]) { fr ->
+            for ob in me.objects {
+                if !ob.visible { continue }
+                fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [me.frame_u, ob.uniforms, ob.joints])
+            }
+        }
+        return self.mask_surface
+    }
+
+    /// The scene's depth (0 near to 1 far) through the camera, on a depth surface of the
+    /// frame's size (made on first use): what scene3d.post's TAA reprojects with.
+    pub fn depth(mut self) -> any {
+        let w = self.surface.width
+        let h = self.surface.height
+        if self.depth_surface == None || self.depth_surface.width != w || self.depth_surface.height != h {
+            self.depth_surface = gfx.surface(width: w, height: h, format: "depth")
+            self.depth_pipe = self.depth_surface.pipeline(gfx.shader(COMMON_WGSL + DEPTH_WGSL), buffers: [vertex_attrs()], cull: "none")
+            self.depth_cut_pipe = self.depth_surface.pipeline(gfx.shader(COMMON_WGSL + DEPTH_MASK_WGSL), buffers: [vertex_attrs()], cull: "none", vertex: "vs_mask", fragment: "fs_cut")
+            self.depth_u = gfx.buffer(identity())
+        }
+        self.depth_u.write(self.camera.view_proj())
+        let pipe = self.depth_pipe
+        let cut = self.depth_cut_pipe
+        let u = self.depth_u
+        let me = self
+        self.depth_surface.frame { fr ->
+            for ob in me.objects {
+                if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
+                if ob.mat.alpha_mode == "MASK" {
+                    fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)])
+                } else {
+                    fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints])
+                }
+            }
+        }
+        return self.depth_surface
+    }
+
+    /// Motion vectors for TAA (`post.apply(..., motion:)`): an `rgba16f` surface of the frame's
+    /// size (made on first use) holding, where an object is seen, how far its surface moved
+    /// on screen since the frame before, in texture coordinates (x right, y down; alpha 1),
+    /// from each object's model matrix and joints then and now and the camera then and now
+    /// (without jitter). Elsewhere it is 0 (TAA then reprojects through depth). Call after
+    /// `prepare`, once a frame.
+    pub fn motion(mut self) -> any {
+        let w = self.surface.width
+        let h = self.surface.height
+        if self.motion_surface == None || self.motion_surface.width != w || self.motion_surface.height != h {
+            self.motion_surface = gfx.surface(width: w, height: h, format: "rgba16f")
+            self.motion_pipe = self.motion_surface.pipeline(gfx.shader(COMMON_WGSL + MOTION_WGSL), buffers: [vertex_attrs()], depth: true, cull: "none")
+            self.motion_u = gfx.buffer([0.0; 32])
+        }
+        let vp = self.camera.steady().view_proj()
+        let before = if self.prev_vp.len() == 16 { self.prev_vp } else { vp }
+        self.motion_u.write(vp + before)
+        self.prev_vp = vp
+        let pipe = self.motion_pipe
+        let u = self.motion_u
+        let obs = self.objects
+        self.motion_surface.frame(clear: [0.0, 0.0, 0.0, 0.0]) { fr ->
+            for ob in obs {
+                if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
+                fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.prev_joints])
+            }
+        }
+        return self.motion_surface
+    }
+}

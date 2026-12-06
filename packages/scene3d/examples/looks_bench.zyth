@@ -1,0 +1,146 @@
+// Timings of the scene3d looks (items 44, 49-52), off screen at 1280 x 720:
+//   zyth run examples/looks_bench.zyth
+// Each GPU figure is the time of 30 frames ended by reading the picture back, divided by 30,
+// minus one read-back alone (so it counts the GPU's work and the CPU's for the frame).
+use zyth.gfx
+use zyth.time
+use scene3d.{cube, plane, sphere, mul, translate, scale}
+use scene3d.pbr.{Renderer, Camera, Environment, material, geometry_of}
+use scene3d.post.{Post}
+use scene3d.gltf
+
+let W = 1280
+let H = 720
+let out = gfx.surface(width: W, height: H)
+var t0 = time.now()
+out.read()
+let read_ms = (time.now() - t0) * 1000.0
+
+fn ms(t0: f64, n: i64, minus: f64) -> f64 = round(((time.now() - t0) * 1000.0 / (n as f64) - minus).max(0.0), 2)
+
+t0 = time.now()
+let env = Environment.from_sky([0.4, 0.6, 0.3])
+env.specular.read()
+print("environment from the sky (512 x 256 source, 6 bands): {round((time.now() - t0) * 1000.0, 1)} ms")
+t0 = time.now()
+let flat = Environment.uniform([0.3, 0.3, 0.3])
+print("uniform environment: {round((time.now() - t0) * 1000.0, 1)} ms")
+
+var post = Post.new(out)
+fn scene(post: Post, env: any, cascades: i64, objects: i64) -> Renderer {
+    var r = Renderer.new(post.hdr, cascades: cascades, shadow_size: 2048, shadow_distance: 80.0)
+    r.sun([0.4, 0.6, 0.3], intensity: 3.0)
+    r.environment(env)
+    r.add(geometry_of(plane()), material(base_color: [0.3, 0.4, 0.2, 1.0], roughness: 0.9), model: scale(300.0))
+    let c = geometry_of(cube())
+    let s = geometry_of(sphere(rings: 24, segments: 32))
+    for i in 0..objects {
+        let x = ((i % 20) as f64) * 4.0 - 40.0
+        let z = ((i / 20) as f64) * 4.0 - 40.0
+        r.add(if i % 2 == 0 { c } else { s }, material(base_color: [0.8, 0.5, 0.3, 1.0], metallic: if i % 3 == 0 { 1.0 } else { 0.0 }, roughness: 0.4), model: translate(x, 0.5, z))
+    }
+    return r
+}
+let cam = Camera { eye: [30.0, 18.0, 40.0], target: [0.0, 0.0, 0.0], fov: 0.8, aspect: 1280.0 / 720.0, near: 0.5, far: 1000.0, width: 1280.0, height: 720.0 }
+for (cascades, objects) in [(0, 100), (3, 100), (3, 400)] {
+    var r = scene(post, env, cascades, objects)
+    for _ in 0..3 {
+        r.prepare(cam)
+        post.hdr.frame { g -> r.draw(g) }
+        out.frame { f -> post.apply(f, cam) }
+    }
+    out.read()
+    t0 = time.now()
+    for _ in 0..30 {
+        r.prepare(cam)
+        post.hdr.frame { g -> r.draw(g) }
+        out.frame { f -> post.apply(f, cam) }
+    }
+    out.read()
+    print("{objects + 1} objects, {cascades} cascades of 2048, tone mapping only: {ms(t0, 30, read_ms / 30.0)} ms a frame")
+}
+var r = scene(post, env, 3, 100)
+post.taa = true
+post.bloom = 0.04
+post.fxaa = true
+var mask_ms = 0.0
+for k in 0..2 {
+    out.read()
+    t0 = time.now()
+    for _ in 0..30 {
+        var c = cam
+        c.jitter = post.jitter()
+        r.prepare(c)
+        post.hdr.frame { g -> r.draw(g) }
+        let d = r.depth()
+        let m = if k == 1 { r.mask() } else { None }
+        out.frame { f -> post.apply(f, c, depth: d, mask: m) }
+    }
+    out.read()
+    print("101 objects, 3 cascades, TAA (with its depth pass), bloom, FXAA{if k == 1 { ", outline (with its mask pass)" } else { "" }}: {ms(t0, 30, read_ms / 30.0)} ms a frame")
+}
+
+// reading glTF files (on the CPU, in Zyth)
+for p in ["tests/assets/khronos/InterpolationTest/glTF-Binary/InterpolationTest.glb", "tests/assets/khronos/TextureCoordinateTest/glTF-Binary/TextureCoordinateTest.glb", "tests/assets/khronos/SimpleSkin/glTF/SimpleSkin.gltf"] {
+    t0 = time.now()
+    let g = gltf.load(p).unwrap()
+    print("{p.split("/")[3]}: read in {round((time.now() - t0) * 1000.0, 1)} ms")
+}
+
+// gap-look additions: TAA with motion vectors (their pass included), 8 punctual lights, the
+// multiple scattering LUT and the sky with and without it
+use scene3d.pbr.{PunctualLight}
+use scene3d.sky.{Sky, multiple_scattering}
+out.read()
+t0 = time.now()
+for _ in 0..30 {
+    var c = cam
+    c.jitter = post.jitter()
+    r.prepare(c)
+    post.hdr.frame { g -> r.draw(g) }
+    let d = r.depth()
+    let mo = r.motion()
+    out.frame { f -> post.apply(f, c, depth: d, motion: mo) }
+}
+out.read()
+print("101 objects, 3 cascades, TAA with motion vectors (depth and motion passes), bloom, FXAA: {ms(t0, 30, read_ms / 30.0)} ms a frame")
+post.taa = false
+post.bloom = 0.0
+post.fxaa = false
+var rl = scene(post, env, 3, 100)
+for k in 0..8 {
+    rl.light(PunctualLight { kind: if k % 2 == 0 { "point" } else { "spot" }, position: [(k as f64) * 8.0 - 30.0, 4.0, 0.0], direction: [0.0, -1.0, 0.0], intensity: 50.0, range: 20.0, outer_cone: 0.6 })
+}
+for _ in 0..3 {
+    rl.prepare(cam)
+    post.hdr.frame { g -> rl.draw(g) }
+    out.frame { f -> post.apply(f, cam) }
+}
+out.read()
+t0 = time.now()
+for _ in 0..30 {
+    rl.prepare(cam)
+    post.hdr.frame { g -> rl.draw(g) }
+    out.frame { f -> post.apply(f, cam) }
+}
+out.read()
+print("101 objects, 3 cascades, 8 punctual lights, tone mapping only: {ms(t0, 30, read_ms / 30.0)} ms a frame")
+t0 = time.now()
+let lut = multiple_scattering()
+lut.read()
+print("multiple scattering LUT (32 x 32): {round((time.now() - t0) * 1000.0, 1)} ms (once per Sky)")
+var sky = Sky.local(post.hdr)
+let sun = [0.0, 0.05, 1.0]
+for on in [false, true] {
+    sky.multiple = on
+    let vp = cam.view_proj()
+    post.hdr.frame { g -> sky.draw(g, vp, cam.eye, sun) }
+    out.read()
+    t0 = time.now()
+    for _ in 0..10 {
+        post.hdr.frame { g -> sky.draw(g, vp, cam.eye, sun) }
+        out.frame { f -> post.apply(f, cam) }
+    }
+    out.read()
+    print("the sky at 1280 x 720, {if on { "with" } else { "without" }} multiple scattering: {ms(t0, 10, read_ms / 10.0)} ms a frame")
+}

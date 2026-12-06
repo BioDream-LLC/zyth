@@ -1,0 +1,25 @@
+/// Functions a server offers to other programs (module `zyth.api`).
+///
+/// `app.api()` serves every function marked `@api` as a route that takes its arguments as a
+/// JSON object and answers with its result as JSON (`Err(e)` is a 400 with `{"error": e}`);
+/// `app.openapi()` describes them, with the other routes, as OpenAPI 3.1, and
+/// `zyth openapi client` writes typed TypeScript and Zyth clients from that description.
+///
+///     use zyth.api.{api}
+///
+///     struct Order { item: str, count: int, total: float }
+///
+///     /// Places an order and gives its total.
+///     @api
+///     fn place_order(item: str, count: int = 1) -> Order = Order { item: item, count: count, total: 9.5 * count }
+///
+///     server(port: 8080) { app ->
+///         app.api()          // POST /api/place_order  {"item": "book", "count": 2}
+///         app.openapi()      // GET /openapi.json
+///     }
+
+/// Marks a function as part of the API. `path`: its route (default `/api/NAME`); `method`:
+/// "POST" (the default; arguments in a JSON body) or "GET" (arguments in the query); `summary`
+/// and `tag` go into its OpenAPI description (the summary defaults to the first line of the
+/// function's `///` comment).
+pub annotation api(path: str = "", method: str = "POST", summary: str = "", tag: str = "") on fn

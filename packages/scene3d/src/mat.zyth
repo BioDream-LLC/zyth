@@ -1,0 +1,167 @@
+//! More matrix and vector maths for scene3d (items 43-52): inverses, orthographic projections,
+//! quaternions (as glTF stores rotations: x, y, z, w), translation-rotation-scale matrices and
+//! projecting points to the screen. Matrices are 16 numbers in column-major order, as in lib.zyth.
+
+pub fn add3(a: f64[], b: f64[]) -> f64[] = [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+pub fn sub3(a: f64[], b: f64[]) -> f64[] = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+pub fn scale3(a: f64[], k: f64) -> f64[] = [a[0] * k, a[1] * k, a[2] * k]
+pub fn dot3(a: f64[], b: f64[]) -> f64 = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+pub fn cross3(a: f64[], b: f64[]) -> f64[] = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+pub fn length3(a: f64[]) -> f64 = sqrt(dot3(a, a))
+pub fn lerp3(a: f64[], b: f64[], t: f64) -> f64[] = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+
+pub fn unit3(v: f64[]) -> f64[] {
+    let n = length3(v)
+    if n == 0.0 { return [v[0], v[1], v[2]] }
+    return [v[0] / n, v[1] / n, v[2] / n]
+}
+
+/// `m` times the column vector `v` (4 numbers).
+pub fn mul_vec(m: f64[], v: f64[]) -> f64[] {
+    var out: f64[] = []
+    for r in 0..4 {
+        out.push(m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r] * v[3])
+    }
+    return out
+}
+
+/// The point `p` (3 numbers) moved by `m`, divided by w.
+pub fn transform_point(m: f64[], p: f64[]) -> f64[] {
+    let v = mul_vec(m, [p[0], p[1], p[2], 1.0])
+    return [v[0] / v[3], v[1] / v[3], v[2] / v[3]]
+}
+
+/// The direction `d` turned by `m` (no translation).
+pub fn transform_dir(m: f64[], d: f64[]) -> f64[] = [m[0] * d[0] + m[4] * d[1] + m[8] * d[2], m[1] * d[0] + m[5] * d[1] + m[9] * d[2], m[2] * d[0] + m[6] * d[1] + m[10] * d[2]]
+
+pub fn transpose(m: f64[]) -> f64[] {
+    var out: f64[] = []
+    for c in 0..4 {
+        for r in 0..4 {
+            out.push(m[r * 4 + c])
+        }
+    }
+    return out
+}
+
+/// The inverse of a 4 x 4 matrix (the identity's numbers when it has none).
+pub fn invert(m: f64[]) -> f64[] {
+    var inv = [0.0; 16]
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10]
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10]
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9]
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9]
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10]
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10]
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9]
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9]
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6]
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6]
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5]
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5]
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6]
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6]
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5]
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5]
+    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12]
+    if det == 0.0 {
+        return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    }
+    var out: f64[] = []
+    for i in 0..16 {
+        out.push(inv[i] / det)
+    }
+    return out
+}
+
+/// An orthographic projection (depth from 0 at `near` to 1 at `far`, as WebGPU's is).
+pub fn ortho(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) -> f64[] {
+    let rl = 1.0 / (right - left)
+    let tb = 1.0 / (top - bottom)
+    let fnr = 1.0 / (near - far)
+    return [2.0 * rl, 0.0, 0.0, 0.0, 0.0, 2.0 * tb, 0.0, 0.0, 0.0, 0.0, fnr, 0.0, -(right + left) * rl, -(top + bottom) * tb, near * fnr, 1.0]
+}
+
+/// The 3 x 3 part of `m`, inverted and transposed, as a 4 x 4 matrix (turns normals).
+pub fn normal_matrix(m: f64[]) -> f64[] {
+    let a = [m[0], m[1], m[2], 0.0, m[4], m[5], m[6], 0.0, m[8], m[9], m[10], 0.0, 0.0, 0.0, 0.0, 1.0]
+    return transpose(invert(a))
+}
+
+// ------------------------------------------------------------------ quaternions [x, y, z, w]
+
+pub fn quat_identity() -> f64[] = [0.0, 0.0, 0.0, 1.0]
+
+pub fn quat_normalize(q: f64[]) -> f64[] {
+    let n = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if n == 0.0 { return [0.0, 0.0, 0.0, 1.0] }
+    return [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
+}
+
+/// A turn of `angle` radians about `axis`.
+pub fn quat_axis_angle(axis: f64[], angle: f64) -> f64[] {
+    let a = unit3(axis)
+    let s = sin(angle / 2.0)
+    return [a[0] * s, a[1] * s, a[2] * s, cos(angle / 2.0)]
+}
+
+/// `a * b` (turn by `b`, then by `a`).
+pub fn quat_mul(a: f64[], b: f64[]) -> f64[] = [
+    a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+    a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+    a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+    a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+]
+
+/// Spherical interpolation from `a` to `b` (the shorter way round).
+pub fn slerp(a: f64[], b: f64[], t: f64) -> f64[] {
+    var d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    var bb = [b[0], b[1], b[2], b[3]]
+    if d < 0.0 {
+        d = -d
+        bb = [-b[0], -b[1], -b[2], -b[3]]
+    }
+    if d > 0.9995 {
+        return quat_normalize([a[0] + (bb[0] - a[0]) * t, a[1] + (bb[1] - a[1]) * t, a[2] + (bb[2] - a[2]) * t, a[3] + (bb[3] - a[3]) * t])
+    }
+    let th = acos(d)
+    let s = sin(th)
+    let wa = sin((1.0 - t) * th) / s
+    let wb = sin(t * th) / s
+    return [a[0] * wa + bb[0] * wb, a[1] * wa + bb[1] * wb, a[2] * wa + bb[2] * wb, a[3] * wa + bb[3] * wb]
+}
+
+/// The matrix of translation `t`, rotation `r` (a quaternion) and scale `s`, applied scale
+/// first (as glTF nodes are).
+pub fn trs(t: f64[], r: f64[], s: f64[]) -> f64[] {
+    let x = r[0]
+    let y = r[1]
+    let z = r[2]
+    let w = r[3]
+    return [
+        (1.0 - 2.0 * (y * y + z * z)) * s[0], 2.0 * (x * y + z * w) * s[0], 2.0 * (x * z - y * w) * s[0], 0.0,
+        2.0 * (x * y - z * w) * s[1], (1.0 - 2.0 * (x * x + z * z)) * s[1], 2.0 * (y * z + x * w) * s[1], 0.0,
+        2.0 * (x * z + y * w) * s[2], 2.0 * (y * z - x * w) * s[2], (1.0 - 2.0 * (x * x + y * y)) * s[2], 0.0,
+        t[0], t[1], t[2], 1.0,
+    ]
+}
+
+// ------------------------------------------------------------------ the screen
+
+/// Where `p` lands on a `w` x `h` screen through `view_proj`: [x, y] in pixels from the top
+/// left, the depth (0 to 1) and whether it is in front of the camera.
+pub fn project(view_proj: f64[], p: f64[], w: f64, h: f64) -> (f64[], f64, bool) {
+    let c = mul_vec(view_proj, [p[0], p[1], p[2], 1.0])
+    if c[3] <= 1e-9 {
+        return ([0.0, 0.0], 1.0, false)
+    }
+    let x = (c[0] / c[3] * 0.5 + 0.5) * w
+    let y = (0.5 - c[1] / c[3] * 0.5) * h
+    return ([x, y], c[2] / c[3], true)
+}
+
+/// The eye position of a view matrix.
+pub fn eye_of(view: f64[]) -> f64[] {
+    let inv = invert(view)
+    return [inv[12], inv[13], inv[14]]
+}

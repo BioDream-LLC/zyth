@@ -1,0 +1,51 @@
+// geo.earcut against earcut.js 2.2.4 (index for index) and the C++ earcut (python mapbox_earcut
+// 2.1: triangle counts and areas): numbers in reference.zyth.
+use geo.earcut.{earcut, deviation, flatten}
+use geo.tests.reference.{DATA}
+
+fn rings_of(v: any) -> f64[][][] {
+    var out: f64[][][] = []
+    for r in v {
+        var ring: f64[][] = []
+        for p in r { ring.push([p[0] as f64, p[1] as f64]) }
+        out.push(ring)
+    }
+    return out
+}
+
+@test
+fn matches_the_cpp_earcut() {
+    let cases = json.parse(DATA).unwrap()["earcut"]
+    for name in ["square", "square_hole", "star12", "star200", "star200_cw_holes", "dude"] {
+        let c = cases[name]
+        let (data, holes) = flatten(rings_of(c["rings"]))
+        let tris = earcut(data, holes)
+        let cpp: i64[] = c["tris"]
+        let js: i64[] = c["js"]
+        assert(tris.len() == cpp.len(), "{name}: {tris.len() / 3} triangles vs {cpp.len() / 3} (C++)")
+        assert(deviation(data, holes, tris) < 1e-12, "{name}: deviation {deviation(data, holes, tris)}")
+        // the very same triangles, index for index, as earcut.js 2.2.4 (the C++ port starts
+        // some rings at another vertex)
+        assert(tris == js, "{name}: not the triangles of earcut.js")
+    }
+}
+
+@test
+fn earcuts_own_expectations() {
+    // from earcut's test/expected.json: dude.json gives 106 triangles
+    let c = json.parse(DATA).unwrap()["earcut"]["dude"]
+    let (data, holes) = flatten(rings_of(c["rings"]))
+    assert(earcut(data, holes).len() / 3 == 106)
+    // README's example
+    assert(earcut([10.0, 0.0, 0.0, 50.0, 60.0, 60.0, 70.0, 10.0]) == [1, 0, 3, 3, 2, 1])
+    // degenerate input gives nothing
+    assert(earcut([0.0, 0.0, 1.0, 1.0, 2.0, 2.0]).len() == 0)
+    assert(earcut([]).len() == 0)
+}
+
+@test
+fn three_numbers_per_vertex() {
+    // dim 3 (x, y, z): z is carried along and ignored
+    let tris = earcut([0.0, 0.0, 5.0, 10.0, 0.0, 5.0, 10.0, 10.0, 5.0, 0.0, 10.0, 5.0], dim: 3)
+    assert(tris.len() == 6)
+}

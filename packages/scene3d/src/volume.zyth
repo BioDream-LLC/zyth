@@ -1,0 +1,838 @@
+//! Volume rendering (STATUS item 37; gfx-vol): a 3D texture of measured values (radar
+//! reflectivity in dBZ) drawn by marching rays through it, with a colour table, front-to-back
+//! blending, an early stop, empty-space skipping, and correct placement among a scene's other
+//! objects. As a lighter option a volume becomes a point cloud (`vol.points(...)`).
+//!
+//!     use scene3d.{Scene, Orbit, cube}
+//!     use scene3d.volume.{Volume, dbz_table}
+//!     var vol = Volume.new(s, dbz, table: dbz_table(), size: [4.0, 4.0, 1.0], z_up: true)
+//!     s.run { f ->
+//!         scene.draw(f, view, aspect: f.aspect)          // opaque things first
+//!         vol.draw(f, view, aspect: f.aspect, scene: scene)
+//!     }
+//!
+//! The volume fills a box: the unit cube around the origin, scaled by `size` (one number or
+//! [x, y, z]), turned by `turn` (a matrix) and moved to `at`, or placed by `model:`. Texture
+//! axis x (the tensor's last axis, W) runs along the box's x, y (H) along y and z (D, the first
+//! axis) along z; `z_up: true` stands the box so that its z points up the scene's y (and its y
+//! away from the viewer, to -z), which is how a radar grid [height, north, east] is stored.
+//!
+//! How it is drawn: the box's back faces are drawn (so it works with the eye inside it); each
+//! pixel's ray is clipped to the box and, when a `scene` (and `meshes`) are given, to the
+//! distance of the nearest opaque thing on that pixel, which a small extra pass draws into a
+//! float surface. Samples are `step` voxels apart, at whole multiples of that step along the
+//! ray. Each adds `1 - exp(-density * alpha * length)` of its colour (the colour table gives
+//! colour and alpha for the value; `length` is the step's length in scene units, so the
+//! picture does not depend on the step), front to back; the ray stops once `stop` (0.99) of the
+//! light is covered. Empty-space skipping: a compute pass keeps the largest value of each
+//! brick of 8 x 8 x 8 voxels (and the voxel around it, which linear filtering also reads); a
+//! ray that enters a brick whose largest value is below the table's first value jumps to the
+//! first sample past it. Those samples would have added nothing, so the picture is the same.
+
+use zyth.gfx
+use scene3d.{cube, mul, translate, perspective, identity, normalize}
+use scene3d.precise.{reversed_perspective}
+use scene3d.tiled.{tiled}
+use scene3d.mat.{invert}
+
+/// The projection for a surface's depth mode: on a `depth: "reversed"` surface (gfx-pass:
+/// cleared to 0, keeps what is greater) scene3d's reversed, infinite one, so that depth-tested
+/// isosurfaces and points still keep the nearest thing; else the standard one.
+pub fn projection_of(reversed: bool, fov: f64, aspect: f64, near: f64 = 0.05, far: f64 = 200.0) -> f64[] {
+    if reversed { return reversed_perspective(fov, aspect, near) }
+    return perspective(fov, aspect, near, far)
+}
+
+// ------------------------------------------------------------------ colour tables
+
+/// A colour table: value `lo + i * step` up to the next one gets `colors[i]` ([r, g, b, alpha],
+/// sRGB colour from 0 to 1, alpha the opacity weight from 0 to 1). Values below `lo` are
+/// clear; values past the last bin take the last colour.
+pub struct ColorTable {
+    lo: f64,
+    step: f64,
+    colors: f64[][],
+}
+
+/// A colour table of `colors` from `lo` in bins of `step`.
+pub fn color_table(lo: f64, step: f64, colors: f64[][]) -> ColorTable = ColorTable { lo: lo, step: step, colors: colors }
+
+/// The US National Weather Service reflectivity colours, 5 to 75 dBZ in bins of 5 dBZ, with
+/// alpha rising from faint drizzle to opaque hail cores.
+pub fn dbz_table() -> ColorTable {
+    let hex = ["04e9e7", "019ff4", "0300f4", "02fd02", "01c501", "008e00", "fdf802", "e5bc00", "fd9500", "fd0000", "d40000", "bc0000", "f800fd", "9854c6", "fdfdfd"]
+    let alpha = [0.02, 0.03, 0.05, 0.08, 0.12, 0.18, 0.25, 0.35, 0.45, 0.6, 0.7, 0.8, 0.9, 1.0, 1.0]
+    var cs: f64[][] = []
+    for i in 0..hex.len() {
+        let h = hex[i]
+        let c = [h[0:2], h[2:4], h[4:6]].map(|x| (int(x, base: 16) as f64) / 255.0)
+        cs.push([c[0], c[1], c[2], alpha[i]])
+    }
+    return ColorTable { lo: 5.0, step: 5.0, colors: cs }
+}
+
+/// The table as a texture of one row (sRGB colour, linear alpha), read with `textureLoad`.
+pub fn table_texture(t: ColorTable) -> any {
+    let rows = t.colors.map(|c| [c[0], c[1], c[2], c[3]])
+    return gfx.texture(tensor.from([rows]).to(f32), format: "rgba8srgb")
+}
+
+// ------------------------------------------------------------------ placement
+
+/// Scale by x, y and z.
+pub fn scale3(x: f64, y: f64, z: f64) -> f64[] = [x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+/// Box z to scene y, box y to scene -z (a grid [height, north, east] standing up).
+pub fn z_up_matrix() -> f64[] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+/// The model matrix of a box: the unit cube around the origin scaled by `size` (a number or
+/// [x, y, z]), stood up when `z_up`, turned by `turn`, moved to `at`.
+pub fn box_model(at: f64[], size: any, z_up: bool, turn: f64[]) -> f64[] {
+    let s: f64[] = if type_of(size) == "list" { size } else { [size as f64, size as f64, size as f64] }
+    let up = if z_up { z_up_matrix() } else { identity() }
+    return mul(mul(mul(translate(at[0], at[1], at[2]), turn), up), scale3(s[0], s[1], s[2]))
+}
+
+/// The inverse of an affine matrix (a 3 x 3 part and a translation; column-major).
+pub fn affine_inverse(m: f64[]) -> f64[] {
+    let a = m[0]
+    let b = m[4]
+    let c = m[8]
+    let d = m[1]
+    let e = m[5]
+    let f = m[9]
+    let g = m[2]
+    let h = m[6]
+    let k = m[10]
+    let det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g)
+    let q = 1.0 / det
+    // rows of the inverse 3 x 3
+    let r = [[(e * k - f * h) * q, (c * h - b * k) * q, (b * f - c * e) * q], [(f * g - d * k) * q, (a * k - c * g) * q, (c * d - a * f) * q], [(d * h - e * g) * q, (b * g - a * h) * q, (a * e - b * d) * q]]
+    let t = [m[12], m[13], m[14]]
+    let ti = [0, 1, 2].map(|i| -(r[i][0] * t[0] + r[i][1] * t[1] + r[i][2] * t[2]))
+    return [r[0][0], r[1][0], r[2][0], 0.0, r[0][1], r[1][1], r[2][1], 0.0, r[0][2], r[1][2], r[2][2], 0.0, ti[0], ti[1], ti[2], 1.0]
+}
+
+/// The inverse transpose of an affine matrix's 3 x 3 part, as a 4 x 4 (for normals).
+pub fn normal_matrix(m: f64[]) -> f64[] {
+    let i = affine_inverse(m)
+    return [i[0], i[4], i[8], 0.0, i[1], i[5], i[9], 0.0, i[2], i[6], i[10], 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+/// The eye of a view matrix (`look_at`'s): -R^T t.
+pub fn eye_of(view: f64[]) -> f64[] {
+    let t = [view[12], view[13], view[14]]
+    return [-(view[0] * t[0] + view[1] * t[1] + view[2] * t[2]), -(view[4] * t[0] + view[5] * t[1] + view[6] * t[2]), -(view[8] * t[0] + view[9] * t[1] + view[10] * t[2])]
+}
+
+/// A texture from a value: a 3D texture as it is, or a tensor [D, H, W] made into one
+/// (`format`, r16f by default: filterable everywhere and exact enough for dBZ).
+pub fn volume_texture(data: any, format: str = "r16f") -> any {
+    if type_of(data).starts_with("tensor") {
+        return gfx.texture3d(data.to(f32), format: format)
+    }
+    return data
+}
+
+// ------------------------------------------------------------------ distances of opaque things
+
+// Draws scene meshes (scene3d's uniforms: view_proj, model, ...) as their distance from the eye.
+const DIST_SHADER: str = r"""
+struct U { view_proj: mat4x4f, model: mat4x4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<uniform> eye: vec4f;
+struct V { @builtin(position) pos: vec4f, @location(0) w: vec3f }
+@vertex fn vs(@location(0) p: vec3f, @location(1) n: vec3f) -> V {
+    var v: V;
+    let w = u.model * vec4f(p, 1.0);
+    v.pos = u.view_proj * w;
+    v.w = w.xyz;
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return vec4f(length(v.w - eye.xyz), 0.0, 0.0, 1.0); }
+"""
+
+/// How far the nearest opaque thing is on each pixel: a float surface the size of the frame,
+/// drawn from scene3d meshes (a `Scene`'s items, isosurfaces) with their own uniforms.
+pub struct Distances {
+    surface: any = None,
+    pipe: any = None,
+    eye: any = None,
+    width: i64 = 0,
+    height: i64 = 0,
+    reversed: bool = false,
+}
+
+impl Distances {
+    /// Draw the distances of `scene`'s meshes and `meshes` (anything with `vertices`,
+    /// `uniforms` and `count`) for frame `f`; gives the surface to bind. `reversed`: the
+    /// meshes' uniforms hold a reversed projection (they were drawn on a `depth: "reversed"`
+    /// surface), so this surface's depth is reversed too.
+    pub fn draw(mut self, f: any, eye: f64[], scene: any, meshes: any[], reversed: bool = false) -> any {
+        if self.width != f.width || self.height != f.height || self.reversed != reversed {
+            self.surface = gfx.surface(width: f.width, height: f.height, format: "rgba16f", depth: if reversed { "reversed" } else { "standard" })
+            self.reversed = reversed
+            self.pipe = self.surface.pipeline(gfx.shader(DIST_SHADER), buffers: [["f32x3", "f32x3"]], depth: true)
+            self.eye = gfx.buffer([0.0, 0.0, 0.0, 0.0])
+            self.width = f.width
+            self.height = f.height
+        }
+        self.eye.write([eye[0], eye[1], eye[2], 0.0])
+        let pipe = self.pipe
+        let eb = self.eye
+        self.surface.frame(clear: [60000.0, 0.0, 0.0, 1.0]) { g ->
+            if scene != None {
+                for it in scene.items {
+                    g.draw(pipe, vertices: [it.vertices], bind: [it.uniforms, eb])
+                }
+            }
+            for m in meshes {
+                if m.count > 0 {
+                    g.draw(pipe, vertices: [m.vertices], count: m.count, bind: [m.uniforms, eb])
+                }
+            }
+        }
+        return self.surface
+    }
+}
+
+// ------------------------------------------------------------------ ray marching
+
+// One volume's numbers in a marcher's uniforms (`VOL_FLOATS` of them, `vol_block` writes them).
+const VOL_STRUCT: str = r"""
+struct Vol {
+    inv: mat4x4f,    // scene to box (the unit cube around the origin)
+    nrm: mat4x4f,    // box gradients to scene normals (the model's inverse transpose)
+    dims: vec4f,     // W, H, D, brick size
+    tab: vec4f,      // lo, step, colours, density
+    opt: vec4f,      // step in voxels, skip (0/1), smooth (0/1), table row
+    light: vec4f,    // toward the light (scene, unit length), ambient
+    misc: vec4f,     // bricks along x, y, z; shading (0 none, 1 gradient, 2 shadows, 3 both)
+    shade: vec4f,    // the change per voxel at which gradient shading is whole
+}
+"""
+
+/// How many numbers one volume takes in a marcher's uniforms.
+pub const VOL_FLOATS: i64 = 56
+
+// Colour tables (one row per volume) and boxes, shared by the marcher and the light pass.
+const MARCH_COMMON: str = r"""
+fn tcolor(tab: vec4f, blend: f32, row: i32, v: f32) -> vec4f {
+    let n = i32(tab.z);
+    let x = (v - tab.x) / tab.y;
+    if (blend > 0.5) {
+        let y = x - 0.5;
+        let i = floor(y);
+        let a = textureLoad(tables, vec2i(clamp(i32(i), 0, n - 1), row), 0);
+        let b = textureLoad(tables, vec2i(clamp(i32(i) + 1, 0, n - 1), row), 0);
+        return mix(a, b, clamp(y - i, 0.0, 1.0));
+    }
+    return textureLoad(tables, vec2i(clamp(i32(floor(x)), 0, n - 1), row), 0);
+}
+// where the ray e + d t enters and leaves the box lo..hi
+fn span_of(lo: vec3f, hi: vec3f, e: vec3f, d: vec3f) -> vec2f {
+    let safe = select(d, vec3f(1e-12), abs(d) < vec3f(1e-12));
+    let inv = 1.0 / safe;
+    let t0 = (lo - e) * inv;
+    let t1 = (hi - e) * inv;
+    return vec2f(max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z)), min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z)));
+}
+"""
+
+// a volume's value at texture point p: linear filtering by the sampler, or by hand from 8
+// texels where the format cannot be filtered (r32f without float32-filterable)
+fn value_fn(i: i64, hand: bool) -> str {
+    let body = if hand {
+        r"""
+    let q = p * dm - 0.5;
+    let f = floor(q);
+    let t = q - f;
+    let hi = vec3i(dm) - 1;
+    let a = clamp(vec3i(f), vec3i(0), hi);
+    let b = clamp(vec3i(f) + 1, vec3i(0), hi);
+    let c00 = mix(textureLoad(vol_#, vec3i(a.x, a.y, a.z), 0).r, textureLoad(vol_#, vec3i(b.x, a.y, a.z), 0).r, t.x);
+    let c10 = mix(textureLoad(vol_#, vec3i(a.x, b.y, a.z), 0).r, textureLoad(vol_#, vec3i(b.x, b.y, a.z), 0).r, t.x);
+    let c01 = mix(textureLoad(vol_#, vec3i(a.x, a.y, b.z), 0).r, textureLoad(vol_#, vec3i(b.x, a.y, b.z), 0).r, t.x);
+    let c11 = mix(textureLoad(vol_#, vec3i(a.x, b.y, b.z), 0).r, textureLoad(vol_#, vec3i(b.x, b.y, b.z), 0).r, t.x);
+    return mix(mix(c00, c10, t.y), mix(c01, c11, t.y), t.z);
+"""
+    } else {
+        "    return textureSampleLevel(vol_#, smp, p, 0.0).r;\n"
+    }
+    return ("fn value_#(p: vec3f, dm: vec3f) -> f32 {\n" + body + "}\n").replace("#", str(i))
+}
+
+// a sample's colour lit: gradient shading (the normal is the value's gradient, pointing to
+// lower values) and the light let through to it (`light_#`, made by `light_volume`)
+const LIT_FN: str = r"""
+fn lit_#(c: vec3f, p: vec3f) -> vec3f {
+    let mode = i32(u.vols[#].misc.w);
+    if (mode == 0) { return c; }
+    let V = u.vols[#];
+    let tr = textureSampleLevel(light_#, smp, p, 0.0).r;
+    let dm = V.dims.xyz;
+    var k = 1.0;
+    if ((mode & 1) != 0) {
+        let h = 1.0 / dm;
+        let g = vec3f(value_#(p + vec3f(h.x, 0.0, 0.0), dm) - value_#(p - vec3f(h.x, 0.0, 0.0), dm),
+                      value_#(p + vec3f(0.0, h.y, 0.0), dm) - value_#(p - vec3f(0.0, h.y, 0.0), dm),
+                      value_#(p + vec3f(0.0, 0.0, h.z), dm) - value_#(p - vec3f(0.0, 0.0, h.z), dm)) * 0.5;
+        let m = length(g);
+        if (m > 0.0) {
+            let n = -normalize((V.nrm * vec4f(g * dm, 0.0)).xyz);
+            k = mix(1.0, max(dot(n, V.light.xyz), 0.0), smoothstep(0.0, V.shade.x, m));
+        }
+    }
+    var through = 1.0;
+    if ((mode & 2) != 0) { through = tr; }
+    return c * (V.light.w + (1.0 - V.light.w) * through * k);
+}
+"""
+
+// where a ray, set up for volume #, starts and ends, and its step
+const SETUP_FN: str = r"""
+    let e# = (u.vols[#].inv * vec4f(eye, 1.0)).xyz + 0.5;
+    let d# = (u.vols[#].inv * vec4f(dir, 0.0)).xyz;
+    var r# = span_of(vec3f(0.0), vec3f(1.0), e#, d#);
+    r#.x = max(r#.x, 0.0);
+    r#.y = min(r#.y, t_end);
+    if (r#.x < r#.y) {
+        t_lo = min(t_lo, r#.x);
+        t_hi = max(t_hi, r#.y);
+        dt = min(dt, u.vols[#].opt.x / length(d# * u.vols[#].dims.xyz));
+    }
+    var full# = vec3i(-1);
+    let dims# = u.vols[#].dims;
+    let tab# = u.vols[#].tab;
+    let opt# = u.vols[#].opt;
+    let nb# = vec3i(u.vols[#].misc.xyz) - 1;
+    let cell# = dims#.w / dims#.xyz;
+"""
+
+// volume #'s part of the sample at t
+const SAMPLE_FN: str = r"""
+        if (t >= r#.x && t <= r#.y) {
+            let p = e# + d# * t;
+            var empty = false;
+            if (opt#.y > 0.5) {
+                let b = clamp(vec3i(floor(p / cell#)), vec3i(0), nb#);
+                // (a brick is looked up once, when the ray enters it)
+                if (any(b != full#)) {
+                    if (textureLoad(bricks_#, b, 0).r < tab#.x) {
+                        empty = true;
+                        next = min(next, span_of(vec3f(b) * cell#, (vec3f(b) + 1.0) * cell#, e#, d#).y);
+                    } else {
+                        full# = b;
+                    }
+                }
+            }
+            if (!empty) {
+                busy = true;
+                let x = value_#(p, dims#.xyz);
+                if (x >= tab#.x) {
+                    let c = tcolor(tab#, opt#.z, i32(opt#.w), x);
+                    let s = tab#.w * c.a;
+                    sig = sig + s;
+                    col = col + lit_#(c.rgb, p) * s;
+                }
+            }
+        } else if (t < r#.x) {
+            next = min(next, r#.x);
+        }
+"""
+
+/// The marching shader for volumes drawn together (`hand[i]`: volume i is filtered by hand)
+/// and `layers` see-through layers (scene3d.compose). Each pixel's ray, from the eye through
+/// the pixel, is clipped to every box and to the opaque distance; samples are a whole number
+/// of steps (plus the pixel's jitter) from the eye, the step being the smallest of the volumes
+/// the ray meets; at each sample every volume there adds its extinction (`density * alpha`)
+/// and its lit colour weighted by it (two media at one place), and the see-through layers are
+/// laid in, front to back, where they lie between samples. Entry points: `vs_box` (one
+/// volume's box, its back faces) and `vs_full` (the whole frame).
+pub fn march_source(hand: bool[], layers: i64, lit: bool[] = []) -> str {
+    let n = hand.len()
+    var s = VOL_STRUCT + r"""
+struct U { inv_vp: mat4x4f, box: mat4x4f, eye: vec4f, frame: vec4f, opt: vec4f VOLS}
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var tables: texture_2d<f32>;
+@group(0) @binding(3) var dist: texture_2d<f32>;
+""".replace("VOLS", if n > 0 { ", vols: array<Vol, {n}> " } else { "" })
+    var b = 4
+    for k in 0..layers {
+        s = s + "@group(0) @binding({b}) var layer_{k}: texture_2d<f32>;\n"
+        b += 1
+    }
+    for i in 0..n {
+        s = s + "@group(0) @binding({b}) var vol_{i}: texture_3d<f32>;\n@group(0) @binding({b + 1}) var bricks_{i}: texture_3d<f32>;\n@group(0) @binding({b + 2}) var light_{i}: texture_3d<f32>;\n"
+        b += 3
+    }
+    s = s + MARCH_COMMON
+    for i in 0..n {
+        // (unlit volumes get no lighting code at all: it costs even when not taken)
+        let shaded = i >= lit.len() || lit[i]
+        s = s + value_fn(i, hand[i]) + (if shaded { LIT_FN } else { r"""fn lit_#(c: vec3f, p: vec3f) -> vec3f { return c; }""" + "\n" }).replace("#", str(i))
+    }
+    s = s + r"""
+struct V { @builtin(position) pos: vec4f }
+@vertex fn vs_box(@location(0) p: vec3f, @location(1) n: vec3f) -> V {
+    var v: V;
+    v.pos = u.box * vec4f(p, 1.0);
+    return v;
+}
+@vertex fn vs_full(@builtin(vertex_index) i: u32) -> V {
+    let q = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: V;
+    v.pos = vec4f(q[i], 0.0, 1.0);
+    return v;
+}
+// a peeled layer's colour (premultiplied) and distance from its rgba16f texel (see
+// scene3d.glass's PEEL_EMIT)
+fn layer_of(l: vec4f) -> vec4f {
+    let w = vec3u(round(l.yzw + 2048.0));
+    let a = f32(((w.x & 15u) << 4u) | (w.y & 15u)) / 255.0;
+    let c = vec3f(w >> vec3u(4u)) / 255.0;
+    return vec4f(c * c * a, a);
+}
+fn layer_distance(l: vec4f) -> f32 { return bitcast<f32>(bitcast<u32>(l.x) | ((u32(round(l.w + 2048.0)) & 15u) << 9u)); }
+// interleaved gradient noise (Jimenez 2014): a different start for neighbouring pixels
+fn noise(q: vec2f) -> f32 { return fract(52.9829189 * fract(dot(floor(q), vec2f(0.06711056, 0.00583715)))); }
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let px = v.pos.xy;
+    let ndc = vec2f(px.x / u.frame.x * 2.0 - 1.0, 1.0 - px.y / u.frame.y * 2.0);
+    let q = u.inv_vp * vec4f(ndc, u.eye.w, 1.0);
+    let eye = u.eye.xyz;
+    let dir = normalize(q.xyz / q.w - eye);
+    var t_end = 3.0e38;
+    if (u.opt.z > 0.5) { t_end = textureLoad(dist, vec2i(px), 0).r; }
+    var t_lo = 3.0e38;
+    var t_hi = 0.0;
+    var dt = 3.0e38;
+"""
+    if layers > 0 {
+        s = s + "    var lay: array<vec4f, {layers}>;\n    var lay_d: array<f32, {layers}>;\n"
+        for k in 0..layers {
+            s = s + "    lay[{k}] = textureLoad(layer_{k}, vec2i(px), 0);\n    lay_d[{k}] = layer_distance(lay[{k}]);\n"
+        }
+    }
+    for i in 0..n {
+        s = s + SETUP_FN.replace("#", str(i))
+    }
+    var dummies = ""
+    for i in 0..n {
+        dummies = dummies + "    if (u.opt.w > 1.5) {{ acc = vec4f(textureSampleLevel(light_{i}, smp, vec3f(0.0), 0.0).r); }}\n"
+    }
+    s = s + r"""
+    let j = noise(px + u.frame.zw) * u.opt.y;
+    var acc = vec4f(0.0);
+    // (never taken: keeps the sampler and the tables in the bindings when no volume reads them)
+    if (u.opt.w > 1.5) { acc = textureSampleLevel(tables, smp, vec2f(0.0), 0.0); }
+DUMMIES
+    var li = 0;
+    if (t_lo < t_hi) {
+        var k = i32(ceil(t_lo / dt - j));
+        for (var guard = 0; guard < 8192; guard++) {
+            let t = (f32(k) + j) * dt;
+            if (t > t_hi || acc.a >= u.opt.x) { break; }
+""".replace("DUMMIES", dummies)
+    if layers > 0 {
+        s = s + r"""
+            while (li < LAYERS && lay_d[li] <= t) {
+                acc = acc + layer_of(lay[li]) * (1.0 - acc.a);
+                li = li + 1;
+            }
+""".replace("LAYERS", str(layers))
+    }
+    s = s + r"""
+            var sig = 0.0;
+            var col = vec3f(0.0);
+            var next = 3.0e38;
+            var busy = false;
+"""
+    for i in 0..n {
+        s = s + SAMPLE_FN.replace("#", str(i))
+    }
+    s = s + r"""
+            if (!busy) {
+                // empty here: to the first sample past the empty bricks (or the next box)
+                k = max(k + 1, i32(ceil(min(next, t_hi + dt) / dt - j)));
+                continue;
+            }
+            if (sig > 0.0) {
+                let a = 1.0 - exp(-sig * dt);
+                acc = acc + vec4f(col / sig * a, a) * (1.0 - acc.a);
+            }
+            k = k + 1;
+        }
+    }
+"""
+    if layers > 0 {
+        s = s + r"""
+    while (li < LAYERS && lay_d[li] < 30000.0 && acc.a < u.opt.x) {
+        acc = acc + layer_of(lay[li]) * (1.0 - acc.a);
+        li = li + 1;
+    }
+""".replace("LAYERS", str(layers))
+    }
+    s = s + r"""
+    if (acc.a <= 0.0) { discard; }
+    return vec4f(acc.rgb / acc.a, acc.a);
+}
+"""
+    return s
+}
+
+// The light that reaches each voxel (of every `every`-th): a march toward the light through
+// the volume, its extinction summed (half-voxel steps), exp(-that) written.
+fn light_source(hand: bool) -> str = r"""
+struct P { dir: vec4f, dims: vec4f, tab: vec4f, out: vec4f }
+@group(0) @binding(0) var<uniform> pr: P;
+@group(0) @binding(1) var vol_0: texture_3d<f32>;
+@group(0) @binding(2) var smp: sampler;
+@group(0) @binding(3) var tables: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read_write> outv: array<f32>;
+""" + MARCH_COMMON + value_fn(0, hand) + r"""
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    let n = vec3u(pr.out.xyz);
+    if (any(id >= n)) { return; }
+    let p = (vec3f(id) + 0.5) / vec3f(n);
+    let d = pr.dir.xyz;
+    let dm = pr.dims.xyz;
+    let exit = span_of(vec3f(0.0), vec3f(1.0), p, d).y;
+    let dt = 0.5 / length(d * dm);
+    var tau = 0.0;
+    // (keeps the sampler in the shader's bindings when the values are filtered by hand)
+    if (pr.out.w < -1.0) { tau = textureSampleLevel(tables, smp, vec2f(0.0), 0.0).r; }
+    var t = dt * 0.5;
+    for (var guard = 0; guard < 4096; guard++) {
+        if (t > exit) { break; }
+        let x = value_0(p + d * t, dm);
+        if (x >= pr.tab.x) { tau = tau + pr.tab.w * tcolor(pr.tab, pr.out.w, 0, x).a * dt; }
+        t = t + dt;
+    }
+    outv[(id.z * n.y + id.y) * n.x + id.x] = exp(-tau);
+}
+"""
+
+// the largest value of each brick and the voxel around it
+const BRICK_SHADER: str = r"""
+struct P { size: u32, nx: u32, ny: u32, nz: u32 }
+@group(0) @binding(0) var<uniform> pr: P;
+@group(0) @binding(1) var vol: texture_3d<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= pr.nx || id.y >= pr.ny || id.z >= pr.nz) { return; }
+    let dmax = vec3i(textureDimensions(vol)) - 1;
+    let lo = clamp(vec3i(id) * i32(pr.size) - 1, vec3i(0), dmax);
+    let hi = clamp(vec3i(id) * i32(pr.size) + i32(pr.size), vec3i(0), dmax);
+    var m = -3.0e38;
+    for (var z = lo.z; z <= hi.z; z++) {
+        for (var y = lo.y; y <= hi.y; y++) {
+            for (var x = lo.x; x <= hi.x; x++) {
+                m = max(m, textureLoad(vol, vec3i(x, y, z), 0).r);
+            }
+        }
+    }
+    out[(id.z * pr.ny + id.y) * pr.nx + id.x] = m;
+}
+"""
+
+fn ceil_div(a: i64, b: i64) -> i64 = (a + b - 1) / b
+
+/// The largest value of each brick of `size` voxels (and the voxel around it) of a 3D
+/// texture, as a 3D r32f texture of one texel a brick (made on the GPU, read back, uploaded:
+/// a few thousand numbers, so it works where 3D storage textures cannot be bound).
+pub fn brick_max(tex: any, size: i64 = 8) -> any {
+    let nx = ceil_div(tex.width, size)
+    let ny = ceil_div(tex.height, size)
+    let nz = ceil_div(tex.depth, size)
+    let out = gfx.buffer(tensor.zeros([nx * ny * nz]))
+    let cs = gfx.compute(gfx.shader(BRICK_SHADER))
+    gfx.dispatch(cs, groups: [ceil_div(nx, 4), ceil_div(ny, 4), ceil_div(nz, 4)], bind: [gfx.buffer([size, nx, ny, nz], type: "u32"), tex, out])
+    let m = out.read()
+    return gfx.texture3d(m.narrow(0, 0, nx * ny * nz).reshape([nz, ny, nx]).to(f32), format: "r32f")
+}
+
+/// The first numbers of a marcher's uniforms: the inverse of `vp` (each pixel's ray), the box
+/// matrix (`vs_box`), the eye, the frame's size and tile, the stop, jitter and whether opaque
+/// distances are bound.
+pub fn march_head(f: any, vp: f64[], box: f64[], eye: f64[], reversed: bool, stop: f64, jitter: f64, use_dist: bool) -> f64[] {
+    var tx = 0.0
+    var ty = 0.0
+    if let Some(t) = f.tile {
+        tx = t["x"] as f64
+        ty = t["y"] as f64
+    }
+    // (a point on each pixel's ray: on the far plane, or 50 near distances away when reversed)
+    return invert(vp) + box + [eye[0], eye[1], eye[2], if reversed { 0.001 } else { 1.0 }] + [f.width as f64, f.height as f64, tx, ty] + [stop, jitter, if use_dist { 1.0 } else { 0.0 }, 0.0]
+}
+
+/// The light let through to each voxel (every `every`-th along each axis) of a volume lit from
+/// `toward` (a direction in the box's own units, toward the light): a compute pass marches from
+/// each one to the light in half-voxel steps and keeps `exp(-sum of density * alpha * length)`,
+/// read back and uploaded as an r16f 3D texture (no 3D storage texture needed), which the
+/// marcher reads filtered.
+pub fn light_volume(tex: any, table: any, t: ColorTable, density: f64, toward: f64[], every: i64 = 1, hand: bool = false, smooth: bool = false) -> any {
+    let nx = ceil_div(tex.width, every)
+    let ny = ceil_div(tex.height, every)
+    let nz = ceil_div(tex.depth, every)
+    let out = gfx.buffer(tensor.zeros([nx * ny * nz]))
+    let cs = gfx.compute(gfx.shader(light_source(hand)))
+    gfx.dispatch(cs, groups: [ceil_div(nx, 4), ceil_div(ny, 4), ceil_div(nz, 4)], bind: [gfx.buffer([toward[0], toward[1], toward[2], 0.0, tex.width as f64, tex.height as f64, tex.depth as f64, 0.0, t.lo, t.step, t.colors.len() as f64, density, nx as f64, ny as f64, nz as f64, if smooth { 1.0 } else { 0.0 }]), tex, gfx.sampler(filter: "linear"), table, out])
+    let m = out.read()
+    return gfx.texture3d(m.narrow(0, 0, nx * ny * nz).reshape([nz, ny, nx]).to(f32), format: "r16f")
+}
+
+/// A 3D texture of measured values in a box, drawn by ray marching.
+pub struct Volume {
+    texture: any,
+    model: f64[],
+    inv: f64[],
+    table: ColorTable,
+    table_tex: any,
+    density: f64,
+    step: f64,
+    stop: f64,
+    skip: bool,
+    smooth: bool,
+    brick: i64,
+    bricks: any,
+    pipe: any,
+    uniforms: any,
+    box: any,
+    sampler: any,
+    no_dist: any,
+    hand: bool = false,
+    dist: Distances = Distances {},
+    fov: f64 = 0.9,
+    near: f64 = 0.05,
+    far: f64 = 200.0,
+    reversed: bool = false,
+    /// how far (0 to 1 of a step) each pixel's first sample is moved by a fixed noise
+    jitter: f64 = 0.0,
+    /// gradient shading and shadows (the light let through, `light_volume`)
+    shade: bool = false,
+    shadows: bool = false,
+    light: f64[] = [0.4, 1.0, 0.6],
+    ambient: f64 = 0.3,
+    shadow_every: i64 = 1,
+    light_tex: any = None,
+}
+
+impl Volume {
+    /// A volume on `surface`: `data` is a 3D texture or a tensor [D, H, W] (made into an r16f
+    /// texture). `table` colours the values (dBZ by default), `density` is the opacity of
+    /// alpha 1 per scene unit, `step` the distance between samples in voxels, `stop` the
+    /// coverage at which a ray stops, `skip` turns empty-space skipping on, `smooth` blends
+    /// between neighbouring colours instead of bins. Placement: `at`, `size`, `turn`, `z_up`,
+    /// or `model`. `filter: "hand"` filters by reading 8 texels in the shader (what is done
+    /// anyway for formats the device cannot filter, such as r32f without float32-filterable).
+    /// `jitter` (0 to 1) moves each pixel's first sample by up to that part of a step, by a
+    /// fixed noise, so that a large `step` gives fine noise instead of wood-grain bands.
+    /// Lighting, from `light` (a scene direction toward the light): `shade: true` shades
+    /// each sample by the value's gradient (lower values outside), `shadows: true` dims it by
+    /// the light the volume lets through to it; `ambient` is what is left in full shade.
+    pub fn new(surface: any, data: any, table: ColorTable = dbz_table(), density: f64 = 4.0, step: f64 = 0.5, stop: f64 = 0.99, skip: bool = true, smooth: bool = false, at: f64[] = [0.0, 0.0, 0.0], size: any = 1.0, turn: f64[] = identity(), z_up: bool = false, model: f64[] = [], brick: i64 = 8, filter: str = "auto", jitter: f64 = 0.0, shade: bool = false, shadows: bool = false, light: f64[] = [0.4, 1.0, 0.6], ambient: f64 = 0.3, shadow_every: i64 = 1) -> Volume {
+        let tex = volume_texture(data)
+        let hand = !gfx.format(tex.format)["filterable"] || filter == "hand"
+        let pipe = surface.pipeline(gfx.shader(march_source([hand], 0, lit: [shade || shadows])), vertex: "vs_box", buffers: [["f32x3", "f32x3"]], cull: "front", blend: "alpha")
+        let m = if model.len() == 16 { model } else { box_model(at, size, z_up, turn) }
+        var v = Volume {
+            texture: tex, model: m, inv: affine_inverse(m), table: table, table_tex: table_texture(table),
+            density: density, step: step, stop: stop, skip: skip, smooth: smooth, brick: brick,
+            bricks: brick_max(tex, brick), pipe: pipe, uniforms: gfx.buffer([0.0; 100]),
+            box: gfx.buffer(cube().data), sampler: gfx.sampler(filter: "linear"),
+            no_dist: gfx.texture(tensor.from([[[60000.0, 0.0, 0.0, 1.0]]]).to(f32), format: "rgba16f"),
+            hand: hand, reversed: surface.depth_mode == "reversed", jitter: jitter, shade: shade, shadows: shadows,
+            light: normalize(light), ambient: ambient, shadow_every: shadow_every,
+        }
+        v.relight()
+        return v
+    }
+
+    /// The light let through (only with `shadows`): made again after the light, the placement
+    /// or the values changed (`set_light`, `place` and `refresh` do it).
+    pub fn relight(mut self) {
+        if !self.shadows {
+            if self.light_tex == None { self.light_tex = gfx.texture3d(tensor.ones([1, 1, 1]).to(f32), format: "r16f") }
+            return
+        }
+        // the light's direction in the box (unit cube) per scene unit
+        let i = self.inv
+        let l = self.light
+        let d = [i[0] * l[0] + i[4] * l[1] + i[8] * l[2], i[1] * l[0] + i[5] * l[1] + i[9] * l[2], i[2] * l[0] + i[6] * l[1] + i[10] * l[2]]
+        self.light_tex = light_volume(self.texture, self.table_tex, self.table, self.density, d, every: self.shadow_every, hand: self.hand, smooth: self.smooth)
+    }
+
+    /// Light from another direction (a scene direction toward the light).
+    pub fn set_light(mut self, light: f64[]) {
+        self.light = normalize(light)
+        self.relight()
+    }
+
+    /// Move the box (a model matrix, as `box_model` makes).
+    pub fn place(mut self, model: f64[]) {
+        self.model = model
+        self.inv = affine_inverse(model)
+        if self.shadows { self.relight() }
+    }
+
+    /// After the texture's values changed (`t.write`, a compute pass): the brick maxima (and
+    /// the light let through) again.
+    pub fn refresh(mut self) {
+        self.bricks = brick_max(self.texture, self.brick)
+        if self.shadows { self.relight() }
+    }
+
+    /// Change the colour table.
+    pub fn set_table(mut self, t: ColorTable) {
+        self.table = t
+        self.table_tex = table_texture(t)
+        if self.shadows { self.relight() }
+    }
+
+    /// This volume's numbers in a marcher's uniforms (`VOL_FLOATS`), its colours in table row
+    /// `row`.
+    pub fn vol_block(self, row: i64) -> f64[] {
+        let t = self.texture
+        let nb = [ceil_div(t.width, self.brick), ceil_div(t.height, self.brick), ceil_div(t.depth, self.brick)]
+        let tb = self.table
+        let mode = (if self.shade { 1.0 } else { 0.0 }) + (if self.shadows { 2.0 } else { 0.0 })
+        return self.inv + normal_matrix(self.model) + [t.width as f64, t.height as f64, t.depth as f64, self.brick as f64] + [tb.lo, tb.step, tb.colors.len() as f64, self.density] + [self.step, if self.skip { 1.0 } else { 0.0 }, if self.smooth { 1.0 } else { 0.0 }, row as f64] + [self.light[0], self.light[1], self.light[2], self.ambient] + [nb[0] as f64, nb[1] as f64, nb[2] as f64, mode] + [tb.step * 0.1, 0.0, 0.0, 0.0]
+    }
+
+    /// The projection a frame `f` of this volume's surface uses: `fov`, `aspect`, the
+    /// surface's depth mode, moved onto the frame's tile in `save_tiled` pictures.
+    pub fn projection(self, f: any, fov: f64, aspect: f64) -> f64[] = tiled(f, projection_of(self.reversed, fov, aspect, self.near, self.far))
+
+    /// Draw in frame `f` seen through `view` (with `fov` and `aspect` as the scene's). Give
+    /// `scene` (a Scene drawn before in this frame) and `meshes` (isosurfaces drawn before) so
+    /// that rays stop at them; without either, the volume is drawn over what is there.
+    pub fn draw(mut self, f: any, view: f64[], aspect: f64 = 1.0, scene: any = None, meshes: any[] = [], fov: f64 = 0.0) {
+        let fv = if fov > 0.0 { fov } else if scene != None { scene.fov } else { self.fov }
+        let vp = mul(self.projection(f, fv, aspect), view)
+        let eye = eye_of(view)
+        let use_dist = scene != None || meshes.len() > 0
+        let dist = if use_dist { self.dist.draw(f, eye, scene, meshes, reversed: self.reversed) } else { self.no_dist }
+        self.uniforms.write(march_head(f, vp, mul(vp, self.model), eye, self.reversed, self.stop, self.jitter, use_dist) + self.vol_block(0))
+        f.draw(self.pipe, vertices: [self.box], bind: [self.uniforms, self.sampler, self.table_tex, dist, self.texture, self.bricks, self.light_tex])
+    }
+
+    /// The lighter option: the voxels at or above `threshold` (every `every`-th along each
+    /// axis) as round points of `size` pixels in the table's colours, made by a compute pass
+    /// and drawn with depth testing like other opaque things (`size` 1 or less: single pixels,
+    /// one vertex each, the cheapest). `jitter` (0 to 1) moves each point
+    /// inside its voxel block by a fixed amount, so they do not line up in rows.
+    pub fn points(self, surface: any, threshold: f64 = 20.0, every: i64 = 1, size: f64 = 3.0, jitter: f64 = 0.0) -> VolumePoints {
+        let t = self.texture
+        let groups = [ceil_div(ceil_div(t.width, every), 4), ceil_div(ceil_div(t.height, every), 4), ceil_div(ceil_div(t.depth, every), 4)]
+        let cs = gfx.compute(gfx.shader(POINTS_MAKE))
+        // points of one pixel are one vertex each (the count is the draw's vertex count);
+        // bigger ones a square of 6 vertices (the count is its instance count)
+        let dot = size <= 1.0
+        let at = if dot { 0.0 } else { 1.0 }
+        let start = if dot { [0, 1, 0, 0] } else { [6, 0, 0, 0] }
+        // counted first, so that the buffer is just big enough
+        let args = gfx.buffer(start, type: "u32")
+        gfx.dispatch(cs, groups: groups, bind: [gfx.buffer([threshold, every as f64, jitter, 0.0, at, 0.0, 0.0, 0.0]), t, args, gfx.buffer([0.0; 4])])
+        let n = args.read()[if dot { 0 } else { 1 }].item() as i64
+        let pts = gfx.buffer(tensor.zeros([n.max(1) * 4]))
+        args.write(start)
+        gfx.dispatch(cs, groups: groups, bind: [gfx.buffer([threshold, every as f64, jitter, n as f64, at, 0.0, 0.0, 0.0]), t, args, pts])
+        let pipe = if dot {
+            surface.pipeline(gfx.shader(POINTS_DRAW), vertex: "vs_dot", buffers: [["f32x4"]], depth: true, topology: "points")
+        } else {
+            surface.pipeline(gfx.shader(POINTS_DRAW), buffers: [{attrs: ["f32x4"], instance: true}], depth: true)
+        }
+        return VolumePoints { points: pts, args: args, pipe: pipe, uniforms: gfx.buffer([0.0; 40]), model: self.model, table: self.table, table_tex: self.table_tex, size: size, fov: self.fov, dot: dot, reversed: surface.depth_mode == "reversed" }
+    }
+}
+
+// ------------------------------------------------------------------ point clouds
+
+const POINTS_MAKE: str = r"""
+// cap 0: only count (in args[at]); otherwise write up to cap points
+struct P { threshold: f32, every: f32, jitter: f32, cap: f32, at: f32, _a: f32, _b: f32, _c: f32 }
+@group(0) @binding(0) var<uniform> pr: P;
+@group(0) @binding(1) var vol: texture_3d<f32>;
+@group(0) @binding(2) var<storage, read_write> args: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> pts: array<vec4f>;
+fn hash(x: u32) -> f32 {
+    var h = x * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    return f32(h) / 4294967295.0;
+}
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    let dims = textureDimensions(vol);
+    let every = u32(pr.every);
+    let c = id * every;
+    if (any(c >= dims)) { return; }
+    let v = textureLoad(vol, vec3i(c), 0).r;
+    if (v < pr.threshold) { return; }
+    let slot = atomicAdd(&args[u32(pr.at)], 1u);
+    if (f32(slot) >= pr.cap) { return; }     // (counting, or no room)
+    let seed = (c.z * dims.y + c.y) * dims.x + c.x;
+    let j = vec3f(hash(seed * 3u), hash(seed * 3u + 1u), hash(seed * 3u + 2u)) - 0.5;
+    let p = (vec3f(c) + 0.5 + j * pr.jitter * pr.every) / vec3f(dims) - 0.5;
+    pts[slot] = vec4f(p, v);
+}
+"""
+
+const POINTS_DRAW: str = r"""
+struct U { view_proj: mat4x4f, model: mat4x4f, view: vec4f, tab: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var table: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) c: vec3f, @location(1) q: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) p: vec4f) -> V {
+    let corners = array(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
+    let q = corners[i];
+    var v: V;
+    let c = u.view_proj * u.model * vec4f(p.xyz, 1.0);
+    v.pos = vec4f(c.xy + q * u.view.z / u.view.xy * c.w, c.z, c.w);
+    let n = i32(u.tab.z);
+    v.c = textureLoad(table, vec2i(clamp(i32(floor((p.w - u.tab.x) / u.tab.y)), 0, n - 1), 0), 0).rgb;
+    v.q = q;
+    return v;
+}
+@vertex fn vs_dot(@location(0) p: vec4f) -> V {
+    var v: V;
+    v.pos = u.view_proj * u.model * vec4f(p.xyz, 1.0);
+    let n = i32(u.tab.z);
+    v.c = textureLoad(table, vec2i(clamp(i32(floor((p.w - u.tab.x) / u.tab.y)), 0, n - 1), 0), 0).rgb;
+    v.q = vec2f(0.0);
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    if (dot(v.q, v.q) > 1.0) { discard; }
+    return vec4f(v.c, 1.0);
+}
+"""
+
+/// A volume as points (`vol.points(...)`).
+pub struct VolumePoints {
+    points: any,
+    args: any,
+    pipe: any,
+    uniforms: any,
+    model: f64[],
+    table: ColorTable,
+    table_tex: any,
+    size: f64,
+    fov: f64,
+    dot: bool,
+    reversed: bool = false,
+}
+
+impl VolumePoints {
+    /// How many points there are (read back from the GPU).
+    pub fn count(self) -> i64 = self.args.read()[if self.dot { 0 } else { 1 }].item() as i64
+
+    /// Draw in frame `f` seen through `view`.
+    pub fn draw(self, f: any, view: f64[], aspect: f64 = 1.0, fov: f64 = 0.0) {
+        let vp = mul(tiled(f, projection_of(self.reversed, if fov > 0.0 { fov } else { self.fov }, aspect)), view)
+        let t = self.table
+        self.uniforms.write(vp + self.model + [f.width as f64, f.height as f64, self.size, 0.0] + [t.lo, t.step, t.colors.len() as f64, 0.0])
+        f.draw(self.pipe, vertices: [self.points], indirect: self.args, bind: [self.uniforms, self.table_tex])
+    }
+}

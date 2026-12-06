@@ -1,0 +1,87 @@
+//! Cascaded shadow maps (STATUS item 50): the maths that splits the camera's view into
+//! cascades and fits a light's orthographic view around each one. Drawing is in
+//! `scene3d.pbr` (`Renderer` with `shadows: true`), which renders each cascade into a depth
+//! surface and looks them up with a comparison sampler.
+//!
+//! Each cascade covers one slice of the camera's view in depth. The slices follow the
+//! "practical" split (a blend of even and logarithmic steps, `lambda`), so the near slices,
+//! where a texel covers fewer pixels, are short. A cascade's light view is fitted around the
+//! slice's bounding sphere (so its size does not change as the camera turns) and moved in
+//! whole texels (so shadow edges do not crawl as the camera moves).
+
+use scene3d.{mul, look_at}
+use scene3d.mat.{ortho, invert, transform_point, add3, sub3, scale3, length3, unit3, cross3, dot3}
+
+/// Where each cascade ends, in view depth from `near` to `far` (a list of `n` numbers).
+pub fn splits(near: f64, far: f64, n: i64, lambda: f64 = 0.75) -> f64[] {
+    var out: f64[] = []
+    for i in 1..n + 1 {
+        let p = (i as f64) / (n as f64)
+        let log = near * pow(far / near, p)
+        let even = near + (far - near) * p
+        out.push(lambda * log + (1.0 - lambda) * even)
+    }
+    return out
+}
+
+/// The eight corners of the part of a perspective view from depth `d0` to `d1` (world
+/// coordinates); `view` is the camera's view matrix.
+pub fn slice_corners(view: f64[], fov: f64, aspect: f64, d0: f64, d1: f64) -> f64[][] {
+    let inv = invert(view)
+    let ty = tan(fov / 2.0)
+    let tx = ty * aspect
+    var out: f64[][] = []
+    for d in [d0, d1] {
+        for sy in [-1.0, 1.0] {
+            for sx in [-1.0, 1.0] {
+                out.push(transform_point(inv, [sx * tx * d, sy * ty * d, -d]))
+            }
+        }
+    }
+    return out
+}
+
+/// One cascade: the light's view-projection, the view depth where it ends, and the size of
+/// one shadow-map texel in world units.
+pub struct Cascade {
+    view_proj: f64[],
+    far: f64,
+    texel: f64,
+    center: f64[],
+    radius: f64,
+}
+
+/// Cascades for a camera (`view`, vertical `fov`, `aspect`, `near`) out to `distance`,
+/// lit from direction `to_sun` (pointing at the sun), on `size` x `size` maps. `reach` is
+/// how far behind a slice (towards the sun) casters are still caught.
+pub fn fit(view: f64[], fov: f64, aspect: f64, near: f64, distance: f64, to_sun: f64[], n: i64 = 3, size: i64 = 1024, reach: f64 = 0.0, lambda: f64 = 0.75) -> Cascade[] {
+    let ends = splits(near, distance, n, lambda: lambda)
+    let l = unit3(to_sun)
+    let up = if abs(l[1]) > 0.99 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }
+    var out: Cascade[] = []
+    var d0 = near
+    for i in 0..n {
+        let d1 = ends[i]
+        let cs = slice_corners(view, fov, aspect, d0, d1)
+        var c = [0.0, 0.0, 0.0]
+        for p in cs { c = add3(c, scale3(p, 0.125)) }
+        var r = 0.0
+        for p in cs { r = max(r, length3(sub3(p, c))) }
+        // (rounded up a little so the sphere, and the map's scale, stay the same while the camera turns)
+        r = ceil(r * 16.0) / 16.0
+        let texel = 2.0 * r / (size as f64)
+        // the centre moved in whole texels, in the light's own axes
+        let ax = unit3(cross3(up, l))
+        let ay = cross3(l, ax)
+        let sx = floor(dot3(c, ax) / texel) * texel
+        let sy = floor(dot3(c, ay) / texel) * texel
+        let sz = dot3(c, l)
+        let cc = add3(add3(scale3(ax, sx), scale3(ay, sy)), scale3(l, sz))
+        let back = r + max(reach, r)
+        let v = look_at(add3(cc, scale3(l, back)), cc, up)
+        let p = ortho(-r, r, -r, r, 0.0, back + r)
+        out.push(Cascade { view_proj: mul(p, v), far: d1, texel: texel, center: cc, radius: r })
+        d0 = d1
+    }
+    return out
+}

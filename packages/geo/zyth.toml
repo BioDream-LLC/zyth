@@ -1,0 +1,4 @@
+[project]
+name = "geo"
+version = "0.1.0"
+description = "Geographic maths in plain Zyth: WGS84 and Earth-centred coordinates, great circles, geodesics, east-north-up frames, map projections, map tiles, GeoJSON, Mapbox vector tiles and polygon triangulation (earcut)"

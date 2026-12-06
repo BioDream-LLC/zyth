@@ -1,0 +1,58 @@
+// Multiple scattering in the sky (item 49's gap, closed by gap-look): Hillaire's 2020 LUT made
+// on the GPU against tests/ref/sky_ms_ref.py (the paper's equations in Python, with the same
+// sampling and with a much finer one), then the sky drawn with and without it: at sunset the sky
+// away from the sun is blue only with light scattered more than once.
+use zyth.gfx
+use scene3d.{mul, perspective, look_at}
+use scene3d.sky.{Sky, multiple_scattering}
+use scene3d.mat.{add3, scale3}
+
+let coarse = [[31, 0, 0.0544668, 0.0602635, 0.0723743], [23, 0, 0.0278782, 0.0312567, 0.0382623], [16, 0, 0.00394299, 0.00351394, 0.00343393], [14, 0, 3.35132e-05, 1.75283e-05, 2.5601e-05], [23, 15, 0.0264937, 0.0248654, 0.0330796], [16, 31, 0.00201512, 0.002, 0.00347044]]
+let fine = [[31, 0, 0.0554378, 0.060778, 0.070865], [23, 0, 0.028523, 0.0313888, 0.0365554], [16, 0, 0.00416231, 0.00336681, 0.00313792], [14, 0, 3.85759e-05, 1.72096e-05, 2.28141e-05], [23, 15, 0.0220658, 0.0209367, 0.0265187], [16, 31, 0.00264586, 0.00256022, 0.00448563]]
+let lut = multiple_scattering().read()
+fn worst_of(lut: any, want: any) -> f64 {
+    var w = 0.0
+    for q in want {
+        for c in 0..3 {
+            let got = lut[q[1] as i64, q[0] as i64, c].item() as f64
+            w = max(w, abs(got - q[2 + c]) / q[2 + c])
+        }
+    }
+    return w
+}
+let wc = worst_of(lut, coarse)
+let wf = worst_of(lut, fine)
+print("multiple scattering LUT, 6 texels: within 3% of the paper's integral sampled as Hillaire's code does: {wc < 0.03}; within {if wf < 0.35 { "35%" } else { "more than 35%" }} of a much finer one (24 x 24 directions, 120 steps)")
+let g = lut[0, 31].tolist()
+print("at the ground with the sun overhead psi_ms is bluer (b > g > r): {g[2] > g[1] && g[1] > g[0]}")
+
+let R = 6360.0
+let s = gfx.surface(width: 64, height: 64, format: "rgba16f")
+var sky = Sky.new(s)
+let eye = [R + 0.1, 0.0, 0.0]
+let up = [1.0, 0.0, 0.0]
+fn sun_at(el: f64) -> f64[] = add3(scale3([1.0, 0.0, 0.0], sin(el * 0.017453292519943295)), scale3([0.0, 0.0, 1.0], cos(el * 0.017453292519943295)))
+fn rgb(px: any, y: i64, x: i64) -> f64[] = [px[y, x, 0].item() as f64, px[y, x, 1].item() as f64, px[y, x, 2].item() as f64]
+// at sunset (the sun 1 degree up in the north), looking south, 30 degrees up
+let vps = mul(perspective(1.0, 1.0, 0.01, 1000.0), look_at(eye, add3(eye, add3(scale3([0.0, 0.0, -1.0], 0.866), scale3(up, 0.5))), up))
+var cols: f64[][] = []
+for on in [false, true] {
+    sky.multiple = on
+    s.frame { f -> sky.draw(f, vps, eye, sun_at(1.0)) }
+    cols.push(rgb(s.read(), 32, 32))
+}
+let single = cols[0]
+let both = cols[1]
+print("sunset, the sky away from the sun: single scattering b/r {round(single[2] / single[0], 2)} (blue: {single[2] > single[0]}), with multiple scattering b/r {round(both[2] / both[0], 2)} (blue: {both[2] > both[0]}), {round(both[2] / single[2], 1)} times brighter in blue")
+// at noon multiple scattering adds light too (most of it the ground's light, albedo 0.3,
+// scattered back down: psi_ms includes that bounce)
+let noon = add3(scale3([1.0, 0.0, 0.0], 0.866), scale3([0.0, 0.0, -1.0], 0.5))
+let vpn = mul(perspective(1.5707963, 1.0, 0.01, 1000.0), look_at(eye, add3(eye, [0.0, 0.0, 1.0]), up))
+var noons: f64[][] = []
+for on in [false, true] {
+    sky.multiple = on
+    s.frame { f -> sky.draw(f, vpn, eye, noon) }
+    noons.push(rgb(s.read(), 10, 32))
+}
+let gain = noons[1][1] / noons[0][1] - 1.0
+print("noon sky, 35 degrees up: multiple scattering adds light: {gain > 0.05}")

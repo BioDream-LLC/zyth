@@ -1,0 +1,183 @@
+// Physically based materials (item 51): the sun's light on three materials against a
+// ray-traced reference of glTF's BRDF, the split-sum table against a plain integral, energy
+// under a uniform sky (white furnace), which way the environment is reflected, normal maps,
+// alpha (mask and blend), emission and occlusion.
+use zyth.gfx
+use scene3d.{sphere, scale, translate, mul}
+use scene3d.pbr.{Renderer, Camera, Environment, Material, material, geometry, geometry_of}
+
+let s = gfx.surface(width: 64, height: 64, format: "rgba16f")
+let cam = Camera { eye: [0.0, 0.0, 3.0], target: [0.0, 0.0, 0.0], fov: 0.9 }
+let ball = geometry_of(sphere(rings: 48, segments: 64))
+
+// 1. the sun alone, against tests/ref/pbr_ref.py (exact sphere, glTF appendix B)
+let ref = {
+    "white plastic": [[32, 32, 0.52979, 0.52979, 0.52979], [20, 24, 0.46118, 0.46118, 0.46118], [24, 40, 0.22771, 0.22771, 0.22771], [40, 24, 0.87353, 0.87353, 0.87353], [44, 40, 0.46979, 0.46979, 0.46979], [30, 18, 0.73474, 0.73474, 0.73474], [16, 32, 0.22755, 0.22755, 0.22755], [36, 46, 0.23752, 0.23752, 0.23752], [26, 30, 0.47597, 0.47597, 0.47597], [38, 34, 0.56085, 0.56085, 0.56085]],
+    "gold": [[32, 32, 0.03822, 0.02928, 0.01284], [20, 24, 0.01092, 0.00837, 0.00367], [24, 40, 0.00529, 0.00405, 0.00178], [40, 24, 5.31404, 4.07066, 1.78583], [44, 40, 0.01040, 0.00797, 0.00349], [30, 18, 0.11990, 0.09184, 0.04029], [16, 32, 0.00500, 0.00383, 0.00168], [36, 46, 0.00512, 0.00393, 0.00172], [26, 30, 0.01965, 0.01505, 0.00660], [38, 34, 0.03909, 0.02994, 0.01313]],
+    "red rough": [[32, 32, 0.42658, 0.03532, 0.03532], [20, 24, 0.37483, 0.03109, 0.03109], [24, 40, 0.18539, 0.01559, 0.01559], [40, 24, 0.61425, 0.05225, 0.05225], [44, 40, 0.38205, 0.03177, 0.03177], [30, 18, 0.58480, 0.04918, 0.04918], [16, 32, 0.18564, 0.01592, 0.01592], [36, 46, 0.19371, 0.01654, 0.01654], [26, 30, 0.38526, 0.03179, 0.03179], [38, 34, 0.45182, 0.03747, 0.03747]],
+}
+let mats = {"white plastic": [1.0, 1.0, 1.0, 0.0, 0.5], "gold": [1.0, 0.766, 0.336, 1.0, 0.3], "red rough": [0.8, 0.05, 0.05, 0.0, 0.9]}
+let black = Environment.uniform([0.0, 0.0, 0.0])
+var worst = 0.0
+for (name, m) in mats.items() {
+    var r = Renderer.new(s, cascades: 0)
+    r.sun([0.5, 0.7, 0.6], intensity: 3.0)
+    r.environment(black)
+    r.add(ball, material(base_color: [m[0], m[1], m[2], 1.0], metallic: m[3], roughness: m[4]), model: scale(2.0))
+    r.prepare(cam)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+    let px = s.read()
+    for p in ref[name] {
+        let g = px[p[1] as i64, p[0] as i64].tolist()
+        for c in 0..3 { worst = max(worst, abs(g[c] / p[2 + c] - 1.0)) }
+    }
+}
+// (most pixels agree within 0.5%; the gold highlight's sharp peak differs by 1.3% in
+// SwiftShader, where the sphere's normals are interpolated a little differently)
+print("sun on 3 materials, 30 pixels: largest difference from the reference below 2%: {worst < 0.02}")
+
+// 2. the BRDF table against tests/ref/lut_ref.py
+let lut_ref = [[0.30, 0.50, 0.7725, 0.0654], [0.70, 0.50, 0.8808, 0.0046], [0.95, 0.80, 0.5577, 0.0001], [0.50, 1.00, 0.4477, 0.0030], [0.20, 0.80, 0.7204, 0.0285]]
+var r0 = Renderer.new(s, cascades: 0)
+let lut = r0.lut.read()
+fn bilinear(t: any, x: f64, y: f64, c: i64) -> f64 {
+    let fx = (x * 64.0 - 0.5).clamp(0.0, 63.0)
+    let fy = (y * 64.0 - 0.5).clamp(0.0, 63.0)
+    let x0 = floor(fx) as i64
+    let y0 = floor(fy) as i64
+    let x1 = min(x0 + 1, 63)
+    let y1 = min(y0 + 1, 63)
+    let ax = fx - (x0 as f64)
+    let ay = fy - (y0 as f64)
+    let top = (t[y0, x0, c].item() as f64) * (1.0 - ax) + (t[y0, x1, c].item() as f64) * ax
+    let bot = (t[y1, x0, c].item() as f64) * (1.0 - ax) + (t[y1, x1, c].item() as f64) * ax
+    return top * (1.0 - ay) + bot * ay
+}
+var lut_worst = 0.0
+for q in lut_ref {
+    lut_worst = max(lut_worst, abs(bilinear(lut, q[0], q[1], 0) - q[2]))
+    lut_worst = max(lut_worst, abs(bilinear(lut, q[0], q[1], 1) - q[3]))
+}
+print("BRDF table, 5 points: within 0.01 of the integral: {lut_worst < 0.01}")
+
+// 3. white furnace: a uniform sky of radiance 1 and no sun
+let white_sky = Environment.uniform([1.0, 1.0, 1.0])
+fn furnace(s: any, cam: Camera, ball: any, env: Environment, m: Material) -> f64 {
+    var r = Renderer.new(s, cascades: 0)
+    r.sun([0.0, 1.0, 0.0], intensity: 0.0)
+    r.environment(env)
+    r.add(ball, m, model: scale(2.0))
+    r.prepare(cam)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+    return s.read()[32, 32, 0].item() as f64
+}
+let fd = furnace(s, cam, ball, white_sky, material(base_color: [1.0, 1.0, 1.0, 1.0], metallic: 0.0, roughness: 0.5))
+let fm = furnace(s, cam, ball, white_sky, material(base_color: [1.0, 1.0, 1.0, 1.0], metallic: 1.0, roughness: 0.5))
+// white plastic: diffuse 1 plus specular F0 (0.04) * A + B; white metal: A + B (the table at n.v = 1)
+let ab = bilinear(lut, 1.0, 0.5, 0) + bilinear(lut, 1.0, 0.5, 1)
+print("white furnace: plastic {round(fd, 2)} (1 + 0.04 A + B), metal {round(fm, 2)} = A + B {abs(fm - ab) < 0.01}")
+
+// 4. which way the environment is reflected: an image with blue above, green below and a
+// yellow band towards +z (u from 0.625 to 0.875), seen in a mirror ball from +z
+var img: f64[][][] = []
+for y in 0..4 {
+    var row: f64[][] = []
+    for x in 0..8 {
+        if y == 0 {
+            row.push([0.0, 0.0, 1.0, 1.0])
+        } else if y == 3 {
+            row.push([0.0, 1.0, 0.0, 1.0])
+        } else if x == 5 || x == 6 {
+            row.push([1.0, 1.0, 0.0, 1.0])
+        } else {
+            row.push([0.3, 0.3, 0.3, 1.0])
+        }
+    }
+    img.push(row)
+}
+let env_img = Environment.from_image(gfx.texture(tensor.from(img), linear: true))
+var rm = Renderer.new(s, cascades: 0)
+rm.sun([0.0, 1.0, 0.0], intensity: 0.0)
+rm.environment(env_img)
+rm.add(ball, material(base_color: [1.0, 1.0, 1.0, 1.0], metallic: 1.0, roughness: 0.0), model: scale(2.0))
+rm.prepare(cam)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rm.draw(f) }
+let mirror = s.read()
+let mc = mirror[32, 32].tolist()
+let mt = mirror[14, 32].tolist()
+let mb = mirror[50, 32].tolist()
+print("mirror ball: centre yellow (+z) {mc[0] > 0.8 && mc[1] > 0.8 && mc[2] < 0.1}, top blue {mt[2] > 0.8 && mt[0] < 0.1}, bottom green {mb[1] > 0.8 && mb[0] < 0.1}")
+var rr = Renderer.new(s, cascades: 0)
+rr.sun([0.0, 1.0, 0.0], intensity: 0.0)
+rr.environment(env_img)
+rr.add(ball, material(base_color: [1.0, 1.0, 1.0, 1.0], metallic: 1.0, roughness: 0.7), model: scale(2.0))
+rr.prepare(cam)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rr.draw(f) }
+let rc = s.read()[32, 32].tolist()
+print("rough metal ball: the centre blurs the band (yellow weaker, sky mixed in) {rc[0] < mc[0] * 0.8 && rc[2] > 0.05}")
+
+// 5. normal maps: a square facing the camera, its normals tilted 30 degrees towards +x by the
+// map; the sun from 45 degrees to the right. Lambert: cos 15 / cos 45 = 1.366 times brighter.
+let quad = geometry([-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0], [0, 1, 2, 0, 2, 3], normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+let quad_t = geometry([-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0], [0, 1, 2, 0, 2, 3], normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0], tangents: [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0])
+let tilted = gfx.texture(tensor.from([[[0.75, 0.5, 0.9330127, 1.0]]]), linear: true)
+fn lit(s: any, cam: Camera, g: any, env: Environment, m: Material, sun: f64[] = [1.0, 0.0, 1.0]) -> f64 {
+    var r = Renderer.new(s, cascades: 0)
+    r.sun(sun, intensity: 3.0)
+    r.environment(env)
+    r.add(g, m)
+    r.prepare(Camera { eye: [0.0, 0.0, 3.0], target: [0.0, 0.0, 0.0], fov: 0.9 })
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+    return s.read()[32, 32, 0].item() as f64
+}
+var plain = material(base_color: [1.0, 1.0, 1.0, 1.0], roughness: 1.0)
+let flat = lit(s, cam, quad, black, plain)
+var bumped = plain
+bumped.normal_texture = tilted
+let by_derivatives = lit(s, cam, quad, black, bumped)
+let by_tangents = lit(s, cam, quad_t, black, bumped)
+print("normal map: {round(by_derivatives / flat, 2)} times brighter (frame from derivatives), {round(by_tangents / flat, 2)} (tangents given); Lambert says 1.37")
+// green tilts towards the texture's up (the bitangent), here +y; the sun from above
+var up_m = plain
+up_m.normal_texture = gfx.texture(tensor.from([[[0.5, 0.75, 0.9330127, 1.0]]]), linear: true)
+let flat_up = lit(s, cam, quad, black, plain, sun: [0.0, 1.0, 1.0])
+print("normal map tilted up: {round(lit(s, cam, quad, black, up_m, sun: [0.0, 1.0, 1.0]) / flat_up, 2)} and {round(lit(s, cam, quad_t, black, up_m, sun: [0.0, 1.0, 1.0]) / flat_up, 2)} times brighter")
+
+// 6. alpha: a mask below its cut-off is not drawn; a half-transparent red over blue
+var cut = material(base_color: [1.0, 0.0, 0.0, 0.4])
+cut.alpha_mode = "MASK"
+cut.unlit = true
+var half = material(base_color: [1.0, 0.0, 0.0, 0.5])
+half.alpha_mode = "BLEND"
+half.unlit = true
+var ra = Renderer.new(s, cascades: 0)
+ra.add(quad, cut, model: translate(-1.0, 0.0, 0.0))
+ra.add(quad, half, model: translate(1.0, 0.0, 0.0))
+ra.prepare(cam)
+s.frame(clear: [0.0, 0.0, 1.0, 1.0]) { f -> ra.draw(f) }
+let al = s.read()
+let left = al[32, 20].tolist()
+let right = al[32, 44].tolist()
+print("alpha: masked out {left[0] < 0.01 && left[2] > 0.99}, blended half and half {abs(right[0] - 0.5) < 0.01 && abs(right[2] - 0.5) < 0.01}")
+
+// 7. emission (HDR, above 1) and occlusion (a quarter of the sky's light)
+var glow = material(base_color: [0.0, 0.0, 0.0, 1.0], emissive: [0.0, 2.0, 0.0])
+var re = Renderer.new(s, cascades: 0)
+re.sun([1.0, 0.0, 1.0], intensity: 0.0)
+re.environment(black)
+re.add(quad, glow)
+re.prepare(cam)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> re.draw(f) }
+let green = s.read()[32, 32, 1].item() as f64
+var open_m = material(base_color: [1.0, 1.0, 1.0, 1.0], roughness: 1.0)
+var shut = open_m
+shut.occlusion_texture = gfx.texture(tensor.from([[[0.25, 0.25, 0.25, 1.0]]]), linear: true)
+var ro = Renderer.new(s, cascades: 0)
+ro.sun([1.0, 0.0, 1.0], intensity: 0.0)
+ro.environment(white_sky)
+ro.add(quad, open_m, model: translate(-1.0, 0.0, 0.0))
+ro.add(quad, shut, model: translate(1.0, 0.0, 0.0))
+ro.prepare(cam)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> ro.draw(f) }
+let oc = s.read()
+print("emission: green {round(green, 2)}; occlusion 0.25: {round((oc[32, 44, 0].item() as f64) / (oc[32, 20, 0].item() as f64), 3)} of the open side's sky light")

@@ -1,0 +1,88 @@
+// A small page made with zyth.web.ui (Zyth's own components, no React): a counter, a list of
+// things to do, and a page that asks the WebAssembly half (a tensor sum) for an answer.
+// Hash routing, so it works from any static server.
+//   zyth build --target npm-jsx app.zyth -o app/zyth-app   (then see README.md)
+use zyth.web.ui.{div, nav, h1, p, ul, li, span, button, input, link, router, route, state, derived, resource, View}
+
+router("hash")
+
+struct Todo {
+    id: i64,
+    text: str,
+    done: bool,
+}
+
+/// The sum of 1, 2, ..., n, worked out on a tensor (so it runs in WebAssembly).
+fn tensor_sum(n: i64) -> i64 {
+    let t = tensor.arange(1, n + 1)
+    return t.sum().item() as i64
+}
+
+fn Counter(start: i64) -> View {
+    var count = state(start)
+    return div(class: "counter") {
+        p(id: "count") { "count: {count}" }
+        button(id: "inc", on_click: || { count += 1 }) { "+1" }
+        button(id: "reset", on_click: || { count = start }) { "reset" }
+    }
+}
+
+fn Todos() -> View {
+    var items: Todo[] = state([])
+    var text = state("")
+    var next = state(1)
+    let left = derived(|| items.filter(|t| !t.done).len())
+    return div(class: "todos") {
+        input(id: "new", value: text, on_input: |e| { text = e.target.value })
+        button(id: "add", on_click: || {
+            if text != "" {
+                items.push(Todo { id: next, text: text, done: false })
+                next += 1
+                text = ""
+            }
+        }) { "add" }
+        p(id: "left") { "{left} left" }
+        ul {
+            for t in items {
+                li(key: t.id, class: if t.done { "done" } else { "" }) {
+                    span(class: "text", on_click: || {
+                        items = items.map(|x| if x.id == t.id { Todo { id: x.id, text: x.text, done: !x.done } } else { x })
+                    }) { t.text }
+                    button(class: "remove", on_click: || { items = items.filter(|x| x.id != t.id) }) { "x" }
+                }
+            }
+        }
+    }
+}
+
+fn Sum() -> View {
+    var n = state(100)
+    let total = resource(|| tensor_sum(n))
+    return div(class: "sum") {
+        button(id: "more", on_click: || { n += 100 }) { "n + 100" }
+        p(id: "total") {
+            match total {
+                Some(t) => "1 + ... + {n} = {t}"
+                None    => "working"
+            }
+        }
+    }
+}
+
+@export
+fn App() -> View {
+    return div {
+        nav {
+            link(to: "/", id: "to-home") { "Home" }
+            link(to: "/todos", id: "to-todos") { "Todos" }
+            link(to: "/sum", id: "to-sum") { "Sum" }
+        }
+        h1(id: "where") { "page {route()}" }
+        match route() {
+            "/"      => Counter(start: 0)
+            "/todos" => Todos()
+            "/sum"   => Sum()
+            _        => p { "nothing at {route()}" }
+        }
+    }
+}

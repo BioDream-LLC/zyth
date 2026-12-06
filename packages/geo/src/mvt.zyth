@@ -1,0 +1,370 @@
+//! Mapbox vector tiles (the MVT 2.1 specification; `.mvt` / `.pbf` tiles of OpenMapTiles,
+//! Mapbox, Protomaps and others) decoded from their protocol-buffer bytes: layers, features,
+//! properties, and geometry commands, into the same `Feature` shape as GeoJSON. Coordinates
+//! come out in tile units (0 to `extent`, y down) or, with `to_lonlat`, in degrees. Tiles
+//! stored compressed (gzip) must be uncompressed first. Checked against python
+//! mapbox-vector-tile 2.2 (tiles encoded and decoded there).
+//!
+//!     use geo.mvt.{decode, to_lonlat}
+//!     let layers = decode(fs.read_bytes("14-8186-5448.mvt")?)?
+//!     let roads = to_lonlat(layers, 14, 8186, 5448).filter(|l| l.name == "transportation")
+use geo.geojson.{Feature}
+use geo.tiles.{row_lat, col_lon}
+
+/// One layer of a tile: its `name`, `extent` (tile units across, usually 4096), the format
+/// `version` and its features.
+pub struct Layer {
+    name: str = "",
+    extent: i64 = 4096,
+    version: i64 = 1,
+    features: Feature[] = [],
+}
+
+/// A reader over protocol-buffer bytes.
+struct Pb {
+    b: i64[],
+    pos: i64 = 0,
+    end: i64 = 0,
+}
+
+impl Pb {
+    fn varint(mut self) -> Result<i64, str> {
+        var v = 0
+        var shift = 0
+        loop {
+            if self.pos >= self.end { return Err("vector tile ends inside a number") }
+            let c = self.b[self.pos]
+            self.pos += 1
+            if shift < 63 {
+                v = v | ((c & 0x7f) << shift)
+            } else if shift == 63 && (c & 1) == 1 {
+                // (the 64th bit: negative int64 values)
+                v = v | (1 << 63)
+            }
+            if c < 0x80 { break }
+            shift += 7
+        }
+        return Ok(v)
+    }
+
+    fn fixed(mut self, n: i64) -> Result<i64, str> {
+        if self.pos + n > self.end { return Err("vector tile ends inside a number") }
+        var v = 0
+        for i in 0..n { v = v | (self.b[self.pos + i] << (8 * i)) }
+        self.pos += n
+        return Ok(v)
+    }
+
+    /// Skip a field of wire type `w`.
+    fn skip(mut self, w: i64) -> Result<(), str> {
+        if w == 0 {
+            self.varint()?
+        } else if w == 1 {
+            self.pos += 8
+        } else if w == 2 {
+            let n = self.varint()?
+            self.pos += n
+        } else if w == 5 {
+            self.pos += 4
+        } else {
+            return Err("vector tile has a field of unknown wire type {w}")
+        }
+        if self.pos > self.end { return Err("vector tile ends inside a field") }
+        return Ok(())
+    }
+
+    fn text(mut self) -> Result<str, str> {
+        let n = self.varint()?
+        if self.pos + n > self.end { return Err("vector tile ends inside a string") }
+        var cs: i64[] = []
+        for i in 0..n { cs.push(self.b[self.pos + i]) }
+        self.pos += n
+        return Ok(utf8(cs))
+    }
+
+    fn packed(mut self) -> Result<i64[], str> {
+        let n = self.varint()?
+        let stop = self.pos + n
+        if stop > self.end { return Err("vector tile ends inside a list") }
+        var out: i64[] = []
+        let saved = self.end
+        self.end = stop
+        while self.pos < stop { out.push(self.varint()?) }
+        self.end = saved
+        return Ok(out)
+    }
+
+    /// A sub-message: a reader limited to its bytes (this one moves past them).
+    fn sub(mut self) -> Result<Pb, str> {
+        let n = self.varint()?
+        if self.pos + n > self.end { return Err("vector tile ends inside a message") }
+        let r = Pb { b: self.b, pos: self.pos, end: self.pos + n }
+        self.pos += n
+        return Ok(r)
+    }
+}
+
+fn utf8(cs: i64[]) -> str {
+    // (code points from UTF-8 bytes; malformed bytes become U+FFFD)
+    var out: str[] = []
+    var i = 0
+    while i < cs.len() {
+        let c = cs[i]
+        var cp = 0xFFFD
+        var n = 1
+        if c < 0x80 {
+            cp = c
+        } else if c >= 0xC0 && c < 0xE0 && i + 1 < cs.len() {
+            cp = ((c & 0x1F) << 6) | (cs[i + 1] & 0x3F)
+            n = 2
+        } else if c >= 0xE0 && c < 0xF0 && i + 2 < cs.len() {
+            cp = ((c & 0x0F) << 12) | ((cs[i + 1] & 0x3F) << 6) | (cs[i + 2] & 0x3F)
+            n = 3
+        } else if c >= 0xF0 && i + 3 < cs.len() {
+            cp = ((c & 0x07) << 18) | ((cs[i + 1] & 0x3F) << 12) | ((cs[i + 2] & 0x3F) << 6) | (cs[i + 3] & 0x3F)
+            n = 4
+        }
+        out.push(chr(cp))
+        i += n
+    }
+    return out.join("")
+}
+
+fn zigzag(n: i64) -> i64 = (n >> 1) ^ (-(n & 1))
+
+/// An IEEE 754 single from its 32 bits.
+pub fn f32_from_bits(bits: i64) -> f64 {
+    let sign = if (bits >> 31) & 1 == 1 { -1.0 } else { 1.0 }
+    let ex = (bits >> 23) & 0xFF
+    let man = bits & 0x7FFFFF
+    if ex == 0 { return sign * (man as f64) * 2.0 ** (-149.0) }
+    if ex == 255 { return if man == 0 { sign / 0.0 } else { 0.0 / 0.0 } }
+    return sign * (1.0 + (man as f64) / 8388608.0) * 2.0 ** ((ex - 127) as f64)
+}
+
+/// An IEEE 754 double from its 64 bits (given as the low and high 32-bit halves).
+pub fn f64_from_halves(lo: i64, hi: i64) -> f64 {
+    let sign = if (hi >> 31) & 1 == 1 { -1.0 } else { 1.0 }
+    let ex = (hi >> 20) & 0x7FF
+    let man = ((hi & 0xFFFFF) as f64) * 4294967296.0 + (lo as f64)
+    if ex == 0 { return sign * man * 2.0 ** (-1074.0) }
+    if ex == 2047 { return if man == 0.0 { sign / 0.0 } else { 0.0 / 0.0 } }
+    return sign * (1.0 + man / 4503599627370496.0) * 2.0 ** ((ex - 1023) as f64)
+}
+
+fn value(mut r: Pb) -> Result<any, str> {
+    var v: any = None
+    while r.pos < r.end {
+        let key = r.varint()?
+        let field = key >> 3
+        let w = key & 7
+        if field == 1 && w == 2 {
+            v = r.text()?
+        } else if field == 2 && w == 5 {
+            v = f32_from_bits(r.fixed(4)?)
+        } else if field == 3 && w == 1 {
+            let lo = r.fixed(4)?
+            let hi = r.fixed(4)?
+            v = f64_from_halves(lo, hi)
+        } else if field == 4 && w == 0 {
+            v = r.varint()?
+        } else if field == 5 && w == 0 {
+            v = r.varint()?
+        } else if field == 6 && w == 0 {
+            v = zigzag(r.varint()?)
+        } else if field == 7 && w == 0 {
+            v = r.varint()? != 0
+        } else {
+            r.skip(w)?
+        }
+    }
+    return Ok(v)
+}
+
+/// Twice the signed area of a ring in tile units (y down): positive for an outer ring.
+fn ring_area(ring: f64[][]) -> f64 {
+    var s = 0.0
+    let n = ring.len()
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        s += a[0] * b[1] - b[0] * a[1]
+    }
+    return s
+}
+
+/// Geometry commands to points, lines or polygons on `f` (kind 1 point, 2 line, 3 polygon).
+fn geometry(f: mut Feature, kind: i64, cmds: i64[]) -> Result<(), str> {
+    var x = 0
+    var y = 0
+    var i = 0
+    var cur: f64[][] = []
+    var parts: f64[][][] = []
+    while i < cmds.len() {
+        let c = cmds[i]
+        i += 1
+        let id = c & 7
+        let count = c >> 3
+        if id == 1 || id == 2 {
+            if id == 1 && cur.len() > 0 {
+                parts.push(cur)
+                cur = []
+            }
+            for _ in 0..count {
+                if i + 1 >= cmds.len() { return Err("vector tile geometry ends inside a command") }
+                x += zigzag(cmds[i])
+                y += zigzag(cmds[i + 1])
+                i += 2
+                cur.push([x as f64, y as f64])
+            }
+        } else if id == 7 {
+            // ClosePath: the ring ends (its first point is not repeated in MVT)
+            if cur.len() > 0 {
+                parts.push(cur)
+                cur = []
+            }
+        } else {
+            return Err("vector tile geometry has an unknown command {id}")
+        }
+    }
+    if cur.len() > 0 { parts.push(cur) }
+    if kind == 1 {
+        for p in parts {
+            for q in p { f.points.push(q) }
+        }
+    } else if kind == 2 {
+        for p in parts { f.lines.push(p) }
+    } else if kind == 3 {
+        // an outer ring (positive area) starts a polygon; holes (negative) join the last one
+        var poly: f64[][][] = []
+        for ring in parts {
+            let a = ring_area(ring)
+            if a == 0.0 { continue }
+            if a > 0.0 && poly.len() > 0 {
+                f.polygons.push(poly)
+                poly = []
+            }
+            if a > 0.0 || poly.len() > 0 {
+                var closed = ring
+                closed.push(ring[0])
+                poly.push(closed)
+            }
+        }
+        if poly.len() > 0 { f.polygons.push(poly) }
+    }
+    return Ok(())
+}
+
+fn feature(mut r: Pb, keys: str[], values: any[]) -> Result<Feature, str> {
+    var f = Feature {}
+    var kind = 0
+    var tags: i64[] = []
+    var cmds: i64[] = []
+    while r.pos < r.end {
+        let key = r.varint()?
+        let field = key >> 3
+        let w = key & 7
+        if field == 1 && w == 0 {
+            f.id = r.varint()?
+        } else if field == 2 && w == 2 {
+            tags = r.packed()?
+        } else if field == 3 && w == 0 {
+            kind = r.varint()?
+        } else if field == 4 && w == 2 {
+            cmds = r.packed()?
+        } else {
+            r.skip(w)?
+        }
+    }
+    f.kind = match kind {
+        1 => "Point",
+        2 => "LineString",
+        3 => "Polygon",
+        _ => "Unknown",
+    }
+    var props: map<str, any> = {}
+    var t = 0
+    while t + 1 < tags.len() {
+        let k = tags[t]
+        let v = tags[t + 1]
+        if k < keys.len() && v < values.len() { props[keys[k]] = values[v] }
+        t += 2
+    }
+    f.properties = props
+    geometry(f, kind, cmds)?
+    return Ok(f)
+}
+
+fn layer(mut r: Pb) -> Result<Layer, str> {
+    var l = Layer {}
+    var keys: str[] = []
+    var values: any[] = []
+    var raw: Pb[] = []
+    while r.pos < r.end {
+        let key = r.varint()?
+        let field = key >> 3
+        let w = key & 7
+        if field == 1 && w == 2 {
+            l.name = r.text()?
+        } else if field == 2 && w == 2 {
+            raw.push(r.sub()?)
+        } else if field == 3 && w == 2 {
+            keys.push(r.text()?)
+        } else if field == 4 && w == 2 {
+            values.push(value(r.sub()?)?)
+        } else if field == 5 && w == 0 {
+            l.extent = r.varint()?
+        } else if field == 15 && w == 0 {
+            l.version = r.varint()?
+        } else {
+            r.skip(w)?
+        }
+    }
+    // features come before their keys and values in many tiles: decode them last
+    for fr in raw { l.features.push(feature(fr, keys, values)?) }
+    return Ok(l)
+}
+
+/// The layers of a vector tile from its bytes (0 to 255 each, as `fs.read_bytes` gives).
+pub fn decode(bytes: i64[]) -> Result<Layer[], str> {
+    var r = Pb { b: bytes, pos: 0, end: bytes.len() }
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        return Err("this vector tile is compressed with gzip: uncompress it first")
+    }
+    var out: Layer[] = []
+    while r.pos < r.end {
+        let key = r.varint()?
+        if key >> 3 == 3 && key & 7 == 2 {
+            out.push(layer(r.sub()?)?)
+        } else {
+            r.skip(key & 7)?
+        }
+    }
+    return Ok(out)
+}
+
+fn lonlat_of(p: f64[], z: i64, x: i64, y: i64, extent: i64) -> f64[] {
+    let e = extent as f64
+    return [col_lon(x as f64 + p[0] / e, z), row_lat(y as f64 + p[1] / e, z)]
+}
+
+/// The layers with tile units turned into `[lon, lat]` degrees, for tile z/x/y.
+pub fn to_lonlat(layers: Layer[], z: i64, x: i64, y: i64) -> Layer[] {
+    var out: Layer[] = []
+    for l in layers {
+        var nl = Layer { name: l.name, extent: l.extent, version: l.version }
+        for f in l.features {
+            var g = Feature { kind: f.kind, properties: f.properties, id: f.id }
+            for p in f.points { g.points.push(lonlat_of(p, z, x, y, l.extent)) }
+            for ln in f.lines { g.lines.push(ln.map(|p| lonlat_of(p, z, x, y, l.extent))) }
+            for poly in f.polygons {
+                var rs: f64[][][] = []
+                for ring in poly { rs.push(ring.map(|p| lonlat_of(p, z, x, y, l.extent))) }
+                g.polygons.push(rs)
+            }
+            nl.features.push(g)
+        }
+        out.push(nl)
+    }
+    return out
+}

@@ -1,0 +1,109 @@
+// Shadows (item 50): cascades that cover the view, a cube's shadow where the sun puts it,
+// no shadow acne on lit ground, each pixel in the cascade its depth calls for, and shadows
+// of things far away.
+use zyth.gfx
+use scene3d.{plane, cube, mul, translate, scale, look_at}
+use scene3d.mat.{project, transform_point, mul_vec, unit3}
+use scene3d.pbr.{Renderer, Camera, Environment, material, geometry_of}
+use scene3d.shadows.{splits, fit, slice_corners}
+
+// the maths: practical splits, and every corner of each slice inside its cascade's box
+let sp = splits(0.1, 100.0, 4, lambda: 0.75)
+let want = [0.75 * 0.1 * pow(1000.0, 0.25) + 0.25 * (0.1 + 99.9 * 0.25), 0.75 * 0.1 * pow(1000.0, 0.5) + 0.25 * (0.1 + 99.9 * 0.5)]
+print("splits {sp.map(|x| round(x, 2))}, as the formula says: {abs(sp[0] - want[0]) < 1e-9 && abs(sp[1] - want[1]) < 1e-9}")
+let view = look_at([3.0, 2.0, 9.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+let cs = fit(view, 0.9, 1.5, 0.1, 60.0, [1.0, 0.7, 0.3], n: 4, size: 1024)
+var inside = true
+var d0 = 0.1
+for c in cs {
+    for p in slice_corners(view, 0.9, 1.5, d0, c.far) {
+        let q = mul_vec(c.view_proj, [p[0], p[1], p[2], 1.0])
+        if abs(q[0]) > 1.0 || abs(q[1]) > 1.0 || q[2] < 0.0 || q[2] > 1.0 { inside = false }
+    }
+    d0 = c.far
+}
+print("4 cascades cover their slices: {inside}; texels {cs.map(|c| round(c.texel, 4))} world units")
+// moving the camera a little moves the cascade's centre by whole texels only
+let cs2 = fit(look_at([3.01, 2.0, 9.003], [0.01, 0.0, 0.003], [0.0, 1.0, 0.0]), 0.9, 1.5, 0.1, 60.0, [1.0, 0.7, 0.3], n: 4, size: 1024)
+let mv = transform_point(cs2[0].view_proj, [0.0, 0.0, 0.0])
+let m0 = transform_point(cs[0].view_proj, [0.0, 0.0, 0.0])
+let shift = abs(mv[0] - m0[0]) * 512.0
+print("a small camera move shifts the near map by whole texels: {abs(shift - round(shift, 0)) < 1e-6}")
+
+// a 1 x 1 x 1 cube on the ground, the sun 45 degrees up in the east (+x): its shadow covers
+// x from -1.5 to -0.5 on the ground. Seen from straight above, lit by the sun only.
+let W = 128
+let s = gfx.surface(width: W, height: W, format: "rgba16f")
+var r = Renderer.new(s, cascades: 3, shadow_size: 1024, shadow_distance: 30.0)
+r.sun([1.0, 1.0, 0.0], intensity: 3.0)
+r.environment(Environment.uniform([0.0, 0.0, 0.0]))
+r.add(geometry_of(plane()), material(base_color: [0.5, 0.5, 0.5, 1.0], roughness: 1.0), model: scale(60.0))
+r.add(geometry_of(cube()), material(), model: translate(0.0, 0.5, 0.0))
+let cam = Camera { eye: [0.0, 8.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, -1.0], fov: 0.6, near: 0.5, far: 100.0 }
+r.prepare(cam)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+let px = s.read()
+let vp = cam.view_proj()
+fn at(px: any, vp: f64[], p: f64[]) -> f64 {
+    let (xy, _, _) = project(vp, p, 128.0, 128.0)
+    return px[xy[1] as i64, xy[0] as i64, 0].item() as f64
+}
+// lit ground: albedo 0.5 / pi * 3 * cos 45 = 0.3376 (and a little specular)
+let lit = at(px, vp, [1.5, 0.0, 1.5])
+print("lit ground {round(lit, 3)}")
+var cases: str[] = []
+for (p, dark) in [([-1.0, 0.0, 0.0], true), ([-1.4, 0.0, 0.2], true), ([-0.6, 0.0, -0.4], true), ([-1.7, 0.0, 0.0], false), ([-1.0, 0.0, 0.75], false), ([-1.0, 0.0, -0.75], false), ([1.0, 0.0, 0.0], false)] {
+    let v = at(px, vp, p)
+    let ok = if dark { v < lit * 0.05 } else { abs(v - lit) < lit * 0.02 }
+    cases.push("{p[0]},{p[2]} {if dark { "shadow" } else { "lit" }} {ok}")
+}
+print("ground: {cases.join("; ")}")
+// no acne: every pixel of a lit patch within 2% of the others
+var lo = 1e9
+var hi = 0.0
+for y in 90..120 {
+    for x in 90..120 {
+        let v = px[y, x, 0].item() as f64
+        lo = min(lo, v)
+        hi = max(hi, v)
+    }
+}
+print("lit patch even (no acne): {hi - lo < lit * 0.02}")
+
+// a long view along the ground: the cascade each pixel uses follows its depth, and a cube
+// 25 units away still casts a shadow
+var r2 = Renderer.new(s, cascades: 3, shadow_size: 1024, shadow_distance: 40.0)
+r2.sun([1.0, 0.5, 0.0], intensity: 3.0)
+r2.environment(Environment.uniform([0.0, 0.0, 0.0]))
+r2.add(geometry_of(plane()), material(base_color: [0.5, 0.5, 0.5, 1.0], roughness: 1.0), model: scale(200.0))
+r2.add(geometry_of(cube()), material(), model: mul(translate(0.0, 1.0, -25.0), scale(2.0)))
+let cam2 = Camera { eye: [0.0, 2.0, 0.0], target: [0.0, 0.0, -10.0], fov: 0.9, near: 0.1, far: 300.0 }
+r2.debug_cascades = true
+r2.prepare(cam2)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r2.draw(f) }
+let dbg = s.read()
+let vp2 = cam2.view_proj()
+let ends = splits(0.1, 40.0, 3)
+var right = 0
+var total = 0
+for z in [-4.0, -5.0, -6.5, -8.0, -12.0, -20.0, -30.0, -36.0] {
+    let p = [0.0, 0.0, z]
+    let (xy, _, _) = project(vp2, p, 128.0, 128.0)
+    let c = dbg[xy[1] as i64, xy[0] as i64].tolist()
+    // the view depth of the point, and the cascade it falls in
+    let depth = -(mul_vec(cam2.view(), [0.0, 0.0, z, 1.0])[2])
+    var k = 0
+    for e in ends { if depth > e { k += 1 } }
+    let want_c = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]][min(k, 3)]
+    total += 1
+    if abs(c[0] - want_c[0]) + abs(c[1] - want_c[1]) + abs(c[2] - want_c[2]) < 0.01 { right += 1 }
+}
+print("cascade by depth (splits {ends.map(|x| round(x, 2))}): {right} of {total} points right")
+r2.debug_cascades = false
+r2.prepare(cam2)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r2.draw(f) }
+let far_px = s.read()
+// the cube's shadow falls west (-x) of it: 2 units high, sun 26.6 degrees up, 4 units long
+let sh = at(far_px, vp2, [-3.0, 0.0, -25.0])
+let beside = at(far_px, vp2, [-3.0, 0.0, -20.0])
+print("the far cube's shadow: {sh < beside * 0.1}, lit beside it {beside > 0.1}")

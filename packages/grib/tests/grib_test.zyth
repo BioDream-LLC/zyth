@@ -1,0 +1,179 @@
+// grib against ecCodes 2.50 (the reference decoder): every file in tests/data was written by
+// ecCodes and read back by it (make_reference.py); the numbers are in reference.zyth.
+use grib.{read, parse, find, Message}
+use grib.tests.reference.{cases}
+
+fn same_num(a: f64, b: f64) -> bool = (a != a && b != b) || a == b
+
+/// The largest difference between our values and ecCodes' (NaN where both are missing; inf
+/// when one is missing and the other is not).
+fn worst(m: Message, want: f64[]) -> f64 {
+    let got = m.data().tolist()
+    assert(got.len() == want.len(), "{got.len()} values, ecCodes has {want.len()}")
+    var w = 0.0
+    for k in 0..got.len() {
+        let a = got[k]
+        let b = want[k]
+        if (a != a) != (b != b) { return 1.0 / 0.0 }
+        if a == a { w = max(w, abs(a - b) / max(abs(b), 1.0)) }
+    }
+    return w
+}
+
+fn has(r: any, k: str) -> bool = r.contains_key(k)
+
+fn check_header(file: str, m: Message, r: any) {
+    let ints = {"edition": m.edition, "discipline": m.discipline, "centre": m.centre, "year": m.year, "month": m.month, "day": m.day, "hour": m.hour, "minute": m.minute, "ni": m.ni, "nj": m.nj, "scan": m.scan, "category": m.category, "number": m.number, "level_type": m.level_type, "forecast_time": m.forecast_time, "points": m.points, "missing": m.missing, "grid_template": m.grid_template, "product_template": m.product_template, "packing_template": m.packing_template, "param1": m.parameter1, "level_type1": m.level_type1}
+    for (k, ours) in ints.items() {
+        if has(r, k) { assert(ours == r[k], "{file}: {k} {ours}, ecCodes {r[k]}") }
+    }
+    assert(m.count == r["values_count"], "{file}: {m.count} values, ecCodes {r["values_count"]}")
+    if m.packing_template != 4 { assert(m.bits == r["bits"], "{file}: {m.bits} bits, ecCodes {r["bits"]}") }
+    // ecCodes gives isobaric levels in hPa
+    let level = if m.level_type == 100 { m.level / 100.0 } else { m.level }
+    assert(level == r["level"] as f64, "{file}: level {level}, ecCodes {r["level"]}")
+    let floats = {"lat1": m.lat1, "lon1": m.lon1, "lat2": m.lat2, "lon2": m.lon2, "di": m.di, "dj": m.dj}
+    for (k, ours) in floats.items() {
+        if !has(r, k) { continue }
+        // (ecCodes gives GRIB2 longitudes from 0 to 360, and GRIB1 ones as written)
+        let o = if k.starts_with("lon") && ours < 0.0 { ours + 360.0 } else { ours }
+        let w = if k.starts_with("lon") && r[k] < 0.0 { r[k] + 360.0 } else { r[k] }
+        assert(abs(o - w) < 1e-9, "{file}: {k} {ours}, ecCodes {r[k]}")
+    }
+}
+
+@test
+fn every_file_matches_eccodes() {
+    var checked = 0
+    for c in cases() {
+        let file = c["file"]
+        let msgs = read("tests/data/{file}").unwrap()
+        let refs = c["messages"]
+        assert(msgs.len() == refs.len(), "{file}: {msgs.len()} fields, ecCodes {refs.len()}")
+        for i in 0..msgs.len() {
+            let m = msgs[i]
+            let r = refs[i]
+            check_header(file, m, r)
+            if r.contains_key("values") {
+                let w = worst(m, r["values"])
+                // relative to the value (or 1): the same doubles, or a last-bit difference
+                assert(w <= 1e-15, "{file} field {i}: values differ from ecCodes by {w}")
+            } else {
+                let d = m.data()
+                let v = d.tolist()
+                var s = 0.0
+                var s2 = 0.0
+                for x in v {
+                    if x == x {
+                        s += x
+                        s2 += x * x
+                    }
+                }
+                assert(abs(s - r["sum"]) <= 1e-9 * abs(r["sum"]) + 1e-6, "{file}: sum {s}, ecCodes {r["sum"]}")
+                assert(abs(s2 - r["sum2"]) <= 1e-9 * abs(r["sum2"]), "{file}: sum of squares {s2}, ecCodes {r["sum2"]}")
+                let every: f64[] = r["every97"]
+                for k in 0..every.len() {
+                    assert(same_num(v[k * 97], every[k]), "{file}: value {k * 97} is {v[k * 97]}, ecCodes {every[k]}")
+                }
+            }
+            checked += 1
+        }
+    }
+    assert(checked == 69, "{checked} fields checked")
+}
+
+@test
+fn names_levels_and_coordinates() {
+    let msgs = read("tests/data/wind850.grib2").unwrap()
+    let u = find(msgs, "UGRD", level: 85000.0).unwrap()
+    let v = find(msgs, "VGRD").unwrap()
+    assert(u.name == "UGRD" && u.unit == "m s-1" && v.number == 3)
+    assert(u.level_name() == "850.0 hPa", u.level_name())
+    assert(u.forecast_time == 6 && u.values.shape == [9, 12])
+    // scanning mode 64: rows from the south
+    assert(u.lats()[0] == 20.0 && u.lats()[8] == 36.0)
+    assert(u.lons()[0] == 230.0 && u.lons()[11] == 252.0)
+    let su = u.south_up()
+    assert(su[1] == [230.0, 20.0, 252.0, 36.0], "{su[1]}")
+    assert(su[0][0, 0].item() == u.values[0, 0].item())
+    let g = read("tests/data/global_wind.grib2").unwrap()
+    let gu = find(g, "UGRD", level: 10.0).unwrap()
+    assert(gu.level_name() == "10.0 m above ground", gu.level_name())
+    let s = gu.south_up()
+    // rows were north to south: flipped
+    assert(s[1] == [0.0, -90.0, 357.5, 90.0], "{s[1]}")
+    assert(s[0][72, 5].item() == gu.values[0, 5].item())
+    match find(g, "TMP") {
+        Ok(_) => assert(false, "found TMP"),
+        Err(e) => assert(e.contains("UGRD at 10.0 m above ground"), e),
+    }
+}
+
+@test
+fn refuses_what_it_does_not_read() {
+    // the GRIB2 sample with its packing template changed to JPEG 2000 (5.40)
+    var b = tensor.from_file("tests/data/simple12.grib2", dtype: u8).to(i64)
+    // section 5 starts after sections 0 (16), 1 (21), 3 (72) and 4 (34): octets 10-11 hold the template
+    let s5 = 16 + 21 + 72 + 34
+    assert(b[s5 + 4].item() == 5, "section 5 is at {s5}")
+    let fixed = tensor.concat([b[0..s5 + 10], tensor.from([50]).to(i64), b[s5 + 11..]]).to(u8)
+    match parse(fixed) {
+        Ok(_) => assert(false, "read spectral data"),
+        Err(e) => assert(e.contains("spectral packing (data template 5.50)"), e),
+    }
+    // simple packing's bytes said to be JPEG 2000: the decoder's complaint, as an error
+    let jp = tensor.concat([b[0..s5 + 10], tensor.from([40]).to(i64), b[s5 + 11..]]).to(u8)
+    match parse(jp) {
+        Ok(_) => assert(false, "read JPEG 2000 that is not"),
+        Err(e) => assert(e.contains("the JPEG 2000 image of data template 5.40 does not decode"), e),
+    }
+    match parse(tensor.from([71, 82, 73, 66, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 16]).to(u8)) {
+        Ok(_) => assert(false, "read edition 3"),
+        Err(e) => assert(e.contains("edition 3; editions 1 and 2 are read"), e),
+    }
+}
+
+/// Where every point is, against ecCodes' `latitudes` and `longitudes`: grids 3.0, 3.10
+/// (Mercator, on a sphere and on WGS84), 3.20 (polar stereographic, north and south), 3.30
+/// (Lambert conformal with one and two standard parallels, sphere and WGS84), 3.40 (Gaussian,
+/// regular and reduced N32), in both editions.
+@test
+fn grids_match_eccodes() {
+    var worst_lat = 0.0
+    var worst_lon = 0.0
+    var checked = 0
+    var kinds: map<str, bool> = {}
+    for c in cases() {
+        let file = c["file"]
+        let msgs = read("tests/data/{file}").unwrap()
+        let refs = c["messages"]
+        for i in 0..msgs.len() {
+            let m = msgs[i]
+            let r = refs[i]
+            let ll = m.latlons().unwrap()
+            let la = ll[0].reshape(ll[0].numel()).tolist()
+            let lo = ll[1].reshape(ll[1].numel()).tolist()
+            let (want_la, want_lo, every) = if r.contains_key("lats") { (r["lats"], r["lons"], 1) } else { (r["lats97"], r["lons97"], 97) }
+            assert(want_la.len() == (la.len() + every - 1) / every, "{file} field {i}: {la.len()} points")
+            for k in 0..want_la.len() {
+                let dla = abs(la[k * every] - want_la[k])
+                assert(dla == dla, "{file} field {i} point {k * every}: latitude {la[k * every]}, ecCodes {want_la[k]}")
+                var dlo = abs(lo[k * every] - want_lo[k]) % 360.0
+                if dlo > 180.0 { dlo = 360.0 - dlo }
+                // (at a pole every longitude is the same place)
+                if abs(want_la[k]) > 89.9999999 { dlo = 0.0 }
+                worst_lat = max(worst_lat, dla)
+                worst_lon = max(worst_lon, dlo)
+                assert(dla < 1e-8 && dlo < 1e-8, "{file} field {i} point {k * every}: ({la[k * every]}, {lo[k * every]}), ecCodes ({want_la[k]}, {want_lo[k]})")
+            }
+            if r.contains_key("lat_sum") {
+                let s = ll[0].sum().item()
+                assert(abs(s - r["lat_sum"]) < 1e-6 * la.len(), "{file}: latitude sum {s}, ecCodes {r["lat_sum"]}")
+            }
+            kinds["{m.edition}/{m.grid_template}{if m.pl.len() > 0 { "r" } else { "" }}"] = true
+            checked += 1
+        }
+    }
+    print("coordinates of {checked} fields: worst {worst_lat} degrees of latitude, {worst_lon} of longitude; grids {kinds.keys()}")
+    assert(checked == 69)
+}

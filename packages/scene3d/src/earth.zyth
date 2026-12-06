@@ -1,0 +1,159 @@
+//! A whole Earth from one picture (STATUS item 36, first part): an ellipsoid mesh with
+//! latitude/longitude texture coordinates, or a geodesic one (a subdivided icosahedron, whose
+//! triangles are nearly equal everywhere, so the poles are not crowded) that finds its texture
+//! coordinates per pixel, and `Earth`, which draws either with an equirectangular picture
+//! (longitude -180 to 180 across, latitude 90 to -90 down) in a scene3d-style camera.
+//!
+//!     use scene3d.earth.{Earth}
+//!     use scene3d.{Orbit}
+//!     let earth = Earth.new(surface, gfx.texture(media.image("world.jpg")), mesh: "geodesic")
+//!     surface.run { f -> earth.draw(f, orbit.view(), aspect: f.aspect) }
+//!
+//! Units: one unit is the equatorial radius (`unit:` changes it); the Earth's axis is +y, so
+//! the north pole is up in scene3d's cameras, and longitude 0 faces +z.
+use zyth.gfx
+use geo.{Ellipsoid, WGS84, to_ecef, radians, unit3}
+use scene3d.{perspective, mul, identity}
+
+/// Vertices x y z nx ny nz u v (8 numbers each, triangles), in scene units.
+pub struct GlobeMesh {
+    data: f64[],
+    count: i64,
+}
+
+/// ECEF metres to scene units with the axis along +y and longitude 0 along +z.
+fn to_scene(p: f64[], k: f64) -> f64[] = [p[1] * k, p[2] * k, p[0] * k]
+
+fn normal_scene(lat: f64, lon: f64) -> f64[] {
+    let a = radians(lat)
+    let b = radians(lon)
+    return [cos(a) * sin(b), sin(a), cos(a) * cos(b)]
+}
+
+/// The ellipsoid as `rings` x `segments` quads with latitude/longitude texture coordinates
+/// (u = (lon + 180) / 360, v = (90 - lat) / 180); the column at 180 degrees is doubled so u runs
+/// from 0 to 1 without wrapping.
+pub fn latlon_globe(rings: i64 = 32, segments: i64 = 64, e: Ellipsoid = WGS84, unit: f64 = 0.0) -> GlobeMesh {
+    let k = if unit > 0.0 { 1.0 / unit } else { 1.0 / e.a }
+    var d: f64[] = []
+    let at = |i: i64, j: i64| -> f64[] {
+        let lat = 90.0 - 180.0 * (i as f64) / (rings as f64)
+        let lon = -180.0 + 360.0 * (j as f64) / (segments as f64)
+        let p = to_scene(to_ecef(lat, lon, 0.0, e), k)
+        let n = normal_scene(lat, lon)
+        return [p[0], p[1], p[2], n[0], n[1], n[2], (j as f64) / (segments as f64), (i as f64) / (rings as f64)]
+    }
+    for i in 0..rings {
+        for j in 0..segments {
+            let a = at(i, j)
+            let b = at(i + 1, j)
+            let c = at(i + 1, j + 1)
+            let f = at(i, j + 1)
+            for v in [a, b, c, a, c, f] {
+                for x in v { d.push(x) }
+            }
+        }
+    }
+    return GlobeMesh { data: d, count: rings * segments * 6 }
+}
+
+/// A geodesic ellipsoid: an icosahedron split `level` times (20 x 4^level triangles), its
+/// points moved onto the ellipsoid. Its texture coordinates (from each point's longitude and
+/// latitude) are for reference: `Earth` finds them per pixel, which needs no seam.
+pub fn geodesic_globe(level: i64 = 4, e: Ellipsoid = WGS84, unit: f64 = 0.0) -> GlobeMesh {
+    let k = if unit > 0.0 { 1.0 / unit } else { 1.0 / e.a }
+    let t = (1.0 + sqrt(5.0)) / 2.0
+    var pts: f64[][] = [[-1.0, t, 0.0], [1.0, t, 0.0], [-1.0, -t, 0.0], [1.0, -t, 0.0], [0.0, -1.0, t], [0.0, 1.0, t], [0.0, -1.0, -t], [0.0, 1.0, -t], [t, 0.0, -1.0], [t, 0.0, 1.0], [-t, 0.0, -1.0], [-t, 0.0, 1.0]]
+    var tris: f64[][][] = []
+    let faces = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]]
+    for f in faces { tris.push([unit3(pts[f[0]]), unit3(pts[f[1]]), unit3(pts[f[2]])]) }
+    for _ in 0..level {
+        var next: f64[][][] = []
+        for tr in tris {
+            let m = |p: f64[], q: f64[]| unit3([p[0] + q[0], p[1] + q[1], p[2] + q[2]])
+            let ab = m(tr[0], tr[1])
+            let bc = m(tr[1], tr[2])
+            let ca = m(tr[2], tr[0])
+            next.push([tr[0], ab, ca])
+            next.push([ab, tr[1], bc])
+            next.push([ca, bc, tr[2]])
+            next.push([ab, bc, ca])
+        }
+        tris = next
+    }
+    var d: f64[] = []
+    for tr in tris {
+        for v in tr {
+            // v is a unit direction in scene axes: x east at lon 90, y north, z lon 0
+            let lat = asin(v[1].clamp(-1.0, 1.0)) * 180.0 / PI
+            let lon = atan2(v[0], v[2]) * 180.0 / PI
+            let p = to_scene(to_ecef(lat, lon, 0.0, e), k)
+            let n = normal_scene(lat, lon)
+            for x in [p[0], p[1], p[2], n[0], n[1], n[2], (lon + 180.0) / 360.0, (90.0 - lat) / 180.0] { d.push(x) }
+        }
+    }
+    return GlobeMesh { data: d, count: tris.len() * 3 }
+}
+
+const EARTH_SHADER: str = r"""
+struct U { view_proj: mat4x4f, model: mat4x4f, light: vec4f, mode: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+struct V { @builtin(position) pos: vec4f, @location(0) n: vec3f, @location(1) uv: vec2f, @location(2) on: vec3f }
+@vertex fn vs(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> V {
+    var v: V;
+    v.pos = u.view_proj * u.model * vec4f(p, 1.0);
+    v.n = (u.model * vec4f(n, 0.0)).xyz;
+    v.on = n;
+    v.uv = uv;
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    var uv = v.uv;
+    if (u.mode.x > 0.5) {
+        // per pixel, from the surface normal (geodetic latitude and longitude)
+        let n = normalize(v.on);
+        uv = vec2f(atan2(n.x, n.z) / 6.283185307 + 0.5, 0.5 - asin(clamp(n.y, -1.0, 1.0)) / 3.141592654);
+    }
+    let c = textureSampleLevel(tex, smp, uv, 0.0);
+    let d = max(dot(normalize(v.n), normalize(u.light.xyz)), 0.0);
+    let shade = mix(1.0, 0.25 + 0.75 * d, u.light.w);
+    return vec4f(c.rgb * shade, 1.0);
+}
+"""
+
+/// The whole Earth from one equirectangular picture.
+pub struct Earth {
+    pipe: any,
+    vertices: any,
+    uniforms: any,
+    texture: any,
+    sampler: any,
+    per_pixel: bool,
+    count: i64,
+    /// placement (a matrix, e.g. `rotate_y(t)` to turn it)
+    model: f64[] = identity(),
+    light: f64[] = [0.4, 0.6, 1.0],
+    /// 0: no shading, 1: lit by `light`
+    shading: f64 = 0.0,
+    fov: f64 = 0.9,
+}
+
+impl Earth {
+    /// `mesh`: "geodesic" (texture coordinates per pixel) or "latlon"; `level` / `rings` set
+    /// how fine.
+    pub fn new(surface: any, texture: any, mesh: str = "geodesic", level: i64 = 4, rings: i64 = 32) -> Earth {
+        let m = if mesh == "geodesic" { geodesic_globe(level) } else { latlon_globe(rings, rings * 2) }
+        let pipe = surface.pipeline(gfx.shader(EARTH_SHADER), buffers: [["f32x3", "f32x3", "f32x2"]], depth: true, cull: "none")
+        return Earth { pipe: pipe, vertices: gfx.buffer(m.data), uniforms: gfx.buffer([0.0] * 40), texture: texture, sampler: gfx.sampler(filter: "linear", wrap: "clamp"), per_pixel: mesh == "geodesic", count: m.count }
+    }
+
+    /// Draw in frame `f` seen through `view` (a scene3d view matrix).
+    pub fn draw(self, f: any, view: f64[], aspect: f64 = 1.0) {
+        let vp = mul(perspective(self.fov, aspect, 0.01, 100.0), view)
+        let l = self.light
+        self.uniforms.write(vp + self.model + [l[0], l[1], l[2], self.shading, if self.per_pixel { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+        f.draw(self.pipe, vertices: [self.vertices], bind: [self.uniforms, self.texture, self.sampler])
+    }
+}

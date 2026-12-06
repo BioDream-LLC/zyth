@@ -1,0 +1,105 @@
+// A realistic sky and sunlight (item 49): the sun's position against NOAA's own code, the sky
+// seen from the ground at noon, at sunset and at night, and the Earth from space (the haze at
+// its edge, the day/night line, city lights on the night side).
+use zyth.gfx
+use scene3d.{mul, perspective, look_at}
+use scene3d.sky.{sun_position, sun_ecef, ecef_dir, Sky, Earth}
+use scene3d.mat.{add3, scale3}
+
+// NOAA Solar Calculator numbers (gml.noaa.gov/grad/solcalc main.js, run in Node): date and time
+// UTC, latitude, longitude, declination, equation of time (minutes), azimuth, elevation
+let noaa = [
+    [2026.0, 6.0, 21.0, 12.0, 0.0, 0.0, 40.0, -105.0, 23.4381, -1.8243, 62.4223, 4.1119],
+    [2026.0, 12.0, 21.0, 18.0, 30.0, 0.0, 40.0, -105.0, -23.4378, 1.7887, 172.7859, 26.2546],
+    [2026.0, 3.0, 20.0, 15.0, 0.0, 0.0, 51.4779, -0.0015, 0.0061, -7.3960, 230.1546, 27.0625],
+    [2000.0, 1.0, 1.0, 12.0, 0.0, 0.0, 0.0, 0.0, -23.0325, -3.3013, 178.0596, 66.9604],
+    [2026.0, 9.0, 23.0, 6.0, 15.0, 0.0, -33.87, 151.21, -0.0987, 7.5287, 283.3234, 19.1626],
+    [2026.0, 12.0, 4.0, 22.0, 0.0, 0.0, 30.27, -97.74, -22.3273, 9.6276, 231.6166, 15.7528],
+    [2026.0, 7.0, 1.0, 2.0, 0.0, 0.0, 64.84, -147.72, 23.1130, -3.8240, 253.9216, 32.9087],
+    [1985.0, 2.0, 17.0, 6.0, 0.0, 0.0, -77.85, 166.67, -11.9897, -14.0879, 284.0049, 15.2927],
+]
+var worst = 0.0
+for c in noaa {
+    let p = sun_position(c[0] as i64, c[1] as i64, c[2] as i64, c[3] as i64, c[4] as i64, c[5], c[6], c[7])
+    for (a, b) in [(p.declination, c[8]), (p.equation_of_time, c[9]), (p.azimuth, c[10]), (p.elevation, c[11])] {
+        worst = max(worst, abs(a - b))
+    }
+}
+print("sun against NOAA: {noaa.len()} cases, largest difference below 0.0001: {worst < 0.0001}")
+// the subsolar point at the June solstice, 12:00 UTC: about 23.44 N, near 0.4 E (the equation of time)
+let ss = sun_position(2026, 6, 21, 12, 0, 0.0, 0.0, 0.0)
+print("subsolar point {round(ss.subsolar_lat, 2)}, {round(ss.subsolar_lon, 2)}")
+
+let R = 6360.0
+let W = 64
+let H = 64
+let s = gfx.surface(width: W, height: H, format: "rgba16f")
+var sky = Sky.new(s)
+// standing at latitude 0, longitude 0, 100 m up: up is +x, north +z, east +y; looking north
+let eye = [R + 0.1, 0.0, 0.0]
+let up = [1.0, 0.0, 0.0]
+let north = [0.0, 0.0, 1.0]
+let vp = mul(perspective(1.5707963, 1.0, 0.01, 1000.0), look_at(eye, add3(eye, north), up))
+fn sun_at(el: f64) -> f64[] = add3(scale3([1.0, 0.0, 0.0], sin(el * 0.017453292519943295)), scale3([0.0, 0.0, 1.0], cos(el * 0.017453292519943295)))
+fn rgb(px: any, y: i64, x: i64) -> f64[] = [px[y, x, 0].item() as f64, px[y, x, 1].item() as f64, px[y, x, 2].item() as f64]
+fn lum(c: f64[]) -> f64 = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+// noon: the sun 60 degrees up behind the camera (to the south)
+let noon = add3(scale3([1.0, 0.0, 0.0], 0.866), scale3([0.0, 0.0, -1.0], 0.5))
+s.frame { f -> sky.draw(f, vp, eye, noon) }
+let a = s.read()
+let high = rgb(a, 2, 32)
+let low = rgb(a, 30, 32)
+let ground = rgb(a, 50, 32)
+print("noon: sky above is blue (b > g > r) {high[2] > high[1] && high[1] > high[0]}, paler at the horizon (b/r {round(high[2] / high[0], 1)} above, {round(low[2] / low[0], 1)} near it), brighter near it {lum(low) > lum(high)}, ground lit {lum(ground) > 0.0}")
+// sunset: the sun 1 degree up, in front of the camera
+s.frame { f -> sky.draw(f, vp, eye, sun_at(1.0)) }
+let b = s.read()
+let glow = rgb(b, 29, 40)
+// the other way (south, away from the sun), the sky high up is less red than by the sun
+// (tests/sky_ms.zyth checks that it is blue there)
+let vps = mul(perspective(1.5707963, 1.0, 0.01, 1000.0), look_at(eye, add3(eye, [0.0, 0.0, -1.0]), up))
+s.frame { f -> sky.draw(f, vps, eye, sun_at(1.0)) }
+let away = rgb(s.read(), 2, 32)
+print("sunset: the sky by the sun is red-orange (r > g > b) {glow[0] > glow[1] && glow[1] > glow[2]}, the sky away from the sun less red (b/r) {away[2] / away[0] > glow[2] / glow[0]}, darker than at noon {lum(away) < lum(high) / 2.0}")
+// night: the sun 18 degrees below the horizon
+s.frame { f -> sky.draw(f, vp, eye, sun_at(-18.0)) }
+let n = s.read()
+print("night: the sky is dark (below 1/1000 of noon) {lum(rgb(n, 2, 32)) < lum(high) / 1000.0}")
+
+// from space, 3 Earth radii out over latitude 0, longitude 0; the sun from the east (+y):
+// the left half of the disc (west, -y) is night, the right half day
+let far = [3.0 * R, 0.0, 0.0]
+let vp2 = mul(perspective(0.8, 1.0, 100.0, 100000.0), look_at(far, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]))
+let day = gfx.texture(tensor.from([[[0.1, 0.3, 0.1, 1.0]]]))
+let lights = gfx.texture(tensor.from([[[1.0, 0.7, 0.3, 1.0]]]))
+var earth = Earth.new(s, day: day, night: lights)
+earth.lights = 0.1
+let sun = [0.0, 1.0, 0.0]
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+    sky.draw(f, vp2, far, sun)
+    earth.draw(f, vp2, sun)
+    sky.haze(f, vp2, far, sun)
+}
+let e = s.read()
+// the disc is about 22 pixels in radius here
+let night_side = rgb(e, 32, 20)
+let day_side = rgb(e, 32, 44)
+print("from space: day side green under blue haze (g > r) {day_side[1] > day_side[0]}, brighter than the night side {lum(day_side) > lum(night_side)}, night side shows the lights (r > g > b) {night_side[0] > night_side[1] && night_side[1] > night_side[2]}")
+var edge_x = 0
+for x in 33..64 {
+    if lum(rgb(e, 32, x)) > 0.0 && edge_x == 0 && lum(rgb(e, 32, x + 1)) == 0.0 { edge_x = x }
+}
+let limb = rgb(e, 32, 56)
+let space = rgb(e, 32, 63)
+let pole = rgb(e, 8, 32)
+print("the haze over the day side's edge is blue {limb[2] > limb[0] && limb[2] > 0.01}, space beyond it black {lum(space) < 1e-6}, a glow above the pole (day/night line) {lum(pole) > 0.0}")
+// the day/night line runs down the middle: going east from the night side, the brightness
+// starts to rise within 2 pixels of x = 32 (and keeps rising through the twilight)
+var best = 0
+for x in 20..44 {
+    if best == 0 && lum(rgb(e, 32, x + 1)) - lum(rgb(e, 32, x)) > 0.005 { best = x }
+}
+print("day/night line at x {abs(best - 32) <= 2}")
+let sunv = sun_ecef(2026, 3, 20, 12, 0, 0.0)
+print("equinox noon UTC: the sun over latitude ~0, longitude ~0: {abs(sunv[0] - 1.0) < 0.002}")

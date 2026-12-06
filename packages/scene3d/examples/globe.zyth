@@ -1,0 +1,128 @@
+// A globe with aircraft and a see-through storm (gfx-pass, STATUS items 41, 42, 48, 57, 58, 59):
+// the Earth at its real size in metres on a reversed-depth surface, drawn relative to the eye;
+// 400 aircraft as points 10 km up; two overlapping see-through storm cells (order-independent
+// transparency); the globe camera (drag, right-drag or Shift-drag to turn and tilt, the wheel
+// to zoom to the cursor, touch, pinch and rotate); click near an aircraft to select it.
+// Keys: f flies to the next city, r starts and stops recording globe.webm, p saves a picture
+// four times the window's size (globe-big.png). A lost GPU is said and the drawing goes on.
+//
+//   cd packages/scene3d
+//   zyth run examples/globe.zyth                   a window
+//   zyth run examples/globe.zyth --png out.png     off screen: one picture, one pick, a 4x picture
+//   zyth build --target web examples/globe.zyth -o site    a page
+use zyth.gfx
+use scene3d.{sphere, cube}
+use scene3d.precise.{World}
+use scene3d.glass.{Glass, GLASS_OUTPUTS}
+use scene3d.globecam.{GlobeCamera, surface_point, WGS84_A, WGS84_F}
+
+// the Earth: the WGS84 ellipsoid, as the globe camera has it
+let R = WGS84_A
+let FLAT = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0 - WGS84_F, 0.0, 0.0, 0.0, 0.0, 1.0]
+let a = args()
+let png = a.find("--png") ?? -1
+let offscreen = png >= 0
+let W = 960
+let H = 600
+let s = if offscreen { gfx.surface(width: W, height: H, depth: "reversed", outputs: GLASS_OUTPUTS) } else { gfx.window(title: "globe", width: W, height: H, depth: "reversed", outputs: GLASS_OUTPUTS, hidpi: true) }
+
+var world = World.new(s, near: 1.0)
+let _ = world.add(sphere(rings: 64, segments: 128), at: [0.0, 0.0, 0.0], size: 2.0 * R, color: [0.18, 0.36, 0.55], turn: FLAT)
+// aircraft: a made-up spread over Europe and the Atlantic, 10 km up (a small random walk)
+var pts: f64[] = []
+var cols: f64[] = []
+var seed = 12345
+fn next(s: i64) -> i64 = (s * 1103515245 + 12345) % 2147483648
+for i in 0..400 {
+    seed = next(seed)
+    let lat = 35.0 + ((seed % 10000) as f64) / 10000.0 * 25.0
+    seed = next(seed)
+    let lon = -30.0 + ((seed % 10000) as f64) / 10000.0 * 50.0
+    let u = surface_point(lat, lon, 10000.0)
+    pts = pts + u
+    cols = cols + [1.0, 0.85, 0.2]
+}
+let jets = world.points(pts, cols)
+// a ground station cube near Zurich, 200 m across
+let zu = surface_point(47.37, 8.54, 100.0)
+let _ = world.add(cube(), at: zu, size: 200.0, color: [0.9, 0.2, 0.2])
+// two storm cells over the Alps, each 60 km across, overlapping
+var glass = Glass.new(s, unit: 10000.0)
+for (lat, lon, c) in [(46.6, 8.2, [0.2, 0.9, 0.3, 0.35]), (46.9, 8.8, [0.9, 0.2, 0.6, 0.35])] {
+    let u = surface_point(lat, lon, 8000.0)
+    let _ = glass.add(sphere(), color: c, at: u, size: 60000.0)
+}
+
+var cam = GlobeCamera.new(lat: 46.0, lon: 8.0, range: 600000.0, tilt: 55.0, heading: 20.0)
+let cities = [(40.71, -74.0, "New York"), (51.51, -0.13, "London"), (46.6, 8.4, "the Alps"), (35.68, 139.69, "Tokyo")]
+var city = 0
+
+fn draw(f: any, world: World, glass: Glass, cam: GlobeCamera) {
+    let rot = cam.rotation()
+    let eye = cam.eye()
+    world.draw(f, eye, rot, aspect: f.aspect)
+    glass.draw(f, world.view_proj(rot, f.aspect, f), eye)
+}
+
+if offscreen {
+    s.frame(clear: [0.0, 0.0, 0.02, 1.0]) { f -> draw(f, world, glass, cam) }
+    s.save(a[png + 1])
+    // pick the aircraft nearest the middle of the picture
+    var best = -1
+    var bd = 1e18
+    for i in 0..400 {
+        let q = cam.project([pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]], W as f64, H as f64)
+        let d = (q[0] - 480.0) * (q[0] - 480.0) + (q[1] - 300.0) * (q[1] - 300.0)
+        if q[2] > 0.0 && d < bd {
+            bd = d
+            best = i
+        }
+    }
+    let q = cam.project([pts[best * 3], pts[best * 3 + 1], pts[best * 3 + 2]], W as f64, H as f64)
+    match world.pick(q[0] + 2.0, q[1] + 1.0, cam.eye(), cam.rotation()) {
+        Some(h) => print("picked {h.kind} {h.index} (nearest the middle: {best}), {(h.depth / 1000.0).round()} km away")
+        None => print("picked nothing")
+    }
+    let big = s.save_tiled(a[png + 1].replace(".png", "-big.png"), width: W * 4, height: H * 4, clear: [0.0, 0.0, 0.02, 1.0]) { f -> draw(f, world, glass, cam) }
+    print("saved {a[png + 1]} and a {big["width"]} x {big["height"]} picture in {big["tiles"]} tiles")
+    exit(0)
+}
+
+var recording = false
+var down: f64[] = []
+s.run(clear: [0.0, 0.0, 0.02, 1.0]) { f ->
+    for e in f.events {
+        let k: str = e["kind"]
+        if k == "device_lost" { print("the GPU was lost ({e["reason"]}): everything was made again") }
+        if k == "mouse_down" && e["button"] == "left" { down = [e["x"], e["y"]] }
+        // a click (no drag): what is there
+        if k == "mouse_up" && down.len() == 2 && abs(e["x"] - down[0]) + abs(e["y"] - down[1]) < 3.0 {
+            match world.pick(e["x"], e["y"], cam.eye(), cam.rotation()) {
+                Some(h) => print(if h.kind == "points" { "aircraft {h.index}, {(h.depth / 1000.0).round()} km away" } else { "{h.kind} {h.item} at {h.position}" })
+                None => print("nothing there")
+            }
+        }
+        if k == "key_down" && e["key"] == "f" {
+            let (lat, lon, name) = cities[city % cities.len()]
+            city += 1
+            print("flying to {name}")
+            cam.fly_to(lat, lon, range: 300000.0, tilt: 50.0, seconds: 4.0)
+        }
+        if k == "key_down" && e["key"] == "r" {
+            if recording {
+                let r = s.stop_recording()
+                print("recorded {r["frames"]} frames into {r["path"]}")
+            } else {
+                s.record("globe.webm", fps: 30)
+                print("recording globe.webm (r again to stop)")
+            }
+            recording = !recording
+        }
+        if k == "key_down" && e["key"] == "p" {
+            let r = s.save_tiled("globe-big.png", width: f.width * 4, height: f.height * 4, clear: [0.0, 0.0, 0.02, 1.0]) { t -> draw(t, world, glass, cam) }
+            print("saved globe-big.png ({r["width"]} x {r["height"]})")
+        }
+    }
+    cam.update(f)
+    draw(f, world, glass, cam)
+}

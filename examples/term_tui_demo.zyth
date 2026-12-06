@@ -1,0 +1,89 @@
+// A tour of zyth.tui: every kind of widget on three tabs and a help dialog.
+// Keys: Tab and Shift+Tab move the focus, Left/Right on the tabs change page, ? opens the
+// help, q (outside a text box) or Ctrl-C quits. The mouse works too.
+use zyth.tui
+use zyth.math
+
+fn update(s, m) {
+    var s = s
+    if m.kind == "tick" {
+        s.n += 1
+        s.wave.push(round(50.0 + 40.0 * math.sin(s.n as f64 * 0.2), 1))
+        if s.wave.len() > 80 {
+            s.wave.pop_front()
+        }
+    } else if m.kind == "change" && m.id == "name" {
+        s.name = m.value
+    } else if m.kind == "change" && m.id == "notes" {
+        s.notes = m.value
+    } else if m.kind == "change" && m.id == "news" {
+        s.news = m.value
+    } else if m.kind == "select" && (m.id == "size" || m.id == "colour" || m.id == "files" || m.id == "langs") {
+        s.said = "{m.id}: {m.value}"
+    } else if m.kind == "submit" && m.id == "name" {
+        s.said = "hello, {m.value}"
+    } else if m.kind == "click" && m.id == "greet" {
+        s.said = "hello, {if s.name == "" { "you" } else { s.name }}"
+    } else if m.kind == "click" && m.id == "close" || m.kind == "close" {
+        s.help = false
+    } else if m.kind == "key" && m.key == "?" {
+        s.help = true
+    } else if m.kind == "key" && m.key == "q" {
+        return tui.quit()
+    }
+    return s
+}
+
+fn forms(s) {
+    return tui.column([
+        tui.input(id: "name", value: s.name, placeholder: "your name", title: "Name", border: "rounded"),
+        tui.textarea(id: "notes", value: s.notes, line_numbers: true, title: "Notes", border: "rounded", size: "1fr"),
+        tui.row([
+            tui.checkbox("Send me news", s.news, id: "news"),
+            tui.radio(["small", "medium", "large"], id: "size", horizontal: true),
+        ], gap: 2, size: 1),
+        tui.row([tui.select(["red", "green", "blue"], id: "colour", size: 12), tui.button("Greet", id: "greet")], gap: 2, size: 1),
+    ], gap: 1)
+}
+
+fn data() {
+    let langs = [["Zyth", 2026, "compiled"], ["Python", 1991, "interpreted"], ["Rust", 2015, "compiled"], ["Go", 2009, "compiled"], ["Lua", 1993, "interpreted"]]
+    let files = [{label: "src", expanded: true, children: [{label: "main.zyth"}, {label: "ui", children: [{label: "view.zyth"}, {label: "update.zyth"}]}]}, {label: "README.md"}]
+    return tui.row([
+        tui.table(langs, columns: ["Language", {title: "Year", align: "right"}, "Kind"], id: "langs", title: "Languages", border: "rounded", resizable: true, size: "2fr"),
+        tui.tree(files, id: "files", title: "Files", border: "rounded"),
+        tui.list((1..=30).map(|i| "row {i}"), id: "rows", multi: true, title: "Pick rows", border: "rounded"),
+    ], gap: 1)
+}
+
+fn charts(s) {
+    let last = s.wave.last() ?? 0.0
+    return tui.grid([
+        tui.line_chart([{name: "wave", data: s.wave}], y_range: [0, 100], title: "Line chart", border: "rounded", col_span: 2),
+        tui.panel(tui.bar_chart([("mon", 3), ("tue", 7), ("wed", 5), ("thu", 9)], bar_width: 3), title: "Bars", border: "rounded"),
+        tui.column([
+            tui.gauge(last / 100.0, label: "{last}%", title: "Gauge"),
+            tui.progress((s.n % 50) as f64 / 50.0, label: "working"),
+            tui.sparkline(s.wave, max: 100),
+            tui.spinner(label: "live"),
+        ]),
+        tui.canvas([tui.draw_circle(10, 5, 4), tui.draw_line(0, 0, 20, 10), tui.draw_text(1, 9, "canvas")], x: [0, 20], y: [0, 10], title: "Canvas", border: "rounded", col_span: 2),
+    ], columns: [{size: "1fr", min: 20}, "1fr", "1fr"])
+}
+
+fn view(s) {
+    return tui.column([
+        tui.row([tui.text("zyth.tui tour", style: "accent bold"), tui.text(s.said, style: "success", align: "right")], size: 1),
+        tui.tabs(["Forms", "Data", "Charts"], pages: [forms(s), data(), charts(s)], id: "tabs"),
+        tui.key_hints([("tab", "focus"), ("←/→", "tabs"), ("?", "help"), ("q", "quit")]),
+        if s.help {
+            tui.dialog(tui.column([
+                tui.text("Tab moves the focus. Arrows move inside lists, tables and trees. Space marks rows. Click anything.", wrap: true),
+                tui.button("Close", id: "close"),
+            ], gap: 1), title: "Help", id: "help", width: 40)
+        } else { None },
+    ])
+}
+
+let start = {n: 0, wave: [], name: "", notes: "first line\nsecond line", news: true, said: "", help: false}
+tui.run(init: start, update: update, view: view, tick: 0.2, title: "zyth.tui tour")

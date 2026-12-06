@@ -1,0 +1,250 @@
+//! Wind on the globe (STATUS item 56): particles carried by a geographic `WindField` over
+//! `scene3d.globe`'s tiled globe, with fading trails that stay right while the camera moves.
+//!
+//!     use scene3d.globe.{Globe, GlobeControl}
+//!     use scene3d.wind.{WindField}
+//!     use scene3d.globewind.{GlobeWind}
+//!     let field = WindField.new(u, v, bounds: [0.0, -90.0, 359.0, 90.0], geographic: true, ellipsoid: true, scale: 3000.0)
+//!     var wind = GlobeWind.new(w, field, count: 65536)
+//!     w.run { f ->
+//!         let cam = control.camera_on(globe)
+//!         globe.update(cam, f.width, f.height)
+//!         wind.step(f.dt)                     // moves the particles, fades and draws the trails
+//!         globe.draw(f, cam)
+//!         wind.draw(f, cam, globe)            // the trails laid on the globe, then the particles
+//!     }
+//!
+//! How: the particles move in longitude and latitude (on the WGS84 ellipsoid with
+//! `ellipsoid: true`: metres become degrees through the radii of curvature at each latitude),
+//! so the trails are kept in a longitude/latitude picture (`Trails` on an rgba16f surface of
+//! `width` x `height`, row 0 at the north edge). `Drape` lays any such picture on the globe:
+//! it draws the tiles the globe chose this frame again (the same vertices, so terrain, the
+//! polar caps and the change to a flat map (`globe.morph`) are followed), finds each pixel's
+//! latitude and longitude from its place on the ellipsoid, and reads the picture there. The
+//! trails therefore never have to be redrawn when the camera moves. Each particle's head is
+//! also drawn where it is on the ellipsoid (`heads`), as a dot of `head_size` pixels, on the
+//! globe (morph 0; on a flat map the trails alone show the particles).
+//!
+//! Arrows, streamlines and wind barbs are drawn the same way: into a longitude/latitude
+//! surface (`latlon_view(bounds)` maps it), then draped (`wind.barbs_on` and friends in
+//! scene3d.barbs and scene3d.wind use field units, which are degrees here).
+
+use zyth.gfx
+use geo.{sub3}
+use scene3d.globe.{Globe, Camera}
+use scene3d.wind.{WindField, Particles, Trails, ortho, speed_stops, FIELD_WGSL, WGS84_E2}
+use scene3d.playback.{palette}
+
+// ------------------------------------------------------------------ drape
+
+// the globe's own tile uniform (binding 0, as globe.zyth writes it each frame), then the
+// drape's: eye (ECEF, f32), bounds of the picture [west, south, east, north], k (wrap 0/1,
+// opacity, e squared, premultiplied 0/1)
+const DRAPE_WGSL: str = r"""
+struct U { vp: mat4x4f, rg: vec4f, rf: vec4f, uvt: vec4f, uvc: vec4f, light: vec4f, tint: vec4f, pu: vec4f }
+struct D { eye: vec4f, b: vec4f, k: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<uniform> d: D;
+@group(0) @binding(2) var pic: texture_2d<f32>;
+@group(0) @binding(3) var smp: sampler;
+struct V { @builtin(position) pos: vec4f, @location(0) p: vec3f }
+@vertex fn vs(@location(0) g: vec3f, @location(1) f: vec3f, @location(2) uv: vec2f, @location(3) n: vec3f) -> V {
+    let t = u.rg.w;
+    let w = mix(u.rg.xyz + g, u.rf.xyz + f, t);
+    var v: V;
+    v.pos = u.vp * vec4f(w, 1.0);
+    // a few depth steps in front of the globe's own surface (the same vertices drawn again)
+    v.pos.z = v.pos.z - 4.8e-7 * v.pos.w;
+    // where this vertex is on the globe (Earth-centred), whatever the morph
+    v.p = d.eye.xyz + u.rg.xyz + g;
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let p = v.p;
+    let lon = degrees(atan2(p.y, p.x));
+    let lat = degrees(atan2(p.z, length(p.xy) * (1.0 - d.k.z)));
+    var x = (lon - d.b.x) / (d.b.z - d.b.x);
+    if (d.k.x > 0.5) { x = x - floor(x); }
+    let y = (d.b.w - lat) / (d.b.w - d.b.y);
+    if (x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) { discard; }
+    let c = textureSampleLevel(pic, smp, vec2f(x, y), 0.0);
+    let a = clamp(c.a, 0.0, 1.0);
+    if (a <= 0.0) { discard; }
+    // premultiplied pictures (the trails) are divided back for the "alpha" blend
+    let rgb = select(c.rgb, c.rgb / a, d.k.w > 0.5);
+    return vec4f(rgb, a * d.k.y);
+}
+"""
+
+/// A picture over longitudes and latitudes (a texture or a surface; row 0 at `bounds`' north
+/// edge, column 0 at its west edge) laid on a `Globe`. `wrap: true` for a picture that goes all
+/// the way round (its east edge meets its west edge). Draw it after `globe.draw` in the same
+/// frame, with the same camera.
+pub struct Drape {
+    pipe: any,
+    sampler: any,
+    uniforms: any,
+    indices: map<str, any> = {},
+    bounds: f64[],
+    wrap: bool,
+    opacity: f64 = 1.0,
+    premultiplied: bool = false,
+}
+
+impl Drape {
+    pub fn new(surface: any, bounds: f64[] = [-180.0, -90.0, 180.0, 90.0], wrap: ?bool = None, opacity: f64 = 1.0, premultiplied: bool = false, filter: str = "linear") -> Drape {
+        let round = wrap ?? (abs(bounds[2] - bounds[0] - 360.0) < 0.000001)
+        let pipe = surface.pipeline(gfx.shader(DRAPE_WGSL), buffers: [["f32x3", "f32x3", "f32x2", "f32x3"]], depth: "test", cull: "none", blend: "alpha")
+        let smp = gfx.sampler(filter: filter, wrap: [if round { "repeat" } else { "clamp" }, "clamp", "clamp"])
+        return Drape { pipe: pipe, sampler: smp, uniforms: gfx.buffer([0.0] * 12), bounds: bounds, wrap: round, opacity: opacity, premultiplied: premultiplied }
+    }
+
+    /// Lay `picture` (a texture or surface) on the tiles `globe` drew in frame `f` for `cam`.
+    pub fn draw(mut self, f: any, cam: Camera, globe: Globe, picture: any) {
+        let b = self.bounds
+        let e = cam.eye
+        self.uniforms.write([e[0], e[1], e[2], 0.0, b[0], b[1], b[2], b[3], if self.wrap { 1.0 } else { 0.0 }, self.opacity, WGS84_E2, if self.premultiplied { 1.0 } else { 0.0 }])
+        for k in globe.selected {
+            let m = globe.meshes[k]
+            let key = str(m.segments)
+            if !self.indices.contains_key(key) { self.indices[key] = gfx.buffer(grid_indices(m.segments), type: "u32") }
+            f.draw(self.pipe, vertices: [m.vertices], indices: self.indices[key], bind: [m.uniforms, self.uniforms, picture, self.sampler])
+        }
+        for m in globe.caps {
+            f.draw(self.pipe, vertices: [m.vertices], indices: m.indices, bind: [m.uniforms, self.uniforms, picture, self.sampler])
+        }
+    }
+}
+
+/// The indices of a globe tile's grid of n x n squares and its skirt (the same as the globe's).
+fn grid_indices(n: i64) -> i64[] {
+    var out: i64[] = []
+    let row = n + 1
+    for j in 0..n {
+        for i in 0..n {
+            let a = j * row + i
+            for v in [a, a + row, a + 1, a + 1, a + row, a + row + 1] { out.push(v) }
+        }
+    }
+    let base = row * row
+    for e in 0..4 {
+        for k in 0..n {
+            let a = if e == 0 { k } else if e == 1 { n * row + k } else if e == 2 { k * row } else { k * row + n }
+            let b = if e == 0 { k + 1 } else if e == 1 { n * row + k + 1 } else if e == 2 { (k + 1) * row } else { (k + 1) * row + n }
+            let a2 = base + e * row + k
+            for v in [a, b, a2 + 1, a, a2 + 1, a2] { out.push(v) }
+        }
+    }
+    return out
+}
+
+/// The matrix that maps longitudes and latitudes in `bounds` onto a whole longitude/latitude
+/// surface (north up), for drawing into a picture that a `Drape` lays on the globe.
+pub fn latlon_view(bounds: f64[]) -> f64[] = ortho(bounds)
+
+// ------------------------------------------------------------------ particle heads
+
+// view: vp (projection times the eye's rotation), eye (ECEF), s (lowest speed, highest speed,
+// alpha, size in pixels), k (a, e squared, height above the ellipsoid, width / height of the frame)
+const HEADS_WGSL: str = r"""
+struct View { vp: mat4x4f, eye: vec4f, s: vec4f, k: vec4f, px: vec4f }
+@group(0) @binding(2) var<uniform> view: View;
+@group(0) @binding(3) var<storage, read> parts: array<vec4f>;
+@group(0) @binding(4) var pal: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
+@vertex fn vs(@builtin(vertex_index) k: u32, @builtin(instance_index) i: u32) -> V {
+    let q = parts[i];
+    let a = sincos_q(radians(q.y));
+    let o = sincos_q(radians(q.x));
+    let s = a.x;
+    let n = view.k.x / sqrt(1.0 - view.k.y * s * s);
+    let h = view.k.z;
+    // on the ellipsoid, relative to the eye (f32: within a metre at the Earth's radius)
+    let p = vec3f((n + h) * a.y * o.y, (n + h) * a.y * o.x, (n * (1.0 - view.k.y) + h) * s) - view.eye.xyz;
+    var c = view.vp * vec4f(p, 1.0);
+    c.z = c.z - 2.0e-6 * c.w;
+    let corner = array(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0));
+    let off = corner[k] * view.s.w * view.px.xy;
+    let sp = length(wind(q.xy));
+    let x = clamp(i32(floor((sp - view.s.x) / (view.s.y - view.s.x) * 256.0)), 0, 255);
+    var v: V;
+    v.pos = c + vec4f(off * c.w, 0.0, 0.0);
+    v.c = vec4f(textureLoad(pal, vec2i(x, 0), 0).rgb, view.s.z);
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return v.c; }
+"""
+
+// ------------------------------------------------------------------ wind on the globe
+
+/// Particles, trails and heads of a geographic `field` on a globe drawn on `surface`. The
+/// trails live in a `width` x `height` longitude/latitude picture over the field (all the way
+/// round when the field is), so they stay put when the camera moves.
+pub struct GlobeWind {
+    field: WindField,
+    parts: Particles,
+    picture: any,
+    trails: Trails,
+    drape: Drape,
+    bounds: f64[],
+    heads: any,
+    head_uniforms: any,
+    pal: any,
+    speeds: f64[],
+    /// draw each particle's head on the ellipsoid (dots of `head_size` pixels across)
+    show_heads: bool = true,
+    head_size: f64 = 2.0,
+    head_alpha: f64 = 1.0,
+    /// how high above the ellipsoid the heads are drawn (metres)
+    head_height: f64 = 0.0,
+    view: f64[],
+}
+
+impl GlobeWind {
+    pub fn new(surface: any, field: WindField, count: i64 = 65536, life: f64 = 4.0, drop: f64 = 0.002, method: str = "rk2", seed: i64 = 1, respawn: bool = true, points: f64[][] = [], width: i64 = 2048, height: i64 = 1024, fade: f64 = 0.96, style: str = "lines", alpha: f64 = 0.9, opacity: f64 = 1.0, speeds: f64[] = [], stops: f64[][] = []) -> GlobeWind {
+        let b = field.bounds
+        let bounds = if field.wrap { [b[0], b[1], b[0] + 360.0, b[3]] } else { b }
+        let picture = gfx.surface(width: width, height: height, format: "rgba16f")
+        let sp = if speeds.len() == 2 { speeds } else { [0.0, max(field.max_speed, 0.000001)] }
+        let trails = Trails.new(picture, fade: fade, style: style, alpha: alpha, speeds: sp, stops: stops)
+        let parts = Particles.new(field, count: count, life: life, drop: drop, method: method, seed: seed, respawn: respawn, points: points)
+        let heads = surface.pipeline(gfx.shader(FIELD_WGSL + HEADS_WGSL), depth: "test", cull: "none", blend: "alpha")
+        let pal = gfx.texture(palette(if stops.len() > 0 { stops } else { speed_stops(sp[1]) }, 0.0, sp[1], steps: false), format: "rgba8srgb")
+        return GlobeWind { field: field, parts: parts, picture: picture, trails: trails, drape: Drape.new(surface, bounds, wrap: Some(field.wrap), opacity: opacity, premultiplied: true), bounds: bounds, heads: heads, head_uniforms: gfx.buffer([0.0] * 36), pal: pal, speeds: sp, view: ortho(bounds) }
+    }
+
+    /// Move the particles `steps` times by `dt` seconds, then fade the trails and draw the
+    /// particles' last moves into them (all on the GPU, now).
+    pub fn step(mut self, dt: f64, steps: i64 = 1) {
+        self.parts.step(dt, steps: steps)
+        self.trails.update(self.parts, self.view)
+    }
+
+    /// The trails on the globe, then the heads (after `globe.draw(f, cam)`).
+    pub fn draw(mut self, f: any, cam: Camera, globe: Globe) {
+        self.drape.draw(f, cam, globe, self.trails.current())
+        if self.show_heads && globe.morph <= 0.0 {
+            let e = cam.eye
+            let fl = self.field
+            self.head_uniforms.write(globe.vp + [e[0], e[1], e[2], 0.0, self.speeds[0], self.speeds[1], self.head_alpha, self.head_size * 0.5, 6378137.0, WGS84_E2, self.head_height, 0.0, 2.0 / (f.width as f64), 2.0 / (f.height as f64), 0.0, 0.0])
+            f.draw(self.heads, count: 6, instances: self.parts.count, bind: [fl.info, fl.buffer, self.head_uniforms, self.parts.parts, self.pal])
+        }
+    }
+
+    /// Clear the trails.
+    pub fn clear(self) {
+        self.trails.clear()
+    }
+}
+
+/// Where Earth-centred point `p` is drawn in a frame of `width` x `height` pixels by `cam` over
+/// `globe` (after `globe.update`): `[x, y, depth]` in pixels from the top left.
+pub fn screen_point(globe: Globe, cam: Camera, p: f64[], width: i64, height: i64) -> f64[] {
+    let r = sub3(p, cam.eye)
+    let m = globe.vp
+    let cx = m[0] * r[0] + m[4] * r[1] + m[8] * r[2] + m[12]
+    let cy = m[1] * r[0] + m[5] * r[1] + m[9] * r[2] + m[13]
+    let cz = m[2] * r[0] + m[6] * r[1] + m[10] * r[2] + m[14]
+    let cw = m[3] * r[0] + m[7] * r[1] + m[11] * r[2] + m[15]
+    return [(cx / cw + 1.0) * 0.5 * (width as f64), (1.0 - cy / cw) * 0.5 * (height as f64), cz / cw]
+}

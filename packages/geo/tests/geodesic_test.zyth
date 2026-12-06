@@ -1,0 +1,80 @@
+// geo.geodesic (Karney's method) against GeographicLib 2.1: numbers in reference.zyth and karney_reference.zyth.
+use geo.geodesic.{inverse, direct}
+use geo.{wrap_lon}
+use geo.tests.reference.{DATA}
+
+fn near_angle(a: f64, b: f64, tol: f64) -> bool {
+    var d = (a - b) % 360.0
+    if d < 0.0 { d += 360.0 }
+    return d < tol || 360.0 - d < tol
+}
+
+@test
+fn inverse_and_direct_match_geographiclib() {
+    var worst = 0.0
+    var settled = 0
+    let cases = json.parse(DATA).unwrap()["geodesic"]
+    for c in cases {
+        let g = inverse(c["lat1"], c["lon1"], c["lat2"], c["lon2"])
+        if g.converged {
+            settled += 1
+            let d = abs(g.distance - c["s12"])
+            if d > worst { worst = d }
+            assert(near_angle(g.azi1, c["azi1"], 1e-7) && near_angle(g.azi2, c["azi2"], 1e-7), "azimuths {g.azi1} {g.azi2} vs {c["azi1"]} {c["azi2"]}")
+        }
+        let p = direct(c["lat1"], c["lon1"], c["az"], c["s"])
+        assert(abs(p[0] - c["dlat"]) < 1e-8 && abs(wrap_lon(p[1] - c["dlon"])) < 1e-8 && near_angle(p[2], c["dazi"], 1e-7), "direct {p} vs {c["dlat"]} {c["dlon"]} {c["dazi"]}")
+    }
+    assert(worst < 1e-3, "worst {worst} m")
+    assert(settled == cases.len(), "{settled} of {cases.len()} settled")
+}
+
+@test
+fn a_known_line() {
+    // Flinders Peak to Buninyong (Vincenty's own test line): 54,972.271 m
+    let g = inverse(-37.95103341666667, 144.42486788888888, -37.65282113888889, 143.92649552777777)
+    assert(abs(g.distance - 54972.271) < 0.001, "{g.distance}")
+}
+
+// Karney's method against GeographicLib 2.1 on 174 lines (karney_reference.zyth, made by
+// make_karney_reference.py): random pairs, 60 nearly antipodal pairs, exact antipodes, the
+// equator, meridians, poles, millimetre lines, and two other ellipsoids.
+@test
+fn karney_matches_geographiclib_everywhere() {
+    use geo.tests.karney_reference.{KARNEY}
+    use geo.{Ellipsoid}
+    var worst_s = 0.0
+    var worst_az = 0.0
+    var worst_m = 0.0
+    var worst_d = 0.0
+    var antipodal = 0
+    let cases = json.parse(KARNEY).unwrap()
+    for c in cases {
+        let e = Ellipsoid { a: c["a"], f: c["f"] }
+        let g = inverse(c["lat1"], c["lon1"], c["lat2"], c["lon2"], e)
+        assert(g.converged, "{c["kind"]}")
+        let ds = abs(g.distance - c["s12"])
+        assert(ds < 1e-6, "{c["kind"]} {c["lat1"]},{c["lon1"]} -> {c["lat2"]},{c["lon2"]}: {g.distance} vs {c["s12"]}")
+        if ds > worst_s { worst_s = ds }
+        // azimuths: exact antipodes and pole-to-pole lines have a free azimuth; compare the rest
+        if c["s12"] > 0.001 && abs(abs(c["lat1"]) - 90.0) > 1e-9 && abs(abs(c["lat2"]) - 90.0) > 1e-9 {
+            let da = max(abs(wrap_lon(g.azi1 - c["azi1"])), abs(wrap_lon(g.azi2 - c["azi2"])))
+            // on very short lines the azimuth is ill-conditioned (a last-bit difference in sin
+            // gives 1e-6 degree on a 1 cm line), so compare the sideways miss it causes
+            let miss = da * PI / 180.0 * c["s12"]
+            assert(da < 1e-9 || miss < 1e-9 || c["kind"].starts_with("exact"), "{c["kind"]} azimuths {g.azi1} {g.azi2} vs {c["azi1"]} {c["azi2"]}")
+            if da > worst_az && c["s12"] > 1000.0 && !c["kind"].starts_with("exact") { worst_az = da }
+        }
+        let dm = abs(g.m12 - c["m12"])
+        assert(dm < 1e-6, "{c["kind"]} m12 {g.m12} vs {c["m12"]}")
+        if dm > worst_m { worst_m = dm }
+        assert(abs(g.arc - c["a12"]) < 1e-12, "{c["kind"]} arc {g.arc} vs {c["a12"]}")
+        if c["kind"] == "antipodal" { antipodal += 1 }
+        let p = direct(c["lat1"], c["lon1"], c["az"], c["s"], e)
+        let dd = max(max(abs(p[0] - c["dlat"]), abs(wrap_lon(p[1] - c["dlon"]))), abs(wrap_lon(p[2] - c["dazi"])))
+        assert(dd < 1e-11, "direct {p} vs {c["dlat"]} {c["dlon"]} {c["dazi"]}")
+        if dd > worst_d { worst_d = dd }
+    }
+    assert(antipodal == 80, "{antipodal}")
+    print("karney: {cases.len()} lines, worst distance {worst_s} m, azimuth {worst_az} deg, m12 {worst_m} m, direct {worst_d} deg")
+}

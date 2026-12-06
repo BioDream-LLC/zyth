@@ -1,0 +1,78 @@
+// Timings for the globe's frames and surfaces (gfx-pass, STATUS items 41, 42, 48, 57, 58, 59):
+// `cd packages/scene3d && zyth run bench/pass.zyth` (natively; ZYTH_FFMPEG for the recording
+// line), or built with `--target web` for a browser. Each number is the best of 5 runs, in ms,
+// of the work followed by reading one pixel back (which waits for the GPU), minus the best time
+// of that read alone.
+use zyth.gfx
+use zyth.fs
+use scene3d.{sphere, cube}
+use scene3d.precise.{World}
+use scene3d.glass.{Glass, GLASS_OUTPUTS}
+use scene3d.globecam.{GlobeCamera, surface_point, WGS84_A, WGS84_F}
+
+let W = 960
+let H = 600
+// the Earth: the WGS84 ellipsoid, as the globe camera has it
+let R = WGS84_A
+let FLAT = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0 - WGS84_F, 0.0, 0.0, 0.0, 0.0, 1.0]
+let s = gfx.surface(width: W, height: H, depth: "reversed", outputs: GLASS_OUTPUTS)
+let wait = || { s.read_pixel(0, 0) }
+let best = |f: fn() -> ()| -> f64 {
+    var b = 1.0e9
+    for _ in 0..5 {
+        let t0 = clock()
+        f()
+        wait()
+        b = b.min((clock() - t0) * 1000.0)
+    }
+    return b
+}
+s.frame { f -> }
+let base = best(|| {})
+let ms = |f: fn() -> ()| -> str {
+    let v = (best(f) - base).max(0.0)
+    return "{(v * 100.0).round() / 100.0} ms"
+}
+
+var world = World.new(s)
+let _ = world.add(sphere(rings: 64, segments: 128), at: [0.0, 0.0, 0.0], size: 2.0 * R, color: [0.2, 0.4, 0.6], turn: FLAT)
+var pts: f64[] = []
+var cols: f64[] = []
+for i in 0..10000 {
+    let u = surface_point(30.0 + ((i * 37) % 300) as f64 / 10.0, -40.0 + ((i * 91) % 800) as f64 / 10.0, 10000.0)
+    pts = pts + u
+    cols = cols + [1.0, 0.9, 0.2]
+}
+let _ = world.points(pts, cols)
+var glass = Glass.new(s, unit: 10000.0)
+for k in 0..8 {
+    let u = surface_point(46.0 + (k as f64) * 0.2, 8.0 + (k as f64) * 0.3, 8000.0)
+    let _ = glass.add(sphere(), color: [0.3, 0.8, 0.4, 0.3], at: u, size: 50000.0)
+}
+let cam = GlobeCamera.new(lat: 46.0, lon: 8.0, range: 600000.0, tilt: 55.0)
+let eye = cam.eye()
+let rot = cam.rotation()
+print("{W} x {H}: globe (16k triangles) and 10,000 aircraft, relative to the eye:", ms(|| { s.frame { f -> world.draw(f, eye, rot, aspect: f.aspect) } }))
+print("  the same and 8 see-through storm cells (order-independent):", ms(|| { s.frame { f -> world.draw(f, eye, rot, aspect: f.aspect); glass.draw(f, world.view_proj(rot, f.aspect, f), eye) } }))
+print("  picking under a pixel (World.pick, 9 x 9 pixels):", ms(|| { let _ = world.pick(480.0, 300.0, eye, rot) }))
+print("  3840 x 2400 picture in 16 tiles (save_tiled, PNG written):", ms(|| { let _ = s.save_tiled("bench-pass-big.png", width: 3840, height: 2400) { f -> world.draw(f, eye, rot, aspect: f.aspect) } }))
+let _ = fs.remove("bench-pass-big.png")
+let v = gfx.surface(width: 640, height: 400)
+var vw = World.new(v)
+let _ = vw.add(cube(), at: [0.0, 0.0, -10.0], size: 3.0)
+let t0 = clock()
+let rec = try {
+    v.record("bench-pass.webm", fps: 30)
+    for _ in 0..60 { v.frame { f -> vw.draw(f, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], aspect: 1.6) } }
+    let _ = v.stop_recording()
+}
+match rec {
+    Ok(_) => print("recording 60 frames of 640 x 400 (VP8 WebM), per frame: {(((clock() - t0) * 1000.0 / 60.0) * 100.0).round() / 100.0} ms")
+    Err(e) => print("recording: {e.message}")
+}
+let _ = fs.remove("bench-pass.webm")
+let t1 = clock()
+gfx.lose_device()
+s.frame { f -> world.draw(f, eye, rot, aspect: f.aspect) }
+wait()
+print("a lost device replaced and one frame drawn: {(((clock() - t1) * 1000.0) * 100.0).round() / 100.0} ms")

@@ -1,0 +1,56 @@
+/// Zyth's own components, without React (module `zyth.web.ui`), compiled to JavaScript by
+/// `zyth build --target npm-jsx`: each `@export` function whose name is capitalized and that
+/// returns a `View` becomes a component, a JavaScript function that builds its part of the
+/// page once and then changes only the DOM nodes whose values changed (fine-grained
+/// reactivity, as in Solid and Svelte 5: no virtual DOM, no second render).
+///
+///     use zyth.web.ui.{div, h1, button, state, View}
+///
+///     @export
+///     fn Counter(label: str, start: i64 = 0) -> View {
+///         var count = state(start)
+///         return div(class: "counter") {
+///             h1 { "{label}: {count}" }
+///             button(on_click: || { count += 1 }) { "+1" }
+///         }
+///     }
+///
+/// Elements are the tags of `zyth.react` (HTML's and SVG's) with the same props (`class`,
+/// `on_click`, `aria_label`, ...) and a trailing block of children; `for`, `if` and `match`
+/// inside the block add children that follow the values they read.
+///
+/// - `var x = state(v)`: a value the page follows. Reading `x` anywhere in a view (text, a
+///   prop, the list of a `for`, the condition of an `if`) ties that spot to `x`; changing it
+///   (`x = ...`, `x += 1`, `x.push(...)`, `x[i].label = ...`) updates those spots and nothing
+///   else. Changes made in one event handler are applied together.
+/// - `let y = derived(|| x * 2)`: a value computed from others, recomputed when they change.
+/// - `effect(|| print(x))`: runs now and again whenever a value it read changes.
+/// - `let v = resource(|| classify(text))`: `None` until `make` gives a value (calls into the
+///   WebAssembly half take time), then the value; computed again when what it reads changes.
+/// - `for row in rows { tr(key: row.id) { ... } }`: one block of nodes per item, matched to
+///   the items by `key` (by the item itself without one), so a changed item updates its own
+///   nodes, and moved items move their nodes.
+/// - Props are followed too: a component given `Row(label: r.label)` updates when `r.label`
+///   changes. A parameter `children: View` gets the block the component is called with.
+/// - Routing: `router("hash")` or `router("history")` once at the top of the file (history
+///   is the default), `route()` is the current path (followed like a state), `navigate(to)`
+///   goes there, `link(to: "/about") { "About" }` is a link that does, and
+///   `route_match("/users/:id", route())` gives `Some({"id": "7"})` or `None`.
+/// - Assets (spec 14.5 "Assets"): `style(r""" .box { color: red } """)` in a component scopes
+///   its CSS to the component's own elements; `asset("logo.png")` is the URL of a file of the
+///   `assets/` folder beside the program (as `zyth assets` wrote it: smaller, hashed), and
+///   `asset_set("photo.jpg", "avif")` a `srcset` of its widths; `t("items", count: n)` is a
+///   message of `locales/<locale>.json` (ICU MessageFormat), `locale()` the page's locale
+///   (followed like a state) and `set_locale("fr")` changes it.
+///
+/// From JavaScript a component is called with its props and returns DOM nodes; `mount(Counter,
+/// element, props)` (exported by every package) puts it into the page and returns a function
+/// that takes it out again. `hydrate(Counter, element, props)` takes over a first view the
+/// server drew (`renderToString`, `zyth build --target static`, `zyth.web.ssr`) instead of
+/// drawing it again.
+/// These run only in JavaScript; `zyth run` refuses them.
+
+/// A part of the page made by a component or a tag.
+pub struct View {
+    tag: str
+}

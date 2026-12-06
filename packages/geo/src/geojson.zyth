@@ -1,0 +1,116 @@
+//! GeoJSON (RFC 7946) read into features with one plain shape: every geometry becomes lists of
+//! points, lines and polygons (a polygon is its outer ring, then its holes), so drawing code
+//! needs no case per geometry type. Coordinates stay `[lon, lat]` (or `[x, y]`) as in the file;
+//! a third number (height) is kept when present.
+//!
+//!     use geo.geojson.{parse}
+//!     let fs = parse(fs.read("countries.geojson")?)?
+//!     for f in fs { print(f.properties["name"] ?? "", f.polygons.len()) }
+
+/// One feature: its `points` ([x, y] each), `lines` (lists of points), `polygons` (lists of
+/// rings, outer ring first), its `properties` (a map, empty when there are none), its `id`
+/// (None when it has none) and `kind`, the GeoJSON geometry type it came from.
+pub struct Feature {
+    kind: str = "",
+    points: f64[][] = [],
+    lines: f64[][][] = [],
+    polygons: f64[][][][] = [],
+    properties: map<str, any> = {},
+    id: any = None,
+}
+
+fn point(v: any) -> f64[] {
+    var p: f64[] = []
+    for c in v { p.push(c as f64) }
+    return p
+}
+
+fn line(v: any) -> f64[][] {
+    var out: f64[][] = []
+    for c in v { out.push(point(c)) }
+    return out
+}
+
+fn rings(v: any) -> f64[][][] {
+    var out: f64[][][] = []
+    for r in v { out.push(line(r)) }
+    return out
+}
+
+fn add_geometry(f: mut Feature, g: any) -> Result<(), str> {
+    if g == None { return Ok(()) }
+    let t = g["type"] ?? ""
+    let c = g["coordinates"] ?? []
+    match t {
+        "Point" => f.points.push(point(c)),
+        "MultiPoint" => {
+            for p in c { f.points.push(point(p)) }
+        }
+        "LineString" => f.lines.push(line(c)),
+        "MultiLineString" => {
+            for l in c { f.lines.push(line(l)) }
+        }
+        "Polygon" => f.polygons.push(rings(c)),
+        "MultiPolygon" => {
+            for p in c { f.polygons.push(rings(p)) }
+        }
+        "GeometryCollection" => {
+            for x in g["geometries"] ?? [] { add_geometry(f, x)? }
+        }
+        _ => return Err("unknown GeoJSON geometry type `{t}`"),
+    }
+    return Ok(())
+}
+
+fn feature_of(v: any) -> Result<Feature, str> {
+    var f = Feature {}
+    let g = if v["type"] == "Feature" { v["geometry"] } else { v }
+    if g != None { f.kind = g["type"] ?? "" }
+    add_geometry(f, g)?
+    if v["type"] == "Feature" {
+        let p = v["properties"]
+        if p != None && type_of(p) == "map" { f.properties = p }
+        f.id = v["id"] ?? None
+    }
+    return Ok(f)
+}
+
+/// Features from a parsed GeoJSON value: a FeatureCollection, one Feature, or a bare geometry.
+pub fn features(v: any) -> Result<Feature[], str> {
+    if type_of(v) != "map" { return Err("GeoJSON must be an object, found {type_of(v)}") }
+    let t = v["type"] ?? ""
+    var out: Feature[] = []
+    if t == "FeatureCollection" {
+        for x in v["features"] ?? [] { out.push(feature_of(x)?) }
+        return Ok(out)
+    }
+    out.push(feature_of(v)?)
+    return Ok(out)
+}
+
+/// Features from GeoJSON text.
+pub fn parse(text: str) -> Result<Feature[], str> {
+    let v = match json.parse(text) {
+        Ok(v) => v,
+        Err(e) => return Err("not JSON: {e}"),
+    }
+    return features(v)
+}
+
+/// The box around features: `[west, south, east, north]` (from their first two numbers).
+pub fn bbox(fs: Feature[]) -> f64[] {
+    var b = [1.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, -1.0 / 0.0]
+    let grow = |p: f64[], b: f64[]| [min(b[0], p[0]), min(b[1], p[1]), max(b[2], p[0]), max(b[3], p[1])]
+    for f in fs {
+        for p in f.points { b = grow(p, b) }
+        for l in f.lines {
+            for p in l { b = grow(p, b) }
+        }
+        for poly in f.polygons {
+            for r in poly {
+                for p in r { b = grow(p, b) }
+            }
+        }
+    }
+    return b
+}

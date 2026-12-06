@@ -1,0 +1,537 @@
+//! A realistic sky and sunlight (STATUS item 49): the sun's position from the date and time,
+//! atmospheric scattering (the sky's colour from the ground, the blue haze at the edge of the
+//! Earth from space, red sunsets), a day/night line across the globe and city lights on the
+//! night side.
+//!
+//!     use scene3d.sky.{sun_position, sun_ecef, Sky, Earth}
+//!     let p = sun_position(2026, 6, 21, 18, 0, 0.0, 40.0, -105.0)   // UTC; latitude, longitude
+//!     print(p.azimuth, p.elevation)                                   // degrees, as NOAA gives
+//!     let sun = sun_ecef(2026, 6, 21, 18, 0, 0.0)                     // unit vector, Earth-fixed
+//!     var earth = Earth.new(hdr, day: day_texture, night: lights_texture)
+//!     var sky = Sky.new(hdr)
+//!     hdr.frame { f ->
+//!         sky.draw(f, view_proj, eye, sun)          // space or sky behind everything
+//!         earth.draw(f, view_proj, sun)
+//!         sky.haze(f, view_proj, eye, sun)          // the atmosphere over the globe
+//!     }
+//!
+//! The sun's position is NOAA's (the algorithm of the NOAA Solar Calculator, after Meeus):
+//! declination, equation of time, hour angle, azimuth and elevation with NOAA's refraction
+//! correction; good to about a minute of arc between 1800 and 2100.
+//!
+//! The Earth frame is the Earth-centred, Earth-fixed one (ECEF), in kilometres by default:
+//! x towards latitude 0 longitude 0, y towards longitude 90 E, z towards the North Pole. The
+//! atmosphere is marched along each pixel's view ray (40 steps, closer together
+//! near the eye, and 8 towards the sun): Rayleigh scattering (coefficients 5.802, 13.558, 33.1 per 1000 km, scale height 8 km),
+//! Mie scattering (3.996 scattering, 4.40 extinction per 1000 km, height 1.2 km, g = 0.8) and
+//! ozone absorption (a 30 km wide layer at 25 km), as in Hillaire's 2020 reference values.
+//! Light scattered more than once comes from Hillaire's multiple scattering LUT (32 x 32,
+//! `multiple_scattering()`, made on the GPU once per Sky): every sample adds its scattering
+//! coefficient times psi_ms, so a sunset sky stays blue away from the sun.
+//! It gives HDR colours (sun radiance 20): draw on an `rgba16f` surface and tone map
+//! (scene3d.post), or set `exposure:` to have the sky tone mapped itself on an sRGB surface.
+
+use zyth.gfx
+use scene3d.{mul, translate}
+use scene3d.mat.{invert, unit3}
+
+// ------------------------------------------------------------------ the sun (NOAA)
+
+fn rad(d: f64) -> f64 = d * 3.141592653589793 / 180.0
+fn deg(r: f64) -> f64 = r * 180.0 / 3.141592653589793
+
+/// The Julian day of a date at 0:00 UTC (NOAA's getJD).
+pub fn julian_day(year: i64, month: i64, day: i64) -> f64 {
+    var y = year
+    var m = month
+    if m <= 2 {
+        y -= 1
+        m += 12
+    }
+    let a = floor((y as f64) / 100.0)
+    let b = 2.0 - a + floor(a / 4.0)
+    return floor(365.25 * ((y + 4716) as f64)) + floor(30.6001 * ((m + 1) as f64)) + (day as f64) + b - 1524.5
+}
+
+fn mean_long(t: f64) -> f64 {
+    var l = 280.46646 + t * (36000.76983 + t * 0.0003032)
+    while l > 360.0 { l -= 360.0 }
+    while l < 0.0 { l += 360.0 }
+    return l
+}
+fn mean_anomaly(t: f64) -> f64 = 357.52911 + t * (35999.05029 - 0.0001537 * t)
+fn eccentricity(t: f64) -> f64 = 0.016708634 - t * (0.000042037 + 0.0000001267 * t)
+fn eq_of_center(t: f64) -> f64 {
+    let m = rad(mean_anomaly(t))
+    return sin(m) * (1.914602 - t * (0.004817 + 0.000014 * t)) + sin(2.0 * m) * (0.019993 - 0.000101 * t) + sin(3.0 * m) * 0.000289
+}
+fn apparent_long(t: f64) -> f64 {
+    let o = mean_long(t) + eq_of_center(t)
+    return o - 0.00569 - 0.00478 * sin(rad(125.04 - 1934.136 * t))
+}
+fn obliquity(t: f64) -> f64 {
+    let seconds = 21.448 - t * (46.8150 + t * (0.00059 - t * 0.001813))
+    let e0 = 23.0 + (26.0 + seconds / 60.0) / 60.0
+    return e0 + 0.00256 * cos(rad(125.04 - 1934.136 * t))
+}
+fn declination(t: f64) -> f64 = deg(asin(sin(rad(obliquity(t))) * sin(rad(apparent_long(t)))))
+fn equation_of_time(t: f64) -> f64 {
+    let eps = obliquity(t)
+    let l0 = mean_long(t)
+    let e = eccentricity(t)
+    let m = mean_anomaly(t)
+    var y = tan(rad(eps) / 2.0)
+    y = y * y
+    let et = y * sin(2.0 * rad(l0)) - 2.0 * e * sin(rad(m)) + 4.0 * e * y * sin(rad(m)) * cos(2.0 * rad(l0)) - 0.5 * y * y * sin(4.0 * rad(l0)) - 1.25 * e * e * sin(2.0 * rad(m))
+    return deg(et) * 4.0
+}
+fn refraction(elev: f64) -> f64 {
+    if elev > 85.0 { return 0.0 }
+    let te = tan(rad(elev))
+    var c = 0.0
+    if elev > 5.0 {
+        c = 58.1 / te - 0.07 / (te * te * te) + 0.000086 / (te * te * te * te * te)
+    } else if elev > -0.575 {
+        c = 1735.0 + elev * (-518.2 + elev * (103.4 + elev * (-12.79 + elev * 0.711)))
+    } else {
+        c = -20.774 / te
+    }
+    return c / 3600.0
+}
+
+/// Where the sun is, seen from one place at one time.
+pub struct SunPosition {
+    /// degrees clockwise from north
+    azimuth: f64,
+    /// degrees above the horizon, with refraction
+    elevation: f64,
+    /// degrees, without refraction
+    true_elevation: f64,
+    declination: f64,
+    /// minutes
+    equation_of_time: f64,
+    /// the point where the sun is overhead (degrees)
+    subsolar_lat: f64,
+    subsolar_lon: f64,
+}
+
+/// The sun seen from latitude `lat`, longitude `lon` (degrees, east positive) at the given
+/// UTC date and time.
+pub fn sun_position(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: f64, lat: f64, lon: f64) -> SunPosition {
+    let minutes = (hour * 60 + minute) as f64 + second / 60.0
+    let t = (julian_day(year, month, day) + minutes / 1440.0 - 2451545.0) / 36525.0
+    let eq = equation_of_time(t)
+    let dec = declination(t)
+    var tst = minutes + eq + 4.0 * lon
+    while tst > 1440.0 { tst -= 1440.0 }
+    while tst < 0.0 { tst += 1440.0 }
+    var ha = tst / 4.0 - 180.0
+    if ha < -180.0 { ha += 360.0 }
+    let csz = (sin(rad(lat)) * sin(rad(dec)) + cos(rad(lat)) * cos(rad(dec)) * cos(rad(ha))).clamp(-1.0, 1.0)
+    let zen = deg(acos(csz))
+    let den = cos(rad(lat)) * sin(rad(zen))
+    var az = 0.0
+    if abs(den) > 0.001 {
+        let ar = ((sin(rad(lat)) * cos(rad(zen)) - sin(rad(dec))) / den).clamp(-1.0, 1.0)
+        az = 180.0 - deg(acos(ar))
+        if ha > 0.0 { az = -az }
+    } else {
+        az = if lat > 0.0 { 180.0 } else { 0.0 }
+    }
+    if az < 0.0 { az += 360.0 }
+    let el = 90.0 - zen
+    var slon = -15.0 * (minutes / 60.0 - 12.0 + eq / 60.0)
+    while slon < -180.0 { slon += 360.0 }
+    while slon > 180.0 { slon -= 360.0 }
+    return SunPosition { azimuth: az, elevation: el + refraction(el), true_elevation: el, declination: dec, equation_of_time: eq, subsolar_lat: dec, subsolar_lon: slon }
+}
+
+/// A unit vector in the Earth-fixed frame (ECEF) at latitude, longitude (degrees).
+pub fn ecef_dir(lat: f64, lon: f64) -> f64[] = [cos(rad(lat)) * cos(rad(lon)), cos(rad(lat)) * sin(rad(lon)), sin(rad(lat))]
+
+/// The direction to the sun in the Earth-fixed frame (ECEF), at a UTC date and time.
+pub fn sun_ecef(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: f64) -> f64[] {
+    let p = sun_position(year, month, day, hour, minute, second, 0.0, 0.0)
+    return ecef_dir(p.subsolar_lat, p.subsolar_lon)
+}
+
+/// The direction to the sun in a place's east-north-up frame, from its azimuth and elevation.
+pub fn sun_enu(azimuth: f64, elevation: f64) -> f64[] = [cos(rad(elevation)) * sin(rad(azimuth)), cos(rad(elevation)) * cos(rad(azimuth)), sin(rad(elevation))]
+
+// ------------------------------------------------------------------ the atmosphere
+
+/// The scattering code (WGSL), shared with the environment maps of scene3d.pbr.
+pub const ATMOSPHERE_WGSL: str = r"""
+// distances in km; u.planet = (planet radius, atmosphere top radius, km per world unit, sun radiance)
+// multiple scattering (Hillaire 2020): psi_ms by the sun's zenith cosine (x) and height (y)
+@group(0) @binding(1) var ms_lut: texture_2d<f32>;
+@group(0) @binding(2) var ms_smp: sampler;
+const RAY_BETA = vec3f(5.802e-3, 13.558e-3, 33.1e-3);
+const MIE_SCAT = 3.996e-3;
+const MIE_EXT = 4.40e-3;
+const OZONE = vec3f(0.650e-3, 1.881e-3, 0.085e-3);
+// where the ray o + d t meets the sphere of radius r about the origin (t near, t far), in a
+// form that keeps f32 precision at the Earth's size: |o|^2 - r^2 as (|o| - r)(|o| + r), and
+// the root nearer zero as c / q instead of a difference of two large numbers
+fn sphere_hit(o: vec3f, d: vec3f, r: f32) -> vec2f {
+    let b = dot(o, d);
+    let l = length(o);
+    let c = (l - r) * (l + r);
+    let h = b * b - c;
+    if (h < 0.0) { return vec2f(1e30, -1e30); }
+    let s = sqrt(h);
+    let q = -b - select(-s, s, b >= 0.0);
+    if (abs(q) < 1e-12) { return vec2f(0.0, 0.0); }
+    let ta = q;
+    let tb = c / q;
+    return vec2f(min(ta, tb), max(ta, tb));
+}
+fn densities(p: vec3f, rg: f32) -> vec3f {
+    let h = max(length(p) - rg, 0.0);
+    return vec3f(exp(-h / 8.0), exp(-h / 1.2), max(0.0, 1.0 - abs(h - 25.0) / 15.0));
+}
+fn extinction(d: vec3f) -> vec3f { return RAY_BETA * d.x + vec3f(MIE_EXT) * d.y + OZONE * d.z; }
+// transmittance from p towards the sun (zero when the planet is in the way)
+fn sun_transmittance(p: vec3f, sun: vec3f, rg: f32, ra: f32) -> vec3f {
+    let g = sphere_hit(p, sun, rg);
+    // (a miss gives (1e30, -1e30): only a hit in front is the planet in the way)
+    if (g.x <= g.y && g.x > 0.0) { return vec3f(0.0); }
+    let t1 = sphere_hit(p, sun, ra).y;
+    let n = 8;
+    let dt = t1 / f32(n);
+    var od = vec3f(0.0);
+    for (var i = 0; i < n; i++) {
+        od += extinction(densities(p + sun * (f32(i) + 0.5) * dt, rg)) * dt;
+    }
+    return exp(-od);
+}
+// light scattered more than once, for unit sun illuminance, at p (Hillaire 2020, section 5.5)
+fn multiple(p: vec3f, sun: vec3f, rg: f32, ra: f32) -> vec3f {
+    let h = length(p);
+    let mu = dot(p / h, sun);
+    let uv = vec2f(clamp(mu * 0.5 + 0.5, 0.0, 1.0), clamp((h - rg) / (ra - rg), 0.0, 1.0));
+    // (the LUT's first and last texel centres are at 0 and 1)
+    let n = vec2f(textureDimensions(ms_lut));
+    return textureSampleLevel(ms_lut, ms_smp, (uv * (n - 1.0) + 0.5) / n, 0.0).rgb;
+}
+struct Scatter { light: vec3f, trans: vec3f, ground: f32, hit: vec3f }
+// light scattered towards the eye along o + d t, t from 0 to where the ray leaves the
+// atmosphere or meets the ground (ms_on: 1 adds multiple scattering)
+fn scatter(o: vec3f, d: vec3f, sun: vec3f, rg: f32, ra: f32, sun_radiance: f32, ms_on: f32) -> Scatter {
+    var s: Scatter;
+    s.light = vec3f(0.0);
+    s.trans = vec3f(1.0);
+    s.ground = 0.0;
+    let a = sphere_hit(o, d, ra);
+    if (a.y < 0.0 || a.x > a.y) { return s; }
+    var t0 = max(a.x, 0.0);
+    var t1 = a.y;
+    let g = sphere_hit(o, d, rg);
+    if (g.x <= g.y && g.y > 0.0) {
+        if (g.x > 0.0) { t1 = g.x; s.ground = 1.0; } else { t1 = max(g.y, 0.0); s.ground = 1.0; }
+    }
+    s.hit = o + d * t1;
+    let mu = dot(d, sun);
+    let ray_phase = 3.0 / (16.0 * 3.14159265) * (1.0 + mu * mu);
+    let gg = 0.8;
+    let mie_phase = 3.0 / (8.0 * 3.14159265) * ((1.0 - gg * gg) * (1.0 + mu * mu)) / ((2.0 + gg * gg) * pow(1.0 + gg * gg - 2.0 * gg * mu, 1.5));
+    // steps closer together near the eye (t grows as the square of the step number), where
+    // the air is densest for a view from the ground
+    let n = 40;
+    for (var i = 0; i < n; i++) {
+        let ta = t0 + (t1 - t0) * pow(f32(i) / f32(n), 2.0);
+        let tb = t0 + (t1 - t0) * pow(f32(i + 1) / f32(n), 2.0);
+        let dt = tb - ta;
+        let p = o + d * (ta + tb) * 0.5;
+        let dn = densities(p, rg);
+        let ext = extinction(dn);
+        let step_t = exp(-ext * dt);
+        let ts = sun_transmittance(p, sun, rg, ra);
+        var scat = (RAY_BETA * dn.x * ray_phase + vec3f(MIE_SCAT) * dn.y * mie_phase) * ts * sun_radiance;
+        // (and the light scattered more than once, isotropic: Hillaire's psi_ms)
+        scat += (RAY_BETA * dn.x + vec3f(MIE_SCAT) * dn.y) * multiple(p, sun, rg, ra) * sun_radiance * ms_on;
+        // (the light scattered within the step, integrated exactly for a constant density)
+        s.light += s.trans * scat * (1.0 - step_t) / max(ext, vec3f(1e-9));
+        s.trans *= step_t;
+    }
+    return s;
+}
+"""
+
+/// The multiple scattering LUT of Hillaire's "A Scalable and Production Ready Sky and
+/// Atmosphere Rendering Technique" (2020), section 5.5: for a point at height h with the sun at
+/// zenith cosine mu, the light of every order of scattering above the first for unit sun
+/// illuminance, psi_ms = L_2nd / (1 - f_ms), with L_2nd and f_ms integrated over 64 directions
+/// (20 steps each, isotropic phase, the ground's albedo bouncing the sun) as his reference code
+/// does. x = mu from -1 to 1, y = h from the ground to the top, texel centres at both ends.
+pub const MS_LUT_WGSL: str = r"""
+struct MU { k: vec4f }
+@group(0) @binding(0) var<uniform> mu_u: MU;
+struct VO { @builtin(position) pos: vec4f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: VO;
+    v.pos = vec4f(p[i], 0.0, 1.0);
+    return v;
+}
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let rg = mu_u.k.x;
+    let ra = mu_u.k.y;
+    let albedo = mu_u.k.z;
+    let n = f32(mu_u.k.w);
+    let mu = floor(v.pos.x) / (n - 1.0) * 2.0 - 1.0;
+    let h = rg + max(floor(v.pos.y) / (n - 1.0) * (ra - rg), 0.01);
+    let p = vec3f(0.0, h, 0.0);
+    let sun = vec3f(sqrt(max(1.0 - mu * mu, 0.0)), mu, 0.0);
+    let iso = 1.0 / (4.0 * 3.14159265);
+    var l2 = vec3f(0.0);
+    var fms = vec3f(0.0);
+    for (var i = 0; i < 8; i++) {
+        for (var j = 0; j < 8; j++) {
+            let th = 2.0 * 3.14159265 * (f32(i) + 0.5) / 8.0;
+            let ph = acos(1.0 - 2.0 * (f32(j) + 0.5) / 8.0);
+            let d = vec3f(cos(th) * sin(ph), cos(ph), sin(th) * sin(ph));
+            var t1 = sphere_hit(p, d, ra).y;
+            let g = sphere_hit(p, d, rg);
+            var ground = false;
+            if (g.x <= g.y && g.x > 0.0) { t1 = g.x; ground = true; }
+            let dt = t1 / 20.0;
+            var tr = vec3f(1.0);
+            var l = vec3f(0.0);
+            var f = vec3f(0.0);
+            for (var k = 0; k < 20; k++) {
+                let q = p + d * (f32(k) + 0.5) * dt;
+                let dn = densities(q, rg);
+                let ext = max(extinction(dn), vec3f(1e-9));
+                let sc = RAY_BETA * dn.x + vec3f(MIE_SCAT) * dn.y;
+                let st = exp(-ext * dt);
+                let ts = sun_transmittance(q, sun, rg, ra);
+                l += tr * sc * ts * iso * (1.0 - st) / ext;
+                f += tr * sc * (1.0 - st) / ext;
+                tr *= st;
+            }
+            if (ground) {
+                let hit = p + d * t1;
+                let nn = normalize(hit);
+                l += tr * sun_transmittance(hit + nn * 0.01, sun, rg, ra) * max(dot(nn, sun), 0.0) * albedo / 3.14159265;
+            }
+            l2 += l;
+            fms += f;
+        }
+    }
+    // (64 directions of 4 pi / 64 each, times the isotropic phase 1 / (4 pi))
+    l2 = l2 / 64.0;
+    fms = fms / 64.0;
+    return vec4f(l2 / (1.0 - fms), 1.0);
+}
+"""
+
+/// The multiple scattering LUT (`MS_LUT_WGSL`), `size` x `size` texels of `rgba16f`, for the
+/// Earth's atmosphere (radii in km) over ground of `ground_albedo`.
+pub fn multiple_scattering(ground_albedo: f64 = 0.3, size: i64 = 32, planet_radius: f64 = 6360.0, atmosphere_radius: f64 = 6460.0) -> any {
+    let s = gfx.surface(width: size, height: size, format: "rgba16f")
+    let p = s.pipeline(gfx.shader(ATMOSPHERE_WGSL + MS_LUT_WGSL))
+    let u = gfx.buffer([planet_radius, atmosphere_radius, ground_albedo, size as f64])
+    s.frame { f -> f.draw(p, count: 3, bind: [u]) }
+    return s
+}
+
+const SKY_SHADER: str = r"""
+struct U { inv_vp: mat4x4f, eye: vec4f, sun: vec4f, planet: vec4f, look: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+struct V { @builtin(position) pos: vec4f, @location(0) ndc: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: V;
+    v.pos = vec4f(p[i], 0.0, 1.0);
+    v.ndc = p[i];
+    return v;
+}
+// (u.inv_vp is the inverse of view_proj with the eye moved to the origin, made in f64 on the
+// CPU: whole-world coordinates lose the ray's direction in f32 at the Earth's size)
+fn ray(ndc: vec2f) -> vec3f {
+    let b = u.inv_vp * vec4f(ndc, 1.0, 1.0);
+    return normalize(b.xyz / b.w);
+}
+fn tone(c: vec3f) -> vec3f {
+    if (u.look.x <= 0.0) { return c; }
+    return 1.0 - exp(-c * u.look.x);
+}
+// u.look = (exposure (0: HDR out), haze mode, ground albedo, multiple scattering on)
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let d = ray(v.ndc);
+    let km = u.planet.z;
+    let o = u.eye.xyz * km;
+    let sun = normalize(u.sun.xyz);
+    let rg = u.planet.x;
+    let ra = u.planet.y;
+    let s = scatter(o, d, sun, rg, ra, u.planet.w, u.look.w);
+    if (u.look.y > 0.5) {
+        // haze over what is drawn: light added, what is behind dimmed by the transmittance
+        let a = clamp(1.0 - dot(s.trans, vec3f(1.0 / 3.0)), 0.0, 1.0);
+        return vec4f(tone(s.light), a);
+    }
+    var c = s.light;
+    if (s.ground > 0.5) {
+        // the ground: lit by the sun through the air and by the sky (a little)
+        let n = normalize(s.hit);
+        let ts = sun_transmittance(s.hit + n * 0.01, sun, rg, ra);
+        c += s.trans * u.look.z / 3.14159265 * u.planet.w * ts * max(dot(n, sun), 0.0);
+    } else if (dot(d, sun) > 0.99998) {
+        // the sun's disc (0.27 degrees)
+        c += s.trans * u.planet.w * 2000.0;
+    }
+    return vec4f(tone(c), 1.0);
+}
+"""
+
+/// The sky and the atmosphere of a planet centred at the origin of the world.
+pub struct Sky {
+    back: any,
+    over: any,
+    uniforms: any,
+    haze_uniforms: any,
+    /// km per world unit (1: the world is in kilometres)
+    km_per_unit: f64 = 1.0,
+    planet_radius: f64 = 6360.0,
+    atmosphere_radius: f64 = 6460.0,
+    sun_radiance: f64 = 20.0,
+    /// 0: HDR colours out (tone map later); above 0: tone mapped here with this exposure
+    exposure: f64 = 0.0,
+    ground_albedo: f64 = 0.3,
+    /// where the planet's centre is, in world units (`Sky.local` puts it below a flat scene)
+    center: f64[] = [0.0, 0.0, 0.0],
+    /// light scattered more than once (Hillaire 2020's LUT, made once by `Sky.new`): what
+    /// keeps a sunset sky blue away from the sun; false leaves single scattering
+    multiple: bool = true,
+    ms: any = None,
+    ms_sampler: any = None,
+}
+
+impl Sky {
+    pub fn new(surface: any, km_per_unit: f64 = 1.0, exposure: f64 = 0.0) -> Sky {
+        let sh = gfx.shader(ATMOSPHERE_WGSL + SKY_SHADER)
+        let back = surface.pipeline(sh)
+        let over = surface.pipeline(sh, blend: "premultiplied")
+        return Sky { back: back, over: over, uniforms: gfx.buffer([0.0; 32]), haze_uniforms: gfx.buffer([0.0; 32]), km_per_unit: km_per_unit, exposure: exposure, ms: multiple_scattering(), ms_sampler: gfx.sampler(filter: "linear", wrap: "clamp") }
+    }
+
+    /// The sky over a flat local scene with y up, its ground at y = 0, `meters_per_unit`
+    /// metres to a world unit, looked at from `height_m` metres above the ground at least
+    /// (the planet's centre is put straight below the origin).
+    pub fn local(surface: any, meters_per_unit: f64 = 1.0, exposure: f64 = 0.0) -> Sky {
+        var s = Sky.new(surface, km_per_unit: meters_per_unit / 1000.0, exposure: exposure)
+        s.center = [0.0, -(s.planet_radius + 0.002) / s.km_per_unit, 0.0]
+        return s
+    }
+
+    fn write(self, buf: any, view_proj: f64[], eye: f64[], sun: f64[], haze: bool) {
+        let c = self.center
+        buf.write(invert(mul(view_proj, translate(eye[0], eye[1], eye[2]))) + [eye[0] - c[0], eye[1] - c[1], eye[2] - c[2], 0.0] + [sun[0], sun[1], sun[2], 0.0]
+            + [self.planet_radius, self.atmosphere_radius, self.km_per_unit, self.sun_radiance]
+            + [self.exposure, if haze { 1.0 } else { 0.0 }, self.ground_albedo, if self.multiple { 1.0 } else { 0.0 }])
+    }
+
+    /// The sky (from the ground) or space with the atmosphere's glow (from orbit), drawn over the
+    /// whole frame: draw it first. `eye` is the camera's position in world units, `sun` the
+    /// direction to the sun.
+    pub fn draw(self, f: any, view_proj: f64[], eye: f64[], sun: f64[]) {
+        self.write(self.uniforms, view_proj, eye, sun, false)
+        f.draw(self.back, count: 3, bind: [self.uniforms, self.ms, self.ms_sampler])
+    }
+
+    /// The atmosphere over what was drawn (the globe): the haze at its edge and over the ground.
+    /// (It has its own uniform buffer, so `draw` and `haze` can be in one frame.)
+    pub fn haze(self, f: any, view_proj: f64[], eye: f64[], sun: f64[]) {
+        self.write(self.haze_uniforms, view_proj, eye, sun, true)
+        f.draw(self.over, count: 3, bind: [self.haze_uniforms, self.ms, self.ms_sampler])
+    }
+}
+
+// ------------------------------------------------------------------ the Earth by day and night
+
+const EARTH_SHADER: str = r"""
+struct U { vp: mat4x4f, sun: vec4f, prm: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var day: texture_2d<f32>;
+@group(0) @binding(2) var night: texture_2d<f32>;
+@group(0) @binding(3) var smp: sampler;
+struct V { @builtin(position) pos: vec4f, @location(0) n: vec3f }
+@vertex fn vs(@location(0) p: vec3f) -> V {
+    var v: V;
+    v.pos = u.vp * vec4f(p * u.prm.x, 1.0);
+    v.n = p;
+    return v;
+}
+// u.prm = (radius, sun irradiance, city lights brightness, twilight width (cosine))
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let n = normalize(v.n);
+    let lon = atan2(n.y, n.x);
+    let lat = asin(clamp(n.z, -1.0, 1.0));
+    let uv = vec2f(lon / 6.2831853 + 0.5, 0.5 - lat / 3.14159265);
+    let albedo = textureSample(day, smp, uv).rgb;
+    let lights = textureSample(night, smp, uv).rgb;
+    let mu = dot(n, normalize(u.sun.xyz));
+    // day: Lambert lighting; the night side's lights fade in through twilight
+    let lit = albedo * u.prm.y * max(mu, 0.0);
+    let dark = 1.0 - smoothstep(-u.prm.w, u.prm.w, mu);
+    return vec4f(lit + lights * u.prm.z * dark, 1.0);
+}
+"""
+
+/// A sphere of radius 1 as lines of latitude and longitude (positions only), Earth-fixed axes.
+pub fn globe_mesh(rings: i64 = 64, segments: i64 = 128) -> f64[] {
+    var d: f64[] = []
+    for i in 0..rings {
+        for j in 0..segments {
+            let la0 = 3.141592653589793 * (0.5 - (i as f64) / (rings as f64))
+            let la1 = 3.141592653589793 * (0.5 - ((i + 1) as f64) / (rings as f64))
+            let lo0 = 6.283185307179586 * (j as f64) / (segments as f64) - 3.141592653589793
+            let lo1 = 6.283185307179586 * ((j + 1) as f64) / (segments as f64) - 3.141592653589793
+            let a = [cos(la0) * cos(lo0), cos(la0) * sin(lo0), sin(la0)]
+            let b = [cos(la1) * cos(lo0), cos(la1) * sin(lo0), sin(la1)]
+            let c = [cos(la1) * cos(lo1), cos(la1) * sin(lo1), sin(la1)]
+            let e = [cos(la0) * cos(lo1), cos(la0) * sin(lo1), sin(la0)]
+            for p in [a, b, c, a, c, e] {
+                d.push(p[0])
+                d.push(p[1])
+                d.push(p[2])
+            }
+        }
+    }
+    return d
+}
+
+/// The Earth lit by the sun: a day texture (an equirectangular map, longitude -180 to 180 left
+/// to right, latitude 90 to -90 top to bottom) on the day side, a city lights texture on the
+/// night side, with a soft day/night line between.
+pub struct Earth {
+    pipe: any,
+    uniforms: any,
+    vertices: any,
+    count: i64,
+    day: any,
+    night: any,
+    sampler: any,
+    radius: f64 = 6360.0,
+    sun_irradiance: f64 = 6.0,
+    lights: f64 = 1.0,
+    twilight: f64 = 0.1,
+}
+
+impl Earth {
+    /// `day` and `night` are textures (none: a blue-grey ball without lights).
+    pub fn new(surface: any, day: any = None, night: any = None, radius: f64 = 6360.0) -> Earth {
+        let p = surface.pipeline(gfx.shader(EARTH_SHADER), buffers: [["f32x3"]], depth: true, cull: "back")
+        let m = globe_mesh()
+        let d = if day == None { gfx.texture(tensor.from([[[0.18, 0.25, 0.35, 1.0]]])) } else { day }
+        let n = if night == None { gfx.texture(tensor.zeros(1, 1, 4)) } else { night }
+        return Earth { pipe: p, uniforms: gfx.buffer([0.0; 24]), vertices: gfx.buffer(m), count: m.len() / 3, day: d, night: n, sampler: gfx.sampler(filter: "linear", wrap: "repeat"), radius: radius }
+    }
+
+    pub fn draw(self, f: any, view_proj: f64[], sun: f64[]) {
+        let s = unit3(sun)
+        self.uniforms.write(view_proj + [s[0], s[1], s[2], 0.0] + [self.radius, self.sun_irradiance, self.lights, self.twilight])
+        f.draw(self.pipe, vertices: [self.vertices], bind: [self.uniforms, self.day, self.night, self.sampler])
+    }
+}

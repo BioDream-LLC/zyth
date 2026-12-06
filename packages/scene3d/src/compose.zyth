@@ -1,0 +1,194 @@
+//! See-through things and volumes in one exact order (STATUS items 37 and 48; gap-vol).
+//!
+//! `Glass` (scene3d.glass) blends see-through meshes, points and lines in any order by
+//! weighted sums, which is fast but only close where layers of different colours overlap, and
+//! a ray-marched `Volume` drawn after it simply lies over it. A `Composer` puts them all in
+//! one front-to-back order instead, exactly:
+//!
+//! 1. The see-through things of a `Glass` are peeled into `layers` layers (4 by default): the
+//!    nearest fragment on each pixel, then the nearest beyond that one, and so on (depth
+//!    peeling, Everitt 2001). Each layer keeps its distance from the eye and its colour.
+//! 2. One full-frame pass marches every volume at once (up to 3) along each pixel's ray. At
+//!    each sample every volume there adds its extinction and colour (two media at one place
+//!    mix by extinction), and the layers are laid in where they lie between samples. The ray
+//!    stops at the opaque things (a `Scene` and `meshes`, as `Volume.draw` does).
+//!
+//!     use scene3d.compose.{Composer}
+//!     use scene3d.glass.{Glass}
+//!     var glass = Glass.new(s, blended: false)          // (or one that is also drawn blended)
+//!     glass.add(sphere(), color: [0.2, 0.6, 1.0, 0.4])
+//!     glass.points([[0.0, 1.0, 0.0]], color: [1.0, 1.0, 1.0, 0.6], size: 12.0)
+//!     var comp = Composer.new(s)
+//!     s.run { f ->
+//!         scene.draw(f, view, aspect: f.aspect)                 // opaque things first
+//!         comp.draw(f, view, aspect: f.aspect, scene: scene, volumes: [storm, cloud], glass: glass)
+//!     }
+//!
+//! Each layer is one rgba16f surface, which every backend draws into (scene3d.glass's
+//! PEEL_EMIT says how the distance and the colour are packed into it).
+//!
+//! Limits: a pixel keeps its `layers` nearest see-through fragments (more are left out, the
+//! farthest first); two fragments on a pixel less than a 16,384th of their distance apart
+//! may count as one; distances are up to 30,000; colours keep 8 bits a channel; a volume's
+//! jitter and stop are the composer's. Volumes keep their own step, table, density, lighting
+//! and skipping; the step on a ray is the smallest of the volumes it meets.
+
+use zyth.gfx
+use scene3d.{mul, translate, identity, normalize}
+use scene3d.tiled.{tiled}
+use scene3d.volume.{Volume, Distances, march_source, march_head, projection_of, eye_of, table_texture}
+use scene3d.glass.{Glass, kind_shader, kind_buffers}
+
+/// The most volumes one composer draws together (16 textures a shader can read: tables, opaque
+/// distances, 4 layers and 3 for each volume).
+pub const MAX_VOLUMES: i64 = 3
+
+/// The pipelines that peel one layer (one surface each).
+struct Peeler {
+    surface: any,
+    mesh: any,
+    dot: any,
+    line: any,
+    g: any,
+}
+
+/// Volumes and see-through things in one exact order (see the module's text).
+pub struct Composer {
+    surface: any,
+    layers: i64,
+    stop: f64 = 0.99,
+    jitter: f64 = -1.0,
+    fov: f64 = 0.9,
+    near: f64 = 0.05,
+    far: f64 = 200.0,
+    reversed: bool = false,
+    peelers: Peeler[] = [],
+    width: i64 = 0,
+    height: i64 = 0,
+    dist: Distances = Distances {},
+    // the marcher, made for one set of volumes (which are filtered by hand)
+    pipe: any = None,
+    key: str = "",
+    tables: any = None,
+    table_key: str = "",
+    uniforms: any = None,
+    sampler: any = None,
+    pane_uniforms: any[] = [],
+}
+
+impl Composer {
+    /// A composer on `surface` that keeps `layers` (1 to 4) see-through layers per pixel.
+    /// `jitter` is the volumes' (by default the largest of theirs), `stop` the coverage at
+    /// which a ray stops.
+    pub fn new(surface: any, layers: i64 = 4, stop: f64 = 0.99, jitter: f64 = -1.0) -> Composer {
+        if layers < 1 || layers > 4 { panic("a Composer keeps 1 to 4 layers, found {layers}") }
+        return Composer { surface: surface, layers: layers, stop: stop, jitter: jitter, reversed: surface.depth_mode == "reversed", sampler: gfx.sampler(filter: "linear") }
+    }
+
+    fn peelers_for(mut self, w: i64, h: i64) {
+        if w == self.width && h == self.height { return }
+        self.peelers = []
+        for _ in 0..self.layers {
+            // (rgba16f, which every backend draws into: see scene3d.glass's PEEL_EMIT)
+            let s = gfx.surface(width: w, height: h, format: "rgba16f")
+            self.peelers.push(Peeler {
+                surface: s,
+                mesh: s.pipeline(gfx.shader(kind_shader("mesh", true)), buffers: kind_buffers("mesh"), depth: true),
+                dot: s.pipeline(gfx.shader(kind_shader("dot", true)), buffers: kind_buffers("dot"), depth: true),
+                line: s.pipeline(gfx.shader(kind_shader("line", true)), buffers: kind_buffers("line"), topology: "triangle_strip", depth: true),
+                g: gfx.buffer([0.0; 28]),
+            })
+        }
+        self.width = w
+        self.height = h
+    }
+
+    /// Draw `volumes` and `glass`'s see-through things in frame `f` seen through `view`, after
+    /// the opaque things (`scene`, `meshes` such as isosurfaces), all in one order.
+    pub fn draw(mut self, f: any, view: f64[], aspect: f64 = 1.0, scene: any = None, meshes: any[] = [], volumes: Volume[] = [], glass: any = None, fov: f64 = 0.0) {
+        if volumes.len() > MAX_VOLUMES { panic("a Composer draws up to {MAX_VOLUMES} volumes at once, found {volumes.len()}") }
+        let fv = if fov > 0.0 { fov } else if scene != None { scene.fov } else { self.fov }
+        let vp = mul(tiled(f, projection_of(self.reversed, fv, aspect, self.near, self.far)), view)
+        let eye = eye_of(view)
+        let dist = self.dist.draw(f, eye, scene, meshes, reversed: self.reversed)
+        self.peelers_for(f.width, f.height)
+        // 1. the see-through layers, nearest first
+        var layer_views: any[] = []
+        var has = false
+        if glass != None {
+            var g: Glass = glass
+            g.buffers()
+            has = g.panes.len() > 0 || g.dot_buf != None || g.seg_buf != None
+            // (as Glass.draw with an eye: placements relative to the eye, in f64)
+            let rel = mul(vp, translate(eye[0], eye[1], eye[2]))
+            let l = normalize(g.light)
+            while self.pane_uniforms.len() < g.panes.len() { self.pane_uniforms.push(gfx.buffer([0.0; 40])) }
+            if has {
+                for i in 0..g.panes.len() {
+                    let p = g.panes[i]
+                    var m = p.model
+                    m[12] = m[12] - eye[0]
+                    m[13] = m[13] - eye[1]
+                    m[14] = m[14] - eye[2]
+                    self.pane_uniforms[i].write(rel + m + p.color + [l[0], l[1], l[2], 0.0])
+                }
+                for k in 0..self.layers {
+                    let pe = self.peelers[k]
+                    pe.g.write(rel + [f.width as f64, f.height as f64, if g.joins == "miter" { 1.0 } else { 0.0 }, if k == 0 { 1.0 } else { 0.0 }] + [eye[0], eye[1], eye[2], 1.0] + [l[0], l[1], l[2], 0.0])
+                    let prev = if k == 0 { dist } else { self.peelers[k - 1].surface }
+                    let pu = self.pane_uniforms
+                    pe.surface.frame(clear: [60000.0, 0.0, 0.0, 0.0]) { q ->
+                        for i in 0..g.panes.len() {
+                            q.draw(pe.mesh, vertices: [g.panes[i].vertices], bind: [pu[i], pe.g, dist, prev])
+                        }
+                        if g.dot_buf != None { q.draw(pe.dot, vertices: [g.dot_buf], count: 6, instances: g.dot_count(), bind: [pe.g, dist, prev]) }
+                        if g.seg_buf != None { q.draw(pe.line, vertices: [g.seg_buf], count: 4, instances: g.segment_count(), bind: [pe.g, dist, prev]) }
+                    }
+                    layer_views.push(pe.surface)
+                }
+            }
+        }
+        if !has && volumes.len() == 0 { return }
+        let nl = if has { self.layers } else { 0 }
+        // 2. the marcher for these volumes and layers
+        let hand = volumes.map(|v| v.hand)
+        let lit = volumes.map(|v| v.shade || v.shadows)
+        let key = "{hand} {lit} {nl}"
+        if key != self.key {
+            self.pipe = self.surface.pipeline(gfx.shader(march_source(hand, nl, lit: lit)), vertex: "vs_full", blend: "alpha")
+            self.uniforms = gfx.buffer([0.0; 44 + MAX_VOLUMES * 56])
+            self.key = key
+        }
+        // the volumes' colour tables, one row each
+        let tkey = volumes.map(|v| "{v.table.lo} {v.table.step} {v.table.colors}").join("|")
+        if tkey != self.table_key || self.tables == None {
+            var width = 1
+            for v in volumes { width = width.max(v.table.colors.len()) }
+            var rows: f64[][][] = []
+            for v in volumes {
+                var row = v.table.colors.map(|c| [c[0], c[1], c[2], c[3]])
+                while row.len() < width { row.push([0.0, 0.0, 0.0, 0.0]) }
+                rows.push(row)
+            }
+            if rows.len() == 0 { rows.push([[0.0, 0.0, 0.0, 0.0]]) }
+            self.tables = gfx.texture(tensor.from(rows).to(f32), format: "rgba8srgb")
+            self.table_key = tkey
+        }
+        var j = self.jitter
+        if j < 0.0 {
+            j = 0.0
+            for v in volumes { j = j.max(v.jitter) }
+        }
+        var u = march_head(f, vp, identity(), eye, self.reversed, self.stop, j, true)
+        for i in 0..volumes.len() { u = u + volumes[i].vol_block(i) }
+        self.uniforms.write(u)
+        var bind: any[] = [self.uniforms, self.sampler, self.tables, dist]
+        for l in layer_views { bind.push(l) }
+        for v in volumes {
+            bind.push(v.texture)
+            bind.push(v.bricks)
+            bind.push(v.light_tex)
+        }
+        f.draw(self.pipe, count: 3, bind: bind)
+    }
+}

@@ -1,0 +1,56 @@
+// MikkTSpace tangents (item 51's gap, closed by gap-look): `gfx.tangents` against the original
+// mikktspace.c (tests/ref/mikk_ref.py writes tests/ref/mikk_reference.json: the tangent of every
+// triangle corner), on Khronos's Avocado (CC0-1.0) and a sphere whose texture coordinates have a
+// seam and a mirrored half (tests/assets/made/seams.gltf). Vertices that MikkTSpace gives two
+// tangents are copied. Then a Model of the sphere draws with them.
+use zyth.gfx
+use zyth.fs
+use zyth.json
+use scene3d.gltf
+use scene3d.model.{Model, with_tangents}
+use scene3d.pbr.{Renderer, Camera}
+
+fn read_text(p: str) -> str {
+    let r = fs.read(p)
+    if r.is_ok() { return r.unwrap() }
+    return fs.read("tests/" + p).unwrap()
+}
+
+fn load(p: str) -> any {
+    let r = gltf.load(p)
+    if r.is_ok() { return r.unwrap() }
+    return gltf.load("tests/" + p).unwrap()
+}
+
+let _preloaded = ["assets/khronos/Avocado/glTF/Avocado.bin"]
+let reference = json.parse(read_text("ref/mikk_reference.json")).unwrap()
+for (name, path) in [("Avocado", "assets/khronos/Avocado/glTF/Avocado.gltf"), ("seams", "assets/made/seams.gltf")] {
+    let p = load(path).meshes[0].primitives[0]
+    let r = gfx.tangents(p.positions, p.normals, p.uvs, p.indices)
+    let t: f64[] = r["tangents"]
+    let ix: i64[] = r["indices"]
+    let want = reference[name]
+    var same = 0
+    var worst = 0.0
+    for c in 0..ix.len() {
+        var d = 0.0
+        for k in 0..4 { d = max(d, abs(t[ix[c] * 4 + k] - (want[c * 4 + k] as f64))) }
+        worst = max(worst, d)
+        if d < 1e-6 { same += 1 }
+    }
+    let copies: i64[] = r["copies"]
+    print("{name}: {same} of {ix.len()} corners get mikktspace.c's tangent (to 1e-6), {copies.len()} vertices copied where it gives two")
+}
+
+// drawn: the sphere's Model has tangents (the normal map uses them, not the screen-space frame)
+let g = load("assets/made/seams.gltf")
+let s = gfx.surface(width: 32, height: 32, format: "rgba16f")
+var r = Renderer.new(s, cascades: 0)
+let m = Model.new(r, g)
+let geo = r.objects[0].geo
+let q = with_tangents(g.meshes[0].primitives[0])
+print("Model of the sphere: tangents given to the renderer {geo.has_tangents}, {q.vertex_count() - g.meshes[0].primitives[0].vertex_count()} vertices added")
+r.prepare(Camera { eye: [0.0, 0.0, 3.0], target: [0.0, 0.0, 0.0] })
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+let px = s.read()
+print("drawn: centre lit {px[16, 16, 1].item() as f64 > 0.05}")

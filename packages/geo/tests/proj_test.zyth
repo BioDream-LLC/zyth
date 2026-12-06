@@ -1,0 +1,76 @@
+// geo.proj and geo.tiles (item 53) against PROJ 9.8 and mercantile 1.2: numbers in reference.zyth.
+use geo.proj.{Projection, web_mercator, plate_carree, lambert_conformal, polar_stereographic}
+use geo.tiles.{Tile, tile_at, tile_bounds, quadkey, parent, children, tile_url, tiles_covering, tile_frac, ground_resolution}
+use geo.{wrap_lon}
+use geo.tests.reference.{DATA}
+
+fn projection(name: str) -> Projection {
+    return match name {
+        "web_mercator" => web_mercator(),
+        "plate_carree" => plate_carree(),
+        "plate_carree_ts" => plate_carree(lon0: 10.0, lat_ts: 30.0),
+        "lcc_conus" => lambert_conformal(33.0, 45.0, 39.0, -96.0),
+        "lcc_1sp" => lambert_conformal(25.0, 25.0, 25.0, -95.0),
+        "lcc_south" => lambert_conformal(-30.0, -50.0, -40.0, 140.0),
+        "stere_north" => polar_stereographic(north: true, lon0: -45.0, lat_ts: Some(70.0)),
+        "stere_south" => polar_stereographic(north: false, lon0: 0.0, lat_ts: Some(-71.0)),
+        _ => polar_stereographic(north: true, lon0: 0.0, k0: 0.994),
+    }
+}
+
+@test
+fn projections_match_proj() {
+    let all = json.parse(DATA).unwrap()["proj"]
+    for name in ["web_mercator", "plate_carree", "plate_carree_ts", "lcc_conus", "lcc_1sp", "lcc_south", "stere_north", "stere_south", "stere_k0"] {
+        let p = projection(name)
+        var worst = 0.0
+        var worst_back = 0.0
+        for r in all[name] {
+            let xy = p.forward(r[0], r[1])
+            let d = max(abs(xy[0] - r[2]), abs(xy[1] - r[3]))
+            if d > worst { worst = d }
+            let ll = p.inverse(r[2], r[3])
+            let db = max(abs(ll[0] - r[0]), if abs(r[0]) > 89.99999 { 0.0 } else { abs(wrap_lon(ll[1] - r[1])) })
+            if db > worst_back { worst_back = db }
+        }
+        // a millimetre forward and 1e-9 degrees (0.1 mm) back
+        assert(worst < 1e-3, "{name}: forward off by {worst} m")
+        assert(worst_back < 1e-9, "{name}: inverse off by {worst_back} degrees")
+    }
+}
+
+@test
+fn tiles_match_mercantile() {
+    let d = json.parse(DATA).unwrap()
+    for c in d["tiles"] {
+        let t = tile_at(c["lat"], c["lon"], c["z"])
+        assert(t.x == c["x"] && t.y == c["y"], "tile {t.z}/{t.x}/{t.y} vs {c["x"]} {c["y"]}")
+        let b = tile_bounds(t)
+        for i in 0..4 {
+            assert(abs(b[i] - c["bounds"][i]) < 1e-9, "bounds {b} vs {c["bounds"]}")
+        }
+        assert(quadkey(t) == c["quadkey"], "quadkey")
+    }
+    let cov = d["covering"]
+    let got = tiles_covering(cov["bbox"], cov["z"]).map(|t| [t.x, t.y]).sorted_by(|a, b| if a[0] != b[0] { a[0] - b[0] } else { a[1] - b[1] })
+    assert(got.len() == cov["tiles"].len(), "{got.len()} tiles vs {cov["tiles"].len()}")
+    for (i, t) in got.enumerate() {
+        assert(t[0] == cov["tiles"][i][0] && t[1] == cov["tiles"][i][1])
+    }
+}
+
+@test
+fn tile_tree_and_urls() {
+    let t = Tile { z: 3, x: 5, y: 2 }
+    assert(parent(t).x == 2 && parent(t).y == 1 && parent(t).z == 2)
+    let k = children(t)
+    assert(k.len() == 4 && k[3].x == 11 && k[3].y == 5 && k[3].z == 4)
+    assert(tile_url(r"https://{s}.tile.example/{z}/{x}/{y}.png", t) == "https://b.tile.example/3/5/2.png")
+    assert(tile_url(r"tms/{z}/{x}/{-y}.png", t) == "tms/3/5/5.png")
+    assert(tile_url(r"q/{q}", t) == "q/" + quadkey(t))
+    let f = tile_frac(0.0, 0.0, 1)
+    assert_close(f[0], 1.0, tol: 1e-12)
+    assert_close(f[1], 1.0, tol: 1e-12)
+    // 156543.03 m per pixel at zoom 0 on the equator
+    assert_close(ground_resolution(0.0, 0), 156543.03392804097, tol: 1e-6)
+}

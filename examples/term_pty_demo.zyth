@@ -1,0 +1,33 @@
+// A terminal inside a program: run a shell on a pseudo-terminal, keep its screen in the
+// emulator, and show the screen as text. Then the same with term.headless, which does the
+// reading and answering by itself.
+use zyth.process
+use zyth.term
+
+fn show_ls() {
+    let p = process.pty("sh", ["-c", "printf '\\033[1;32mhello\\033[m from a pty\\n'; ls -1 / | head -3"], rows: 8, cols: 40)?
+    let screen = term.emulator(8, 40)
+    while !p.done {
+        screen.feed(p.read(timeout: 0.2))
+        // the program's questions (cursor position, device attributes) answered
+        let r = screen.replies()
+        if r != "" {
+            p.write(r)
+        }
+    }
+    print(screen.text())
+    print("first cell: {screen.cell(0, 0)["ch"]} in {screen.cell(0, 0)["fg"]}")
+}
+
+fn headless_shell() {
+    let t = term.headless("sh", rows: 6, cols: 40, env: {"PS1": "$ "})
+    t.wait_for("$ ")
+    t.type("echo typed into a headless terminal\n")
+    t.wait_for("typed into")
+    print(t.screen())
+    t.press("ctrl+d")
+    print("exit code {t.wait()}")
+}
+
+show_ls()
+headless_shell()

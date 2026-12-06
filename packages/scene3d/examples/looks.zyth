@@ -1,0 +1,93 @@
+// The scene3d looks together (items 43, 44, 49-52): an airfield under the sky of a given date
+// and time, lit by that sun with cascaded shadows and the sky's light, glTF models (one
+// animated), a flight track as a wide line, sprites and labels, then TAA, bloom, tone mapping,
+// FXAA and an outline around the selected model. Drag to turn, wheel to zoom.
+//   zyth run examples/looks.zyth                     (a window)
+//   zyth run examples/looks.zyth --png out.png       (16 frames off screen, the last one saved)
+use zyth.gfx
+use scene3d.{Orbit, cube, plane, mul, translate, scale}
+use scene3d.sky.{sun_position, sun_enu, Sky}
+use scene3d.pbr.{Renderer, Camera, Environment, material, geometry_of}
+use scene3d.model.{Model}
+use scene3d.gltf
+use scene3d.post.{Post}
+use scene3d.lines.{Lines, Sprites, Labels}
+
+let a = args()
+let png = if a.len() >= 2 && a[0] == "--png" { Some(a[1]) } else { None }
+let out = if png != None { gfx.surface(width: 640, height: 400) } else { gfx.window(title: "scene3d looks", width: 1280, height: 800) }
+
+// the sun over Denver on 2026-06-21 at 22:30 UTC (16:30 local), in the scene's axes:
+// x east, y up, z south
+let sp = sun_position(2026, 6, 21, 22, 30, 0.0, 39.86, -104.67)
+let enu = sun_enu(sp.azimuth, sp.elevation)
+let sun = [enu[0], enu[2], -enu[1]]
+print("sun: azimuth {round(sp.azimuth, 1)}, elevation {round(sp.elevation, 1)} degrees")
+
+var post = Post.new(out)
+post.taa = true
+post.bloom = 0.03
+post.fxaa = true
+post.exposure = 0.6
+var r = Renderer.new(post.hdr, cascades: 3, shadow_size: 2048, shadow_distance: 80.0)
+r.sun(sun, intensity: 3.0)
+r.environment(Environment.from_sky(sun, scale: 0.15))
+var sky = Sky.local(post.hdr)
+sky.sun_radiance = 20.0 * 0.15
+
+// the field: grass, a runway, hangars
+r.add(geometry_of(plane()), material(base_color: [0.18, 0.3, 0.12, 1.0], roughness: 0.9), model: scale(400.0))
+r.add(geometry_of(cube()), material(base_color: [0.25, 0.25, 0.27, 1.0], roughness: 0.7), model: mul(translate(0.0, 0.01, 0.0), [6.0, 0.0, 0.0, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 0.0, 120.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
+for i in 0..4 {
+    r.add(geometry_of(cube()), material(base_color: [0.7, 0.7, 0.72, 1.0], metallic: 0.8, roughness: 0.35), model: mul(translate(-16.0, 2.5, -20.0 + (i as f64) * 12.0), [8.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
+}
+// glTF models (Khronos CC0 samples): a box with vertex colours, and the animated cubes of
+// InterpolationTest
+var boxes = Model.new(mut r, gltf.load("tests/assets/khronos/BoxVertexColors/glTF-Binary/BoxVertexColors.glb").unwrap(), at: mul(translate(4.0, 1.0, 6.0), scale(2.0)))
+var moving = Model.new(mut r, gltf.load("tests/assets/khronos/InterpolationTest/glTF-Binary/InterpolationTest.glb").unwrap(), at: mul(translate(12.0, 1.0, -6.0), scale(0.5)))
+r.select(boxes.parts[0].object)
+
+// a flight track, a beacon and call signs
+var track = Lines.new(post.hdr, joins: "round")
+var pts: f64[][] = []
+for i in 0..60 {
+    let t = (i as f64) / 59.0
+    pts.push([-40.0 + 80.0 * t, 6.0 + 10.0 * t * t, 30.0 * sin(t * 3.0)])
+}
+track.add(pts, color: [1.0, 0.8, 0.2, 1.0], width: 4.0)
+var marks = Sprites.new(post.hdr)
+marks.add(pts[59], size: 28.0, shape: "aircraft", heading: 1.2, color: [1.0, 1.0, 1.0, 1.0])
+var labels = Labels.new()
+labels.add("BDX123", pts[59], priority: 2.0)
+labels.add("TOWER", [-16.0, 6.0, -20.0], priority: 1.0)
+
+var orbit = Orbit.new(distance: 45.0)
+orbit.pitch = 0.35
+orbit.yaw = 0.9
+let n = s_frames(png)
+fn s_frames(png: any) -> i64 = if png != None { 16 } else { 1000000000 }
+out.run(frames: n) { f ->
+    orbit.handle(f.events)
+    moving.animate(mut r, 7, f.time)
+    var cam = Camera { eye: orbit.eye(), target: orbit.target, fov: 0.8, aspect: f.aspect, near: 0.5, far: 2000.0, width: f.width as f64, height: f.height as f64 }
+    cam.jitter = post.jitter()
+    r.prepare(cam)
+    let vp = cam.view_proj()
+    post.hdr.frame(clear: [0.0, 0.0, 0.0, 1.0]) { g ->
+        sky.draw(g, vp, cam.eye, sun)
+        r.draw(g)
+        track.draw(g, vp)
+        marks.draw(g, vp)
+    }
+    let d = r.depth()
+    let m = r.mask()
+    post.apply(f, cam, depth: d, mask: m)
+    labels.draw(f, cam.steady().view_proj(), eye: cam.eye)
+}
+match png {
+    Some(p) => {
+        out.save(p)
+        print("saved {p}")
+    }
+    None => {}
+}

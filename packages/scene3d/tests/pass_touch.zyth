@@ -1,0 +1,33 @@
+// Touch, gestures and the screen's pixel density in a browser (item 57): a high-density canvas
+// steered by real touch events (tests/gfx/pass/web.mjs --gesture --dpr 2 sends them through the
+// DevTools protocol: one finger 40 CSS px to the right, then two fingers spread from 40 to 80 px
+// apart and turned a quarter turn clockwise).
+use zyth.gfx
+use scene3d.globecam.{GlobeCamera, Gestures}
+
+let w = gfx.window(title: "touch", width: 200, height: 150, hidpi: true)
+print("scale {w.scale}: {w.width} x {w.height} pixels for 200 x 150 points")
+var g = Gestures.new()
+var cam = GlobeCamera.new(lat: 10.0, lon: 10.0, range: 100000.0)
+var ends = 0
+var pan = 0.0
+var pinch = 1.0
+var turn = 0.0
+var kinds: str[] = []
+let n = w.run(frames: 5000, clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+    for e in f.events {
+        let k: str = e["kind"]
+        if k.starts_with("touch_") && !kinds.contains(k) { kinds.push(k) }
+        if k == "touch_end" { ends += 1 }
+    }
+    for x in g.feed(f.events) {
+        if x["kind"] == "pan" && x["fingers"] == 1 { pan += x["dx"] }
+        if x["kind"] == "pinch" { pinch *= x["scale"] }
+        if x["kind"] == "rotate" { turn += x["angle"] }
+    }
+    cam.handle(f.events, f.width as f64, f.height as f64)
+    if ends >= 3 && g.fingers() == 0 { f.stop() }
+}
+print("touch events {kinds}")
+print("one finger moved {pan.round()} pixels (40 points), pinch {(pinch * 100.0).round() / 100.0}, turned {(turn * 100.0).round() / 100.0} rad")
+print("camera: range {(cam.range / 1000.0).round()} km, heading {cam.heading.round()}")

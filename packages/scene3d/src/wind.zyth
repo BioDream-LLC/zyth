@@ -1,0 +1,747 @@
+//! Wind and flow fields (STATUS item 56): particles carried by a wind field on the GPU (a
+//! compute pass moves them every frame), drawn with fading trails, plus streamlines and arrows,
+//! from gridded data in tensors (GRIB model output read with the `grib` package, for example).
+//!
+//!     use zyth.gfx
+//!     use scene3d.wind.{WindField, Particles, Trails, Arrows, Streamlines, ortho}
+//!     let w = gfx.window(title: "wind", width: 1280, height: 640)
+//!     let field = WindField.new(u, v, bounds: [-180.0, -90.0, 180.0, 90.0], geographic: true, scale: 2000.0)
+//!     var parts = Particles.new(field, count: 65536, life: 5.0)
+//!     var trails = Trails.new(w, fade: 0.96)
+//!     let view = ortho(field.bounds)
+//!     w.run { f ->
+//!         parts.step(f.dt)
+//!         trails.update(parts, view)          // fades the old trails, draws the new segments
+//!         trails.draw(f)                      // over the frame
+//!     }
+//!
+//! A field is `u` (towards +x, east) and `v` (towards +y, north) on a regular grid over
+//! `bounds` = [x0, y0, x1, y1]: row 0 of the tensors is at y0, column 0 at x0 (`flip: true`
+//! for data stored from the top row down, as GRIB usually is). Values are read with bilinear
+//! interpolation; NaN is missing (a particle that meets it starts again). Positions are in
+//! the units of `bounds`; with `geographic: true` they are degrees of longitude and latitude
+//! and the wind is in m/s (moved along the sphere: 111.2 km per degree, east-west shrinking
+//! with cos(latitude)). `scale` speeds the motion up for display.
+//!
+//! The same steps run on the CPU in `advect` (f64), for checking the GPU against it.
+
+use zyth.gfx
+use scene3d.playback.{palette}
+
+// ------------------------------------------------------------------ fields
+
+/// Metres per degree on a sphere of the Earth's mean radius (6371.0088 km).
+pub const METRES_PER_DEGREE: f64 = 111195.0797
+
+/// A wind field on the GPU (and its numbers on the CPU, for `advect` and `streamline`).
+pub struct WindField {
+    width: i64,
+    height: i64,
+    bounds: f64[],
+    geographic: bool,
+    /// geographic fields moved on the WGS84 ellipsoid (radii of curvature along the meridian
+    /// and the parallel at each latitude) instead of the sphere
+    ellipsoid: bool = false,
+    /// the field goes all the way round in longitude (its columns are 360 / width degrees
+    /// apart): it is read across the seam, and particles that cross it come in on the other side
+    wrap: bool = false,
+    scale: f64,
+    /// (u, v) per grid point, row by row from y0: on the GPU, and as numbers
+    buffer: any,
+    u: f64[],
+    v: f64[],
+    /// the uniform the shaders read: bounds, then width, height, kind (0 planar, 1 sphere, 2
+    /// WGS84), scale, then wrap (360 or 0), a, e squared, 0
+    info: f64[],
+    max_speed: f64,
+}
+
+/// A tensor [H, W] as numbers, rows from the bottom (`flip`: the tensor's row 0 is the top).
+fn rows_up(t: any, flip: bool) -> f64[] {
+    let h = t.shape[0]
+    var out: f64[] = []
+    for r in 0..h {
+        let row = if flip { t[h - 1 - r] } else { t[r] }
+        out = out + row.to(f64).tolist()
+    }
+    return out
+}
+
+impl WindField {
+    pub fn new(u: any, v: any, bounds: f64[] = [-1.0, -1.0, 1.0, 1.0], geographic: bool = false, scale: f64 = 1.0, flip: bool = false, ellipsoid: bool = false, wrap: ?bool = None) -> WindField {
+        let h = u.shape[0]
+        let w = u.shape[1]
+        let us = rows_up(u, flip)
+        let vs = rows_up(v, flip)
+        var both: f64[] = []
+        var top = 0.0
+        for k in 0..us.len() {
+            both.push(us[k])
+            both.push(vs[k])
+            let s = sqrt(us[k] * us[k] + vs[k] * vs[k])
+            if s > top { top = s }
+        }
+        // all the way round: the next column after the last would be the first again
+        let span = (bounds[2] - bounds[0]) * (w as f64) / (max(w - 1, 1) as f64)
+        let round = wrap ?? (geographic && abs(span - 360.0) < 0.000001)
+        let kind = if !geographic { 0.0 } else if ellipsoid { 2.0 } else { 1.0 }
+        let info = bounds + [w as f64, h as f64, kind, scale, if round { 360.0 } else { 0.0 }, WGS84_A, WGS84_E2, 0.0]
+        return WindField { width: w, height: h, bounds: bounds, geographic: geographic, ellipsoid: geographic && ellipsoid, wrap: round, scale: scale, buffer: gfx.buffer(both), u: us, v: vs, info: info, max_speed: top }
+    }
+
+    /// The wind at (x, y) as given (m/s for geographic fields), interpolated; [NaN, NaN]
+    /// where a corner is missing.
+    pub fn at(self, x: f64, y: f64) -> f64[] {
+        let b = self.bounds
+        var gx = (x - b[0]) / (b[2] - b[0]) * ((self.width - 1) as f64)
+        let gy = (y - b[1]) / (b[3] - b[1]) * ((self.height - 1) as f64)
+        let w = self.width
+        var i = (floor(gx) as i64).clamp(0, self.width - 2)
+        var i1 = i + 1
+        if self.wrap {
+            // across the seam: column w - 1 is followed by column 0
+            gx = gx - floor(gx / (w as f64)) * (w as f64)
+            i = (floor(gx) as i64).clamp(0, w - 1)
+            i1 = (i + 1) % w
+        }
+        let j = (floor(gy) as i64).clamp(0, self.height - 2)
+        let fx = gx - (i as f64)
+        let fy = gy - (j as f64)
+        let r0 = j * w
+        let r1 = r0 + w
+        let u = (self.u[r0 + i] * (1.0 - fx) + self.u[r0 + i1] * fx) * (1.0 - fy) + (self.u[r1 + i] * (1.0 - fx) + self.u[r1 + i1] * fx) * fy
+        let v = (self.v[r0 + i] * (1.0 - fx) + self.v[r0 + i1] * fx) * (1.0 - fy) + (self.v[r1 + i] * (1.0 - fx) + self.v[r1 + i1] * fx) * fy
+        return [u, v]
+    }
+
+    /// How fast a point at (x, y) moves, in position units per second (`scale` included).
+    pub fn rate(self, x: f64, y: f64) -> f64[] {
+        let w = self.at(x, y)
+        if self.ellipsoid {
+            // metres to degrees with the radii of curvature of WGS84 at latitude y
+            let p = y * 3.141592653589793 / 180.0
+            let s = sin(p)
+            let q = 1.0 - WGS84_E2 * s * s
+            let along = WGS84_A * (1.0 - WGS84_E2) / (q * sqrt(q)) * 3.141592653589793 / 180.0
+            let across = WGS84_A / sqrt(q) * max(cos(p), 0.01) * 3.141592653589793 / 180.0
+            return [w[0] * self.scale / across, w[1] * self.scale / along]
+        }
+        if self.geographic {
+            let c = max(cos(y * 3.141592653589793 / 180.0), 0.01)
+            return [w[0] * self.scale / (METRES_PER_DEGREE * c), w[1] * self.scale / METRES_PER_DEGREE]
+        }
+        return [w[0] * self.scale, w[1] * self.scale]
+    }
+
+    pub fn inside(self, x: f64, y: f64) -> bool = (self.wrap || (x >= self.bounds[0] && x <= self.bounds[2])) && y >= self.bounds[1] && y <= self.bounds[3]
+
+    /// `x` brought into the field's longitudes when it goes all the way round.
+    pub fn wrapped(self, x: f64) -> f64 = if self.wrap { self.bounds[0] + (x - self.bounds[0]) - floor((x - self.bounds[0]) / 360.0) * 360.0 } else { x }
+}
+
+/// WGS84's semi-major axis (m) and first eccentricity squared.
+pub const WGS84_A: f64 = 6378137.0
+pub const WGS84_E2: f64 = 0.0066943799901413165
+
+fn advance(field: WindField, p: f64[], dt: f64, method: str) -> f64[] {
+    let k1 = field.rate(p[0], p[1])
+    if method == "euler" {
+        return [p[0] + dt * k1[0], p[1] + dt * k1[1]]
+    }
+    let k2 = field.rate(p[0] + 0.5 * dt * k1[0], p[1] + 0.5 * dt * k1[1])
+    if method == "rk2" {
+        return [p[0] + dt * k2[0], p[1] + dt * k2[1]]
+    }
+    let k3 = field.rate(p[0] + 0.5 * dt * k2[0], p[1] + 0.5 * dt * k2[1])
+    let k4 = field.rate(p[0] + dt * k3[0], p[1] + dt * k3[1])
+    return [p[0] + dt / 6.0 * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0]), p[1] + dt / 6.0 * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])]
+}
+
+/// Move `points` ([[x, y], ...]) `steps` times by `dt` seconds on the CPU in f64, the same
+/// steps the GPU takes ("euler", "rk2" (midpoint) or "rk4"), without starting any again.
+pub fn advect(field: WindField, points: f64[][], dt: f64, steps: i64, method: str = "rk2") -> f64[][] {
+    var out: f64[][] = []
+    for p0 in points {
+        var p = p0
+        for _ in 0..steps {
+            p = advance(field, p, dt, method)
+            if field.wrap { p = [field.wrapped(p[0]), p[1]] }
+        }
+        out.push(p)
+    }
+    return out
+}
+
+/// The points of the streamline from `seed` (CPU, f64): `steps` RK4 steps of arc length `h`
+/// (position units) along the flow, stopping outside the field or where it is still.
+pub fn streamline(field: WindField, seed: f64[], h: f64, steps: i64) -> f64[][] {
+    var p = seed
+    var out: f64[][] = [p]
+    for _ in 0..steps {
+        let q = unit_step(field, p, h)
+        if q.len() == 0 { return out }
+        p = q
+        out.push(p)
+    }
+    return out
+}
+
+fn dir(field: WindField, p: f64[]) -> f64[] {
+    let r = field.rate(p[0], p[1])
+    let n = sqrt(r[0] * r[0] + r[1] * r[1])
+    if !(n > 0.000000001) { return [] }
+    return [r[0] / n, r[1] / n]
+}
+
+fn unit_step(field: WindField, p: f64[], h: f64) -> f64[] {
+    let k1 = dir(field, p)
+    if k1.len() == 0 { return [] }
+    let k2 = dir(field, [p[0] + 0.5 * h * k1[0], p[1] + 0.5 * h * k1[1]])
+    if k2.len() == 0 { return [] }
+    let k3 = dir(field, [p[0] + 0.5 * h * k2[0], p[1] + 0.5 * h * k2[1]])
+    if k3.len() == 0 { return [] }
+    let k4 = dir(field, [p[0] + h * k3[0], p[1] + h * k3[1]])
+    if k4.len() == 0 { return [] }
+    let q = [p[0] + h / 6.0 * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0]), p[1] + h / 6.0 * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])]
+    if !field.inside(q[0], q[1]) { return [] }
+    return q
+}
+
+/// A matrix (16 numbers, column-major) that maps `bounds` onto `rect` of the surface
+/// ([x0, y0, x1, y1] in clip space, the whole surface by default).
+pub fn ortho(bounds: f64[], rect: f64[] = [-1.0, -1.0, 1.0, 1.0]) -> f64[] {
+    let sx = (rect[2] - rect[0]) / (bounds[2] - bounds[0])
+    let sy = (rect[3] - rect[1]) / (bounds[3] - bounds[1])
+    return [sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, rect[0] - bounds[0] * sx, rect[1] - bounds[1] * sy, 0.0, 1.0]
+}
+
+/// Colours by wind speed: dark blue through green and yellow to red and white.
+pub fn speed_stops(top: f64) -> f64[][] = [
+    [0.0, 40.0, 60.0, 160.0], [top * 0.15, 30.0, 140.0, 210.0], [top * 0.3, 60.0, 200.0, 120.0], [top * 0.45, 200.0, 230.0, 60.0],
+    [top * 0.6, 250.0, 170.0, 40.0], [top * 0.75, 235.0, 70.0, 40.0], [top * 0.9, 250.0, 220.0, 230.0],
+]
+
+// ------------------------------------------------------------------ shaders
+
+/// WGSL for a field bound at group 0, bindings 0 (its `info`) and 1 (its `buffer`):
+/// `wind(p)` gives the wind at p as stored, `rate(p)` how fast p moves, `advance(p, dt, method)`
+/// one Euler (0), midpoint (1) or RK4 (2) step. For your own shaders.
+pub const FIELD_WGSL: str = r"""
+struct Field { bounds: vec4f, dims: vec4f, more: vec4f }
+@group(0) @binding(0) var<uniform> fld: Field;
+@group(0) @binding(1) var<storage, read> uv: array<vec2f>;
+fn wind(p: vec2f) -> vec2f {
+    let w = i32(fld.dims.x);
+    let h = i32(fld.dims.y);
+    var g = (p - fld.bounds.xy) / (fld.bounds.zw - fld.bounds.xy) * vec2f(f32(w - 1), f32(h - 1));
+    var i = clamp(vec2i(floor(g)), vec2i(0), vec2i(w - 2, h - 2));
+    var i1 = i.x + 1;
+    if (fld.more.x > 0.0) {
+        // all the way round: column w - 1 is followed by column 0
+        g.x = g.x - floor(g.x / f32(w)) * f32(w);
+        i.x = clamp(i32(floor(g.x)), 0, w - 1);
+        i1 = (i.x + 1) % w;
+    }
+    let f = g - vec2f(i);
+    let r0 = i.y * w;
+    let r1 = r0 + w;
+    return mix(mix(uv[r0 + i.x], uv[r0 + i1], f.x), mix(uv[r1 + i.x], uv[r1 + i1], f.x), f.y);
+}
+// sine and cosine to within about 1e-7 on every device (WGSL lets the built-in ones be off by
+// 2^-11, and SwiftShader's are): x brought into [-pi/4, pi/4] by quarter turns, then Taylor
+// polynomials
+fn sincos_q(x: f32) -> vec2f {
+    let k = round(x * 0.6366197723675814);
+    let r = (x - k * 1.5707963705062866) + k * 4.37113900018624e-8;
+    let r2 = r * r;
+    let s = r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362880.0)))));
+    let c = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * (1.0 / 40320.0))));
+    let q = i32(k) & 3;
+    if (q == 0) { return vec2f(s, c); }
+    if (q == 1) { return vec2f(c, -s); }
+    if (q == 2) { return vec2f(-s, -c); }
+    return vec2f(-c, s);
+}
+fn rate(p: vec2f) -> vec2f {
+    let v = wind(p) * fld.dims.w;
+    if (fld.dims.z > 1.5) {
+        // WGS84: the radii of curvature along the meridian and along the parallel
+        let sc = sincos_q(radians(p.y));
+        let s = sc.x;
+        let q = 1.0 - fld.more.z * s * s;
+        let along = fld.more.y * (1.0 - fld.more.z) / (q * sqrt(q)) * 0.017453292519943295;
+        let across = fld.more.y / sqrt(q) * max(sc.y, 0.01) * 0.017453292519943295;
+        return vec2f(v.x / across, v.y / along);
+    }
+    if (fld.dims.z > 0.5) {
+        let c = max(cos(radians(p.y)), 0.01);
+        return vec2f(v.x / (111195.0797 * c), v.y / 111195.0797);
+    }
+    return v;
+}
+fn advance(p: vec2f, dt: f32, method: u32) -> vec2f {
+    let k1 = rate(p);
+    if (method == 0u) { return p + dt * k1; }
+    let k2 = rate(p + 0.5 * dt * k1);
+    if (method == 1u) { return p + dt * k2; }
+    let k3 = rate(p + 0.5 * dt * k2);
+    let k4 = rate(p + dt * k3);
+    return p + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+}
+fn hash(x: u32) -> u32 {
+    let s = x * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+fn rand(i: u32, seed: u32) -> f32 { return f32(hash(i ^ hash(seed)) >> 8u) / 16777216.0; }
+"""
+
+// sim: a (dt, steps, method, respawn), b (life, drop, seed, count), c (start all, 0, 0, 0)
+const STEP_WGSL: str = r"""
+struct Sim { a: vec4f, b: vec4f, c: vec4f }
+@group(0) @binding(2) var<uniform> sim: Sim;
+@group(0) @binding(3) var<storage, read_write> parts: array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> prev: array<vec4f>;
+fn spawn(i: u32, seed: u32) -> vec4f {
+    let x = select(mix(fld.bounds.x, fld.bounds.z, rand(3u * i, seed)), fld.bounds.x + fld.more.x * rand(3u * i, seed), fld.more.x > 0.0);
+    var y = mix(fld.bounds.y, fld.bounds.w, rand(3u * i + 1u, seed));
+    if (fld.dims.z > 1.5) {
+        // on the globe: as many per square metre everywhere (uniform in sin(latitude))
+        y = degrees(asin(mix(sin(radians(fld.bounds.y)), sin(radians(fld.bounds.w)), rand(3u * i + 1u, seed))));
+    }
+    // ages spread over a life, so particles do not all start again at once
+    let life = sim.b.x;
+    let age = select(0.0, rand(3u * i + 2u, seed) * life, life < 1.0e30);
+    return vec4f(x, y, age, 1.0);
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= u32(sim.b.w)) { return; }
+    let seed = u32(sim.b.z);
+    if (sim.c.x > 0.5) {
+        let r = spawn(i, seed);
+        parts[i] = r;
+        prev[i] = r;
+        return;
+    }
+    let q = parts[i];
+    var p = q.xy;
+    let dt = sim.a.x;
+    let n = u32(sim.a.y);
+    let m = u32(sim.a.z);
+    for (var s = 0u; s < n; s++) { p = advance(p, dt, m); }
+    let age = q.z + dt * f32(n);
+    var was = q;
+    if (fld.more.x > 0.0) {
+        // came round the seam: in again on the other side (and its last move with it)
+        let k = floor((p.x - fld.bounds.x) / fld.more.x);
+        p.x = p.x - k * fld.more.x;
+        was.x = was.x - k * fld.more.x;
+    }
+    let lost = p.x != p.x || p.y != p.y || (fld.more.x <= 0.0 && (p.x < fld.bounds.x || p.x > fld.bounds.z)) || p.y < fld.bounds.y || p.y > fld.bounds.w;
+    if (sim.a.w > 0.5 && (lost || age > sim.b.x || rand(3u * i + 7u, seed + 1u) < sim.b.y)) {
+        let r = spawn(i, seed + 2u);
+        parts[i] = r;
+        prev[i] = r;
+        return;
+    }
+    prev[i] = was;
+    parts[i] = vec4f(p, age, q.w);
+}
+"""
+
+// view: m (domain to clip), s (lowest speed, highest speed, alpha, points)
+const PARTICLE_WGSL: str = r"""
+struct View { m: mat4x4f, s: vec4f }
+@group(0) @binding(2) var<uniform> view: View;
+@group(0) @binding(3) var<storage, read> parts: array<vec4f>;
+@group(0) @binding(4) var<storage, read> prev: array<vec4f>;
+@group(0) @binding(5) var pal: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
+@vertex fn vs(@builtin(vertex_index) k: u32) -> V {
+    var i = k / 2u;
+    var p = select(parts[i].xy, prev[i].xy, k % 2u == 0u);
+    if (view.s.w > 0.5) {
+        i = k;
+        p = parts[i].xy;
+    }
+    let sp = length(wind(parts[i].xy));
+    let x = clamp(i32(floor((sp - view.s.x) / (view.s.y - view.s.x) * 256.0)), 0, 255);
+    var v: V;
+    v.pos = view.m * vec4f(p, 0.0, 1.0);
+    v.c = vec4f(textureLoad(pal, vec2i(x, 0), 0).rgb, view.s.z);
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return v.c; }
+"""
+
+const FADE_WGSL: str = r"""
+@group(0) @binding(0) var old: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> k: vec4f;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) q: vec4f) -> @location(0) vec4f {
+    let c = textureLoad(old, vec2i(q.xy), 0) * k.x;
+    // (below k.y it is gone: no faint smear that never leaves)
+    return select(c, vec4f(0.0), c.a < k.y);
+}
+"""
+
+// the trail is premultiplied (colour and alpha faded together): un-premultiply for "alpha"
+const COMPOSE_WGSL: str = r"""
+@group(0) @binding(0) var trail: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) q: vec4f) -> @location(0) vec4f {
+    let c = textureLoad(trail, vec2i(q.xy), 0);
+    let a = clamp(c.a, 0.0, 1.0);
+    return vec4f(select(vec3f(0.0), c.rgb / a, a > 0.0), a);
+}
+"""
+
+// an arrow per cell of an nx x ny grid over the field: view.s (lowest speed, highest speed,
+// length of an arrow at the highest speed, alpha), view.g (nx, ny, width as a part of length, 0)
+const ARROW_WGSL: str = r"""
+struct View { m: mat4x4f, s: vec4f, g: vec4f }
+@group(0) @binding(2) var<uniform> view: View;
+@group(0) @binding(3) var pal: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
+@vertex fn vs(@builtin(vertex_index) k: u32, @builtin(instance_index) n: u32) -> V {
+    let nx = u32(view.g.x);
+    let ny = u32(view.g.y);
+    let cell = vec2f(f32(n % nx) + 0.5, f32(n / nx) + 0.5) / vec2f(f32(nx), f32(ny));
+    let at = mix(fld.bounds.xy, fld.bounds.zw, cell);
+    let w = wind(at);
+    let sp = length(w);
+    let len = view.s.z * clamp(sp / view.s.y, 0.0, 1.0);
+    let d = select(vec2f(1.0, 0.0), w / sp, sp > 0.0);
+    let side = vec2f(-d.y, d.x);
+    let hw = view.g.z * 0.5;
+    // shaft (two triangles) and head (one), along +x from the arrow's middle
+    let shape = array(
+        vec2f(-0.5, -hw * 0.4), vec2f(0.15, -hw * 0.4), vec2f(-0.5, hw * 0.4),
+        vec2f(-0.5, hw * 0.4), vec2f(0.15, -hw * 0.4), vec2f(0.15, hw * 0.4),
+        vec2f(0.15, -hw), vec2f(0.5, 0.0), vec2f(0.15, hw));
+    let s = shape[k] * len;
+    var o = d * s.x + side * s.y;
+    // geographic: drawn on the ground (east-west degrees are longer by 1 / cos(latitude)), so
+    // arrows keep their direction and shape on the globe
+    if (fld.dims.z > 0.5) { o.x = o.x / max(cos(radians(at.y)), 0.02); }
+    let p = at + o;
+    let x = clamp(i32(floor((sp - view.s.x) / (view.s.y - view.s.x) * 256.0)), 0, 255);
+    var v: V;
+    v.pos = view.m * vec4f(p, 0.0, 1.0);
+    v.c = vec4f(textureLoad(pal, vec2i(x, 0), 0).rgb, select(0.0, view.s.w, sp > 0.0 && sp == sp));
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return v.c; }
+"""
+
+// streamlines from seeds: sp (arc length per step, steps per half, seeds, both ways)
+const STREAM_WGSL: str = r"""
+@group(0) @binding(2) var<uniform> sp: vec4f;
+@group(0) @binding(3) var<storage, read> seeds: array<vec2f>;
+@group(0) @binding(4) var<storage, read_write> verts: array<vec4f>;
+fn dir(p: vec2f) -> vec2f {
+    let r = rate(p);
+    let n = length(r);
+    return select(vec2f(0.0), r / n, n > 1.0e-9);
+}
+fn unit_step(p: vec2f, h: f32) -> vec2f {
+    let k1 = dir(p);
+    let k2 = dir(p + 0.5 * h * k1);
+    let k3 = dir(p + 0.5 * h * k2);
+    let k4 = dir(p + h * k3);
+    if (all(k1 == vec2f(0.0)) || all(k2 == vec2f(0.0)) || all(k3 == vec2f(0.0)) || all(k4 == vec2f(0.0))) { return vec2f(1.0e30); }
+    return p + h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    let n = u32(sp.y);
+    if (i >= u32(sp.z)) { return; }
+    for (var half = 0u; half < 2u; half++) {
+        let h = select(sp.x, -sp.x, half == 1u);
+        var p = seeds[i];
+        var ok = half == 0u || sp.w > 0.5;
+        for (var k = 0u; k < n; k++) {
+            var q = vec2f(1.0e30);
+            if (ok) { q = unit_step(p, h); }
+            ok = ok && q.x < 1.0e29 && all(q >= fld.bounds.xy) && all(q <= fld.bounds.zw);
+            let base = ((i * 2u + half) * n + k) * 2u;
+            let s0 = length(wind(p));
+            let s1 = length(wind(select(p, q, ok)));
+            verts[base] = vec4f(p, s0, select(0.0, 1.0, ok));
+            verts[base + 1u] = vec4f(select(p, q, ok), s1, select(0.0, 1.0, ok));
+            if (ok) { p = q; }
+        }
+    }
+}
+"""
+
+const LINES_WGSL: str = r"""
+struct View { m: mat4x4f, s: vec4f }
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(1) var<storage, read> verts: array<vec4f>;
+@group(0) @binding(2) var pal: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
+@vertex fn vs(@builtin(vertex_index) k: u32) -> V {
+    let q = verts[k];
+    let x = clamp(i32(floor((q.z - view.s.x) / (view.s.y - view.s.x) * 256.0)), 0, 255);
+    var v: V;
+    // (the unused ends of lines that stopped early go off the surface)
+    v.pos = select(vec4f(-10.0, -10.0, 0.0, 1.0), view.m * vec4f(q.xy, 0.0, 1.0), q.w > 0.5);
+    v.c = vec4f(textureLoad(pal, vec2i(x, 0), 0).rgb, view.s.z);
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return v.c; }
+"""
+
+fn speed_palette(stops: f64[][], top: f64) -> any {
+    let st = if stops.len() == 0 { speed_stops(top) } else { stops }
+    return gfx.texture(palette(st, 0.0, top, steps: false), format: "rgba8srgb")
+}
+
+// ------------------------------------------------------------------ particles
+
+/// Particles carried by a field, on the GPU: `count` of them, each living `life` seconds
+/// (then starting again somewhere at random; `life: 0.0` never), a part `drop` of them
+/// starting again every step anyway (so empty regions fill), moved with `method` "euler",
+/// "rk2" (midpoint, the default) or "rk4". `respawn: false` keeps every particle (for tests).
+pub struct Particles {
+    field: WindField,
+    count: i64,
+    life: f64,
+    drop: f64,
+    method: str,
+    respawn: bool,
+    seed: i64,
+    parts: any,
+    prev: any,
+    cs: any,
+    steps_done: i64 = 0,
+}
+
+fn method_code(m: str) -> f64 = if m == "euler" { 0.0 } else if m == "rk4" { 2.0 } else { 1.0 }
+
+impl Particles {
+    pub fn new(field: WindField, count: i64 = 16384, life: f64 = 4.0, drop: f64 = 0.002, method: str = "rk2", seed: i64 = 1, respawn: bool = true, points: f64[][] = []) -> Particles {
+        let cs = gfx.compute(gfx.shader(FIELD_WGSL + STEP_WGSL), entry: "main")
+        let n = if points.len() > 0 { points.len() } else { count }
+        let parts = gfx.buffer(tensor.zeros(n * 4), type: "f32")
+        let prev = gfx.buffer(tensor.zeros(n * 4), type: "f32")
+        var p = Particles { field: field, count: n, life: if life > 0.0 { life } else { 1.0e30 }, drop: drop, method: method, respawn: respawn, seed: seed, parts: parts, prev: prev, cs: cs }
+        if points.len() > 0 {
+            // given starting points (age 0)
+            var data: f64[] = []
+            for q in points {
+                data = data + [q[0], q[1], 0.0, 1.0]
+            }
+            parts.write(data)
+            prev.write(data)
+        } else {
+            gfx.dispatch(cs, groups: [(n + 63) / 64], bind: [field.info, field.buffer, p.sim(0.0, 0, true), parts, prev])
+        }
+        return p
+    }
+
+    fn sim(self, dt: f64, steps: i64, start: bool) -> f64[] = [dt, steps as f64, method_code(self.method), if self.respawn { 1.0 } else { 0.0 }, self.life, self.drop, (self.seed % 16000000) as f64, self.count as f64, if start { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
+
+    /// Move every particle `steps` times by `dt` seconds (runs now, on the GPU).
+    pub fn step(mut self, dt: f64, steps: i64 = 1) {
+        self.seed += 3
+        gfx.dispatch(self.cs, groups: [(self.count + 63) / 64], bind: [self.field.info, self.field.buffer, self.sim(dt, steps, false), self.parts, self.prev])
+        self.steps_done += steps
+    }
+
+    /// The same inside frame `f` (before its draws).
+    pub fn step_in(mut self, f: any, dt: f64, steps: i64 = 1) {
+        self.seed += 3
+        f.dispatch(self.cs, groups: [(self.count + 63) / 64], bind: [self.field.info, self.field.buffer, self.sim(dt, steps, false), self.parts, self.prev])
+        self.steps_done += steps
+    }
+
+    /// Every particle as [x, y, age, 1] (a tensor [count, 4], read back from the GPU).
+    pub fn read(self) -> any = self.parts.read().reshape(self.count, 4)
+}
+
+// ------------------------------------------------------------------ trails
+
+/// Fading trails: each `update` fades what was drawn before by `fade` and draws every
+/// particle's last move on top (a line from where it was, or a dot with `style: "points"`),
+/// coloured by wind speed, into a float surface the size of `surface`; `draw` lays it over
+/// a frame. `speeds`: [lowest, highest] of the colour ramp (default 0 to the field's top).
+pub struct Trails {
+    a: any,
+    b: any,
+    fade_a: any,
+    fade_b: any,
+    dots_a: any,
+    dots_b: any,
+    compose: any,
+    pal: any,
+    fade: f64,
+    style: str,
+    alpha: f64,
+    speeds: f64[],
+    flip: bool = false,
+    width: i64,
+    height: i64,
+}
+
+impl Trails {
+    pub fn new(surface: any, fade: f64 = 0.96, style: str = "lines", alpha: f64 = 0.9, speeds: f64[] = [], stops: f64[][] = []) -> Trails {
+        let w = surface.width
+        let h = surface.height
+        let a = gfx.surface(width: w, height: h, format: "rgba16f")
+        let b = gfx.surface(width: w, height: h, format: "rgba16f")
+        let fs = gfx.shader(FADE_WGSL)
+        let ps = gfx.shader(FIELD_WGSL + PARTICLE_WGSL)
+        let topo = if style == "points" { "points" } else { "lines" }
+        let top = if speeds.len() == 2 { speeds[1] } else { 0.0 }
+        return Trails { a: a, b: b, fade_a: a.pipeline(fs), fade_b: b.pipeline(fs), dots_a: a.pipeline(ps, topology: topo), dots_b: b.pipeline(ps, topology: topo), compose: surface.pipeline(gfx.shader(COMPOSE_WGSL), blend: "alpha"), pal: if top > 0.0 { speed_palette(stops, top) } else { None }, fade: fade, style: style, alpha: alpha, speeds: speeds, width: w, height: h }
+    }
+
+    /// The surface holding the trails now (rgba16f, premultiplied).
+    pub fn current(self) -> any = if self.flip { self.b } else { self.a }
+
+    /// Fade the trails and draw the particles' last moves, seen through `view` (a matrix from
+    /// the field's units to clip space, e.g. `ortho(field.bounds)`).
+    pub fn update(mut self, parts: Particles, view: f64[]) {
+        if self.pal == None {
+            self.speeds = [0.0, max(parts.field.max_speed, 0.000001)]
+            self.pal = speed_palette([], self.speeds[1])
+        }
+        self.flip = !self.flip
+        let dst = if self.flip { self.b } else { self.a }
+        let src = if self.flip { self.a } else { self.b }
+        let fade = if self.flip { self.fade_b } else { self.fade_a }
+        let dots = if self.flip { self.dots_b } else { self.dots_a }
+        let pts = self.style == "points"
+        let u = view + [self.speeds[0], self.speeds[1], self.alpha, if pts { 1.0 } else { 0.0 }]
+        let n = if pts { parts.count } else { parts.count * 2 }
+        let fl = parts.field
+        let k = [self.fade, 0.002, 0.0, 0.0]
+        dst.frame(clear: [0.0, 0.0, 0.0, 0.0]) { f ->
+            f.draw(fade, count: 3, bind: [src, k])
+            f.draw(dots, count: n, bind: [fl.info, fl.buffer, u, parts.parts, parts.prev, self.pal])
+        }
+    }
+
+    /// Lay the trails over frame `f` (of the surface given to `new`).
+    pub fn draw(self, f: any) {
+        f.draw(self.compose, count: 3, bind: [self.current()])
+    }
+
+    /// Clear the trails (after the view changes, say).
+    pub fn clear(self) {
+        self.a.frame(clear: [0.0, 0.0, 0.0, 0.0]) { f -> }
+        self.b.frame(clear: [0.0, 0.0, 0.0, 0.0]) { f -> }
+    }
+}
+
+// ------------------------------------------------------------------ arrows
+
+/// Arrows on an `nx` x `ny` grid over the field, pointing along the wind, `size` long (field
+/// units; degrees of latitude for geographic fields, whose arrows are stretched east-west by
+/// 1 / cos(latitude) so they point the right way on the globe) at the highest speed of the
+/// colour ramp and shorter for slower wind, coloured by speed.
+pub struct Arrows {
+    pipe: any,
+    pal: any,
+    nx: i64,
+    ny: i64,
+    size: f64,
+    width: f64,
+    alpha: f64,
+    speeds: f64[],
+}
+
+impl Arrows {
+    pub fn new(surface: any, field: WindField, nx: i64 = 24, ny: i64 = 12, size: f64 = 0.0, width: f64 = 0.35, alpha: f64 = 1.0, speeds: f64[] = [], stops: f64[][] = []) -> Arrows {
+        let sp = if speeds.len() == 2 { speeds } else { [0.0, max(field.max_speed, 0.000001)] }
+        let cell = min((field.bounds[2] - field.bounds[0]) / (nx as f64), (field.bounds[3] - field.bounds[1]) / (ny as f64))
+        return Arrows { pipe: surface.pipeline(gfx.shader(FIELD_WGSL + ARROW_WGSL), blend: "alpha"), pal: speed_palette(stops, sp[1]), nx: nx, ny: ny, size: if size > 0.0 { size } else { cell * 0.9 }, width: width, alpha: alpha, speeds: sp }
+    }
+
+    pub fn draw(self, f: any, field: WindField, view: f64[]) {
+        let u = view + [self.speeds[0], self.speeds[1], self.size, self.alpha] + [self.nx as f64, self.ny as f64, self.width, 0.0]
+        f.draw(self.pipe, count: 9, instances: self.nx * self.ny, bind: [field.info, field.buffer, u, self.pal])
+    }
+}
+
+// ------------------------------------------------------------------ streamlines
+
+/// Streamlines traced on the GPU from seeds (`seeds`, or an `nx` x `ny` grid of them over the
+/// field, nudged a little at random with `jitter`), `steps` RK4 steps of arc length `h` (field
+/// units) each way, drawn as lines coloured by speed. `trace` runs again for a new field.
+pub struct Streamlines {
+    cs: any,
+    pipe: any,
+    pal: any,
+    seeds: any,
+    count: i64,
+    steps: i64,
+    h: f64,
+    both: bool,
+    verts: any,
+    alpha: f64,
+    speeds: f64[],
+}
+
+impl Streamlines {
+    pub fn new(surface: any, field: WindField, nx: i64 = 16, ny: i64 = 8, seeds: f64[][] = [], steps: i64 = 64, h: f64 = 0.0, both: bool = true, jitter: f64 = 0.0, alpha: f64 = 1.0, speeds: f64[] = [], stops: f64[][] = []) -> Streamlines {
+        let b = field.bounds
+        var pts: f64[] = []
+        if seeds.len() > 0 {
+            for s in seeds {
+                pts = pts + [s[0], s[1]]
+            }
+        } else {
+            var r = 12345
+            for j in 0..ny {
+                for i in 0..nx {
+                    r = (r * 1103515245 + 12345) % 2147483648
+                    let jx = jitter * (((r % 1000) as f64) / 1000.0 - 0.5)
+                    r = (r * 1103515245 + 12345) % 2147483648
+                    let jy = jitter * (((r % 1000) as f64) / 1000.0 - 0.5)
+                    pts = pts + [b[0] + (b[2] - b[0]) * ((i as f64) + 0.5 + jx) / (nx as f64), b[1] + (b[3] - b[1]) * ((j as f64) + 0.5 + jy) / (ny as f64)]
+                }
+            }
+        }
+        let n = pts.len() / 2
+        let step = if h > 0.0 { h } else { min(b[2] - b[0], b[3] - b[1]) / 200.0 }
+        let sp = if speeds.len() == 2 { speeds } else { [0.0, max(field.max_speed, 0.000001)] }
+        var s = Streamlines { cs: gfx.compute(gfx.shader(FIELD_WGSL + STREAM_WGSL), entry: "main"), pipe: surface.pipeline(gfx.shader(LINES_WGSL), topology: "lines", blend: "alpha"), pal: speed_palette(stops, sp[1]), seeds: gfx.buffer(pts), count: n, steps: steps, h: step, both: both, verts: gfx.buffer(tensor.zeros(n * 2 * steps * 2 * 4), type: "f32"), alpha: alpha, speeds: sp }
+        s.trace(field)
+        return s
+    }
+
+    /// Trace the lines through `field` (on the GPU, now).
+    pub fn trace(self, field: WindField) {
+        gfx.dispatch(self.cs, groups: [(self.count + 63) / 64], bind: [field.info, field.buffer, [self.h, self.steps as f64, self.count as f64, if self.both { 1.0 } else { 0.0 }], self.seeds, self.verts])
+    }
+
+    /// The traced points of line `i` going forward (`back: true`: backward), as [[x, y], ...]
+    /// (read back from the GPU).
+    pub fn points(self, i: i64, back: bool = false) -> f64[][] {
+        let v = self.verts.read()
+        let half = if back { 1 } else { 0 }
+        var out: f64[][] = []
+        for k in 0..self.steps {
+            let base = ((i * 2 + half) * self.steps + k) * 8
+            if v[base + 3].item() < 0.5 { return out }
+            if k == 0 { out.push([v[base].item(), v[base + 1].item()]) }
+            out.push([v[base + 4].item(), v[base + 5].item()])
+        }
+        return out
+    }
+
+    pub fn draw(self, f: any, view: f64[]) {
+        let u = view + [self.speeds[0], self.speeds[1], self.alpha, 0.0]
+        f.draw(self.pipe, count: self.count * 2 * self.steps * 2, bind: [u, self.verts, self.pal])
+    }
+}

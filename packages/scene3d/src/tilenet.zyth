@@ -1,0 +1,48 @@
+//! Map tiles from the network or from files, for `scene3d.globe` (STATUS item 36). Native
+//! programs only: a web page has no `zyth.net` or file system here, so in a page use
+//! `scene3d.pagetiles.page_tiles`, which fetches through the page's own `fetch` and keeps the
+//! tiles in the browser's Cache Storage.
+//!
+//!     use scene3d.globe.{Globe}
+//!     use scene3d.tilenet.{url_tiles}
+//!     var globe = Globe.new(w, url_tiles(r"https://tile.example.org/{z}/{x}/{y}.png", cache: "tiles"))
+use zyth.fs
+use zyth.net
+use zyth.media
+use geo.tiles.{Tile, tile_url}
+use scene3d.globe.{TileSource}
+
+/// Tiles from a URL template (`{z}`, `{x}`, `{y}`, `{-y}`, `{q}`, `{s}`), each fetched once in a
+/// background task: kept in `cache` (by default `.zyth/tiles/<host>`) and read from there
+/// afterwards. `headers` go with every request (for example a User-Agent or an API key).
+pub fn url_tiles(template: str, cache: str = "", max_zoom: i64 = 19, subdomains: str[] = ["a", "b", "c"], headers: map<str, str> = {}) -> TileSource {
+    var dir = cache
+    if dir == "" {
+        let rest = template.split("://")
+        let host = if rest.len() > 1 { rest[1].split("/")[0].replace(r"{s}", "s").replace(":", "_") } else { "tiles" }
+        dir = ".zyth/tiles/" + host
+    }
+    let get = |z: i64, x: i64, y: i64| -> Result<any, str> {
+        let path = "{dir}/{z}/{x}/{y}.tile"
+        if !fs.exists(path) {
+            let url = tile_url(template, Tile { z: z, x: x, y: y }, subdomains: subdomains)
+            let r = net.fetch(url, headers: headers, timeout: 30)?
+            if r.status != 200 { return Err("{url}: HTTP {r.status}") }
+            let _ = fs.mkdir("{dir}/{z}/{x}")
+            fs.write(path + ".part", r.bytes())?
+            fs.rename(path + ".part", path)?
+        }
+        return Ok(media.image(path))
+    }
+    return TileSource { kind: "url", make: get, max_zoom: max_zoom }
+}
+
+/// Tiles from files named by a template (`tiles/{z}/{x}/{y}.png`), read in background tasks.
+pub fn file_tiles(template: str, max_zoom: i64 = 19) -> TileSource {
+    let get = |z: i64, x: i64, y: i64| -> Result<any, str> {
+        let p = tile_url(template, Tile { z: z, x: x, y: y })
+        if !fs.exists(p) { return Err("no tile file {p}") }
+        return Ok(media.image(p))
+    }
+    return TileSource { kind: "files", make: get, max_zoom: max_zoom }
+}

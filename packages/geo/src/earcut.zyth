@@ -1,0 +1,570 @@
+//! Polygons cut into triangles: a port of Mapbox's earcut 2.2.4 (ISC licence, copyright (c)
+//! 2016 Mapbox; https://github.com/mapbox/earcut), ear clipping with z-order hashing, holes
+//! joined by bridges, and the same fallbacks (filtering, curing local self-intersections,
+//! splitting) for bad input. Checked against earcut.js 2.2.4 (the same triangles, index for
+//! index, on six polygons including earcut's own "dude" fixture and 200-point stars with holes
+//! that take the z-order path) and the C++ earcut (the same triangle counts, area deviation 0).
+//!
+//!     use geo.earcut.{earcut, deviation}
+//!     let tris = earcut([0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0], [])   // [1, 0, 3, 3, 2, 1]
+//!
+//! The node list is kept as columns (arrays indexed by node number; -1 is "none"), since Zyth
+//! values are not shared references.
+//!
+//! earcut's licence (ISC), which covers this port and the "dude" test polygon in
+//! tests/data/earcut-dude.json:
+//!
+//!     ISC License
+//!     Copyright (c) 2016, Mapbox
+//!     Permission to use, copy, modify, and/or distribute this software for any purpose
+//!     with or without fee is hereby granted, provided that the above copyright notice
+//!     and this permission notice appear in all copies.
+//!     THE SOFTWARE IS PROVIDED "AS IS" AND ISC DISCLAIMS ALL WARRANTIES WITH REGARD TO
+//!     THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+//!     IN NO EVENT SHALL ISC BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR
+//!     CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA
+//!     OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+//!     ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+struct Nodes {
+    vi: i64[] = [],
+    x: f64[] = [],
+    y: f64[] = [],
+    prev: i64[] = [],
+    next: i64[] = [],
+    z: i64[] = [],
+    pz: i64[] = [],
+    nz: i64[] = [],
+    steiner: bool[] = [],
+    tris: i64[] = [],
+}
+
+impl Nodes {
+    fn make(mut self, i: i64, x: f64, y: f64) -> i64 {
+        self.vi.push(i)
+        self.x.push(x)
+        self.y.push(y)
+        self.prev.push(-1)
+        self.next.push(-1)
+        self.z.push(0)
+        self.pz.push(-1)
+        self.nz.push(-1)
+        self.steiner.push(false)
+        return self.vi.len() - 1
+    }
+
+    fn insert(mut self, i: i64, x: f64, y: f64, last: i64) -> i64 {
+        let p = self.make(i, x, y)
+        if last < 0 {
+            self.prev[p] = p
+            self.next[p] = p
+        } else {
+            let ln = self.next[last]
+            self.next[p] = ln
+            self.prev[p] = last
+            self.prev[ln] = p
+            self.next[last] = p
+        }
+        return p
+    }
+
+    fn remove(mut self, p: i64) {
+        let n = self.next[p]
+        let pr = self.prev[p]
+        self.prev[n] = pr
+        self.next[pr] = n
+        if self.pz[p] >= 0 { self.nz[self.pz[p]] = self.nz[p] }
+        if self.nz[p] >= 0 { self.pz[self.nz[p]] = self.pz[p] }
+    }
+
+    fn area(self, p: i64, q: i64, r: i64) -> f64 = (self.y[q] - self.y[p]) * (self.x[r] - self.x[q]) - (self.x[q] - self.x[p]) * (self.y[r] - self.y[q])
+
+    fn same(self, a: i64, b: i64) -> bool = self.x[a] == self.x[b] && self.y[a] == self.y[b]
+
+    fn on_segment(self, p: i64, q: i64, r: i64) -> bool = self.x[q] <= max(self.x[p], self.x[r]) && self.x[q] >= min(self.x[p], self.x[r]) && self.y[q] <= max(self.y[p], self.y[r]) && self.y[q] >= min(self.y[p], self.y[r])
+
+    fn intersects(self, p1: i64, q1: i64, p2: i64, q2: i64) -> bool {
+        let o1 = sign(self.area(p1, q1, p2))
+        let o2 = sign(self.area(p1, q1, q2))
+        let o3 = sign(self.area(p2, q2, p1))
+        let o4 = sign(self.area(p2, q2, q1))
+        if o1 != o2 && o3 != o4 { return true }
+        if o1 == 0 && self.on_segment(p1, p2, q1) { return true }
+        if o2 == 0 && self.on_segment(p1, q2, q1) { return true }
+        if o3 == 0 && self.on_segment(p2, p1, q2) { return true }
+        if o4 == 0 && self.on_segment(p2, q1, q2) { return true }
+        return false
+    }
+
+    fn intersects_polygon(self, a: i64, b: i64) -> bool {
+        var p = a
+        loop {
+            let pn = self.next[p]
+            if self.vi[p] != self.vi[a] && self.vi[pn] != self.vi[a] && self.vi[p] != self.vi[b] && self.vi[pn] != self.vi[b] && self.intersects(p, pn, a, b) {
+                return true
+            }
+            p = pn
+            if p == a { break }
+        }
+        return false
+    }
+
+    fn locally_inside(self, a: i64, b: i64) -> bool {
+        let ap = self.prev[a]
+        let an = self.next[a]
+        if self.area(ap, a, an) < 0.0 {
+            return self.area(a, b, an) >= 0.0 && self.area(a, ap, b) >= 0.0
+        }
+        return self.area(a, b, ap) < 0.0 || self.area(a, an, b) < 0.0
+    }
+
+    fn middle_inside(self, a: i64, b: i64) -> bool {
+        var p = a
+        var inside = false
+        let px = (self.x[a] + self.x[b]) / 2.0
+        let py = (self.y[a] + self.y[b]) / 2.0
+        loop {
+            let pn = self.next[p]
+            if ((self.y[p] > py) != (self.y[pn] > py)) && self.y[pn] != self.y[p] && (px < (self.x[pn] - self.x[p]) * (py - self.y[p]) / (self.y[pn] - self.y[p]) + self.x[p]) {
+                inside = !inside
+            }
+            p = pn
+            if p == a { break }
+        }
+        return inside
+    }
+
+    fn valid_diagonal(self, a: i64, b: i64) -> bool {
+        if self.vi[self.next[a]] == self.vi[b] || self.vi[self.prev[a]] == self.vi[b] || self.intersects_polygon(a, b) {
+            return false
+        }
+        if self.locally_inside(a, b) && self.locally_inside(b, a) && self.middle_inside(a, b) && (self.area(self.prev[a], a, self.prev[b]) != 0.0 || self.area(a, self.prev[b], b) != 0.0) {
+            return true
+        }
+        return self.same(a, b) && self.area(self.prev[a], a, self.next[a]) > 0.0 && self.area(self.prev[b], b, self.next[b]) > 0.0
+    }
+
+    fn split(mut self, a: i64, b: i64) -> i64 {
+        let a2 = self.make(self.vi[a], self.x[a], self.y[a])
+        let b2 = self.make(self.vi[b], self.x[b], self.y[b])
+        let an = self.next[a]
+        let bp = self.prev[b]
+        self.next[a] = b
+        self.prev[b] = a
+        self.next[a2] = an
+        self.prev[an] = a2
+        self.next[b2] = a2
+        self.prev[a2] = b2
+        self.next[bp] = b2
+        self.prev[b2] = bp
+        return b2
+    }
+
+    fn filter(mut self, start: i64, end_at: i64 = -1) -> i64 {
+        if start < 0 { return start }
+        var end = if end_at < 0 { start } else { end_at }
+        var p = start
+        loop {
+            var again = false
+            if !self.steiner[p] && (self.same(p, self.next[p]) || self.area(self.prev[p], p, self.next[p]) == 0.0) {
+                self.remove(p)
+                p = self.prev[p]
+                end = p
+                if p == self.next[p] { break }
+                again = true
+            } else {
+                p = self.next[p]
+            }
+            if !again && p == end { break }
+        }
+        return end
+    }
+
+    fn is_ear(self, ear: i64) -> bool {
+        let a = self.prev[ear]
+        let c = self.next[ear]
+        if self.area(a, ear, c) >= 0.0 { return false }
+        let (ax, ay, bx, by, cx, cy) = (self.x[a], self.y[a], self.x[ear], self.y[ear], self.x[c], self.y[c])
+        var p = self.next[c]
+        while p != a {
+            if in_triangle(ax, ay, bx, by, cx, cy, self.x[p], self.y[p]) && self.area(self.prev[p], p, self.next[p]) >= 0.0 {
+                return false
+            }
+            p = self.next[p]
+        }
+        return true
+    }
+
+    fn blocks(self, p: i64, a: i64, c: i64, t: f64[]) -> bool = p != a && p != c && self.x[p] >= t[6] && self.x[p] <= t[8] && self.y[p] >= t[7] && self.y[p] <= t[9] && in_triangle(t[0], t[1], t[2], t[3], t[4], t[5], self.x[p], self.y[p]) && self.area(self.prev[p], p, self.next[p]) >= 0.0
+
+    fn is_ear_hashed(self, ear: i64, min_x: f64, min_y: f64, inv: f64) -> bool {
+        let a = self.prev[ear]
+        let c = self.next[ear]
+        if self.area(a, ear, c) >= 0.0 { return false }
+        let (ax, ay, bx, by, cx, cy) = (self.x[a], self.y[a], self.x[ear], self.y[ear], self.x[c], self.y[c])
+        let x0 = min(ax, min(bx, cx))
+        let y0 = min(ay, min(by, cy))
+        let x1 = max(ax, max(bx, cx))
+        let y1 = max(ay, max(by, cy))
+        let t = [ax, ay, bx, by, cx, cy, x0, y0, x1, y1]
+        let min_z = z_order(x0, y0, min_x, min_y, inv)
+        let max_z = z_order(x1, y1, min_x, min_y, inv)
+        var p = self.pz[ear]
+        var n = self.nz[ear]
+        while p >= 0 && self.z[p] >= min_z && n >= 0 && self.z[n] <= max_z {
+            if self.blocks(p, a, c, t) { return false }
+            p = self.pz[p]
+            if self.blocks(n, a, c, t) { return false }
+            n = self.nz[n]
+        }
+        while p >= 0 && self.z[p] >= min_z {
+            if self.blocks(p, a, c, t) { return false }
+            p = self.pz[p]
+        }
+        while n >= 0 && self.z[n] <= max_z {
+            if self.blocks(n, a, c, t) { return false }
+            n = self.nz[n]
+        }
+        return true
+    }
+
+    fn cure(mut self, start_at: i64) -> i64 {
+        var start = start_at
+        var p = start
+        loop {
+            let a = self.prev[p]
+            let b = self.next[self.next[p]]
+            if !self.same(a, b) && self.intersects(a, p, self.next[p], b) && self.locally_inside(a, b) && self.locally_inside(b, a) {
+                self.tris.push(self.vi[a])
+                self.tris.push(self.vi[p])
+                self.tris.push(self.vi[b])
+                let pn = self.next[p]
+                self.remove(p)
+                self.remove(pn)
+                p = b
+                start = b
+            }
+            p = self.next[p]
+            if p == start { break }
+        }
+        return self.filter(p)
+    }
+
+    fn split_earcut(mut self, start: i64, min_x: f64, min_y: f64, inv: f64) {
+        var a = start
+        loop {
+            var b = self.next[self.next[a]]
+            while b != self.prev[a] {
+                if self.vi[a] != self.vi[b] && self.valid_diagonal(a, b) {
+                    var c = self.split(a, b)
+                    a = self.filter(a, self.next[a])
+                    c = self.filter(c, self.next[c])
+                    self.linked(a, min_x, min_y, inv, 0)
+                    self.linked(c, min_x, min_y, inv, 0)
+                    return
+                }
+                b = self.next[b]
+            }
+            a = self.next[a]
+            if a == start { break }
+        }
+    }
+
+    fn index_curve(mut self, start: i64, min_x: f64, min_y: f64, inv: f64) {
+        var p = start
+        loop {
+            if self.z[p] == 0 { self.z[p] = z_order(self.x[p], self.y[p], min_x, min_y, inv) }
+            self.pz[p] = self.prev[p]
+            self.nz[p] = self.next[p]
+            p = self.next[p]
+            if p == start { break }
+        }
+        let last = self.pz[p]
+        self.nz[last] = -1
+        self.pz[p] = -1
+        self.sort_linked(p)
+    }
+
+    /// Simon Tatham's linked-list merge sort on the z links.
+    fn sort_linked(mut self, head: i64) -> i64 {
+        var list = head
+        var in_size = 1
+        loop {
+            var p = list
+            list = -1
+            var tail = -1
+            var merges = 0
+            while p >= 0 {
+                merges += 1
+                var q = p
+                var p_size = 0
+                for _ in 0..in_size {
+                    p_size += 1
+                    q = self.nz[q]
+                    if q < 0 { break }
+                }
+                var q_size = in_size
+                while p_size > 0 || (q_size > 0 && q >= 0) {
+                    var e = -1
+                    if p_size != 0 && (q_size == 0 || q < 0 || self.z[p] <= self.z[q]) {
+                        e = p
+                        p = self.nz[p]
+                        p_size -= 1
+                    } else {
+                        e = q
+                        q = self.nz[q]
+                        q_size -= 1
+                    }
+                    if tail >= 0 { self.nz[tail] = e } else { list = e }
+                    self.pz[e] = tail
+                    tail = e
+                }
+                p = q
+            }
+            self.nz[tail] = -1
+            in_size *= 2
+            if merges <= 1 { break }
+        }
+        return list
+    }
+
+    fn linked(mut self, ear_at: i64, min_x: f64, min_y: f64, inv: f64, pass: i64) {
+        if ear_at < 0 { return }
+        var ear = ear_at
+        if pass == 0 && inv != 0.0 { self.index_curve(ear, min_x, min_y, inv) }
+        var stop = ear
+        while self.prev[ear] != self.next[ear] {
+            let prev = self.prev[ear]
+            let next = self.next[ear]
+            let ok = if inv != 0.0 { self.is_ear_hashed(ear, min_x, min_y, inv) } else { self.is_ear(ear) }
+            if ok {
+                self.tris.push(self.vi[prev])
+                self.tris.push(self.vi[ear])
+                self.tris.push(self.vi[next])
+                self.remove(ear)
+                ear = self.next[next]
+                stop = self.next[next]
+                continue
+            }
+            ear = next
+            if ear == stop {
+                if pass == 0 {
+                    let f = self.filter(ear)
+                    self.linked(f, min_x, min_y, inv, 1)
+                } else if pass == 1 {
+                    let f = self.filter(ear)
+                    let e = self.cure(f)
+                    self.linked(e, min_x, min_y, inv, 2)
+                } else {
+                    self.split_earcut(ear, min_x, min_y, inv)
+                }
+                break
+            }
+        }
+    }
+
+    fn leftmost(self, start: i64) -> i64 {
+        var p = start
+        var best = start
+        loop {
+            if self.x[p] < self.x[best] || (self.x[p] == self.x[best] && self.y[p] < self.y[best]) { best = p }
+            p = self.next[p]
+            if p == start { break }
+        }
+        return best
+    }
+
+    fn sector_contains(self, m: i64, p: i64) -> bool = self.area(self.prev[m], m, self.prev[p]) < 0.0 && self.area(self.next[p], m, self.next[m]) < 0.0
+
+    fn hole_bridge(self, hole: i64, outer: i64) -> i64 {
+        var p = outer
+        let hx = self.x[hole]
+        let hy = self.y[hole]
+        var qx = -1.0 / 0.0
+        var m = -1
+        loop {
+            let pn = self.next[p]
+            if hy <= self.y[p] && hy >= self.y[pn] && self.y[pn] != self.y[p] {
+                let x = self.x[p] + (hy - self.y[p]) * (self.x[pn] - self.x[p]) / (self.y[pn] - self.y[p])
+                if x <= hx && x > qx {
+                    qx = x
+                    m = if self.x[p] < self.x[pn] { p } else { pn }
+                    if x == hx { return m }
+                }
+            }
+            p = pn
+            if p == outer { break }
+        }
+        if m < 0 { return -1 }
+        let stop = m
+        let mx = self.x[m]
+        let my = self.y[m]
+        var tan_min = 1.0 / 0.0
+        p = m
+        loop {
+            if hx >= self.x[p] && self.x[p] >= mx && hx != self.x[p] && in_triangle(if hy < my { hx } else { qx }, hy, mx, my, if hy < my { qx } else { hx }, hy, self.x[p], self.y[p]) {
+                let tn = abs(hy - self.y[p]) / (hx - self.x[p])
+                if self.locally_inside(p, hole) && (tn < tan_min || (tn == tan_min && (self.x[p] > self.x[m] || (self.x[p] == self.x[m] && self.sector_contains(m, p))))) {
+                    m = p
+                    tan_min = tn
+                }
+            }
+            p = self.next[p]
+            if p == stop { break }
+        }
+        return m
+    }
+
+    fn eliminate_hole(mut self, hole: i64, outer: i64) -> i64 {
+        let bridge = self.hole_bridge(hole, outer)
+        if bridge < 0 { return outer }
+        let rev = self.split(bridge, hole)
+        self.filter(rev, self.next[rev])
+        return self.filter(bridge, self.next[bridge])
+    }
+
+    fn list(mut self, data: f64[], start: i64, end: i64, dim: i64, clockwise: bool) -> i64 {
+        var last = -1
+        if clockwise == (signed_area(data, start, end, dim) > 0.0) {
+            var i = start
+            while i < end {
+                last = self.insert(i / dim, data[i], data[i + 1], last)
+                i += dim
+            }
+        } else {
+            var i = end - dim
+            while i >= start {
+                last = self.insert(i / dim, data[i], data[i + 1], last)
+                i -= dim
+            }
+        }
+        if last >= 0 && self.same(last, self.next[last]) {
+            let n = self.next[last]
+            self.remove(last)
+            last = n
+        }
+        return last
+    }
+}
+
+fn sign(v: f64) -> i64 = if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 }
+
+fn in_triangle(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, px: f64, py: f64) -> bool = (cx - px) * (ay - py) >= (ax - px) * (cy - py) && (ax - px) * (by - py) >= (bx - px) * (ay - py) && (bx - px) * (cy - py) >= (cx - px) * (by - py)
+
+fn spread(v: i64) -> i64 {
+    var x = v
+    x = (x | (x << 8)) & 0x00FF00FF
+    x = (x | (x << 4)) & 0x0F0F0F0F
+    x = (x | (x << 2)) & 0x33333333
+    x = (x | (x << 1)) & 0x55555555
+    return x
+}
+
+fn z_order(x: f64, y: f64, min_x: f64, min_y: f64, inv: f64) -> i64 = spread(((x - min_x) * inv) as i64) | (spread(((y - min_y) * inv) as i64) << 1)
+
+/// Twice the signed area of a ring of `data[start..end]` (positive when clockwise with y up).
+pub fn signed_area(data: f64[], start: i64, end: i64, dim: i64) -> f64 {
+    var sum = 0.0
+    var j = end - dim
+    var i = start
+    while i < end {
+        sum += (data[j] - data[i]) * (data[i + 1] + data[j + 1])
+        j = i
+        i += dim
+    }
+    return sum
+}
+
+/// Triangles of a polygon: `data` holds the outer ring's coordinates then each hole's
+/// (`dim` numbers per vertex, x and y first), `holes` the vertex index where each hole
+/// starts. Gives vertex indices, three per triangle. Rings need not be closed (a repeated
+/// first point is dropped) and may wind either way.
+pub fn earcut(data: f64[], holes: i64[] = [], dim: i64 = 2) -> i64[] {
+    var nodes = Nodes {}
+    let outer_len = if holes.len() > 0 { holes[0] * dim } else { data.len() }
+    var outer = nodes.list(data, 0, outer_len, dim, true)
+    if outer < 0 || nodes.next[outer] == nodes.prev[outer] {
+        return []
+    }
+    if holes.len() > 0 {
+        var queue: (f64, i64)[] = []
+        for (k, h) in holes.enumerate() {
+            let start = h * dim
+            let end = if k < holes.len() - 1 { holes[k + 1] * dim } else { data.len() }
+            let l = nodes.list(data, start, end, dim, false)
+            if l >= 0 {
+                if l == nodes.next[l] { nodes.steiner[l] = true }
+                let lm = nodes.leftmost(l)
+                queue.push((nodes.x[lm], lm))
+            }
+        }
+        // (a stable sort by x, as Array.prototype.sort is)
+        let order = queue.sorted_by(|a, b| if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { 0 })
+        for q in order {
+            outer = nodes.eliminate_hole(q.1, outer)
+        }
+    }
+    var min_x = 0.0
+    var min_y = 0.0
+    var inv = 0.0
+    if data.len() > 80 * dim {
+        min_x = data[0]
+        min_y = data[1]
+        var max_x = data[0]
+        var max_y = data[1]
+        var i = dim
+        while i < outer_len {
+            if data[i] < min_x { min_x = data[i] }
+            if data[i + 1] < min_y { min_y = data[i + 1] }
+            if data[i] > max_x { max_x = data[i] }
+            if data[i + 1] > max_y { max_y = data[i + 1] }
+            i += dim
+        }
+        inv = max(max_x - min_x, max_y - min_y)
+        inv = if inv != 0.0 { 32767.0 / inv } else { 0.0 }
+    }
+    nodes.linked(outer, min_x, min_y, inv, 0)
+    return nodes.tris
+}
+
+/// How far the triangles' total area is from the polygon's (0 when the cut is exact): the
+/// measure earcut's own tests use.
+pub fn deviation(data: f64[], holes: i64[], tris: i64[], dim: i64 = 2) -> f64 {
+    let outer_len = if holes.len() > 0 { holes[0] * dim } else { data.len() }
+    var poly = abs(signed_area(data, 0, outer_len, dim))
+    for (k, h) in holes.enumerate() {
+        let start = h * dim
+        let end = if k < holes.len() - 1 { holes[k + 1] * dim } else { data.len() }
+        poly -= abs(signed_area(data, start, end, dim))
+    }
+    var tri = 0.0
+    var i = 0
+    while i + 2 < tris.len() {
+        let a = tris[i] * dim
+        let b = tris[i + 1] * dim
+        let c = tris[i + 2] * dim
+        tri += abs((data[a] - data[c]) * (data[b + 1] - data[a + 1]) - (data[a] - data[b]) * (data[c + 1] - data[a + 1]))
+        i += 3
+    }
+    if poly == 0.0 && tri == 0.0 { return 0.0 }
+    return abs((tri - poly) / poly)
+}
+
+/// GeoJSON-style rings (`[[[x, y], ...], hole, ...]`) as earcut's input: `(data, holes)`.
+pub fn flatten(rings: f64[][][]) -> (f64[], i64[]) {
+    var data: f64[] = []
+    var holes: i64[] = []
+    var count = 0
+    for (k, ring) in rings.enumerate() {
+        if k > 0 { holes.push(count) }
+        var n = ring.len()
+        // a closed ring repeats its first point: drop it
+        if n > 1 && ring[0][0] == ring[n - 1][0] && ring[0][1] == ring[n - 1][1] { n -= 1 }
+        for p in ring[:n] {
+            data.push(p[0])
+            data.push(p[1])
+            count += 1
+        }
+    }
+    return (data, holes)
+}

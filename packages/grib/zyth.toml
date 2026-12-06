@@ -1,0 +1,4 @@
+[project]
+name = "grib"
+version = "0.1.0"
+description = "Read GRIB weather model output (editions 1 and 2) into tensors: simple, complex, IEEE, JPEG 2000, PNG and CCSDS packing, bitmaps, latitude/longitude, Gaussian, Mercator, polar stereographic and Lambert grids (needs the geo package beside it)"

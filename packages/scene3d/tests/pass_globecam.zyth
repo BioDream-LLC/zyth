@@ -1,0 +1,92 @@
+// The globe camera and touch gestures (item 57), without a GPU: where it is, what is under a
+// pixel, zooming to the cursor, dragging the ground, flying, and fingers turned into gestures.
+use scene3d.globecam.{GlobeCamera, Gestures, up_at, lat_lon_of, EARTH_RADIUS}
+
+fn r2(x: f64) -> f64 = (x * 100.0).round() / 100.0
+fn dist(a: f64[], b: f64[]) -> f64 = hypot(a[0] - b[0], a[1] - b[1])
+fn norm(a: f64[]) -> f64 = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+
+let W = 800.0
+let H = 600.0
+var cam = GlobeCamera.new(lat: 46.5, lon: 8.0, range: 20000.0)
+print("straight down: altitude {r2(cam.altitude())} m, target in the middle {cam.project(cam.target(), W, H).slice(0, 2).map(r2)}")
+let mid = cam.hit(W / 2.0, H / 2.0, W, H) ?? [0.0, 0.0, 0.0]
+print("the middle pixel hits the target within 1 mm: {norm([mid[0] - cam.target()[0], mid[1] - cam.target()[1], mid[2] - cam.target()[2]]) < 0.001}")
+
+// zooming to the cursor keeps the ground under it, tilted and turned too
+for (tilt, heading) in [(0.0, 0.0), (60.0, 30.0), (80.0, -120.0)] {
+    var c = GlobeCamera.new(lat: 46.5, lon: 8.0, range: 50000.0, heading: heading, tilt: tilt)
+    let px = [520.0, 380.0]
+    let p = c.hit(px[0], px[1], W, H) ?? [0.0, 0.0, 0.0]
+    c.zoom_at(px[0], px[1], 0.5, W, H)
+    let back = c.project(p, W, H)
+    print("tilt {tilt}, heading {heading}: zoomed in 2x, the ground under the cursor moved below 0.01 px {dist(back, px) < 0.01}, heading kept {abs(c.heading - heading) < 1.0}")
+}
+// from space, zooming at a point near the edge of the globe
+var far = GlobeCamera.new(lat: 20.0, lon: -40.0, range: 15000000.0)
+let ep = [560.0, 300.0]
+let p0 = far.hit(ep[0], ep[1], W, H) ?? [0.0, 0.0, 0.0]
+print("from 15,000 km the globe is under ({ep[0]}, {ep[1]}): {far.hit(ep[0], ep[1], W, H) != None}, not under (700, 300): {far.hit(700.0, 300.0, W, H) == None}")
+far.zoom_at(ep[0], ep[1], 0.3, W, H)
+print("from 15,000 km: zoomed in at the side, the point stays within 0.01 px {dist(far.project(p0, W, H), ep) < 0.01}, range now {(far.range / 1000.0).round()} km")
+// the wheel zooms towards where the mouse last was
+var wc = GlobeCamera.new(lat: 0.0, lon: 0.0, range: 1000000.0)
+let under = wc.hit(100.0, 100.0, W, H) ?? [0.0, 0.0, 0.0]
+wc.handle([{"kind": "mouse_move", "x": 100.0, "y": 100.0}, {"kind": "wheel", "dx": 0.0, "dy": 1.0}], W, H)
+print("wheel: range {(wc.range / 1000.0).round()} km, the point under the mouse stays {dist(wc.project(under, W, H), [100.0, 100.0]) < 0.01}")
+
+// dragging the ground with the mouse: what was under the mouse follows it
+var dc = GlobeCamera.new(lat: 46.5, lon: 8.0, range: 200000.0)
+let g = dc.hit(400.0, 300.0, W, H) ?? [0.0, 0.0, 0.0]
+dc.handle([{"kind": "mouse_down", "button": "left", "x": 400.0, "y": 300.0}, {"kind": "mouse_move", "x": 460.0, "y": 340.0}, {"kind": "mouse_up", "button": "left", "x": 460.0, "y": 340.0}], W, H)
+print("drag 60, 40 px: the grabbed point is within 0.01 px of the mouse {dist(dc.project(g, W, H), [460.0, 340.0]) < 0.01}")
+// the right button turns and tilts
+dc.handle([{"kind": "mouse_down", "button": "right", "x": 0.0, "y": 0.0}, {"kind": "mouse_move", "x": 40.0, "y": -80.0}, {"kind": "mouse_up", "button": "right", "x": 40.0, "y": -80.0}], W, H)
+print("right drag: heading {r2(dc.heading)}, tilt {r2(dc.tilt)}")
+
+// a flight from New York to Paris: along the great circle, rising on the way, ending exactly
+var fc = GlobeCamera.new(lat: 40.7128, lon: -74.006, range: 30000.0)
+fc.fly_to(48.8566, 2.3522, range: 5000.0, heading: 45.0, tilt: 30.0, seconds: 3.0)
+var top = 0.0
+var steps = 0
+var mid_ll: f64[] = []
+while fc.flying() {
+    fc.advance(1.0 / 60.0)
+    top = max(top, fc.range)
+    steps += 1
+    if steps == 90 { mid_ll = [fc.lat, fc.lon] }
+}
+print("flight: {steps} frames, ends at {r2(fc.lat)}, {r2(fc.lon)}, range {fc.range}, heading {fc.heading}, tilt {fc.tilt}")
+print("highest {(top / 1000.0).round()} km; half way at {r2(mid_ll[0])}, {r2(mid_ll[1])} (the great circle's middle is 51.58, -39.01)")
+// input stops a flight
+fc.fly_to(0.0, 0.0, seconds: 2.0)
+fc.advance(0.5)
+fc.handle([{"kind": "wheel", "dx": 0.0, "dy": 1.0}], W, H)
+print("a wheel turn stops the flight: {!fc.flying()}")
+
+// fingers: one dragged 40 px right, then two spread from 40 to 80 px apart and turned a
+// quarter turn clockwise on the screen (as tests/gfx/pass/web.mjs --gesture does in Chromium)
+var ges = Gestures.new()
+var ev: any[] = [{"kind": "touch_start", "id": 1, "x": 50.0, "y": 50.0}]
+for i in 1..5 { ev.push({"kind": "touch_move", "id": 1, "x": 50.0 + 10.0 * (i as f64), "y": 50.0}) }
+ev.push({"kind": "touch_end", "id": 1, "x": 90.0, "y": 50.0})
+ev = ev + [{"kind": "touch_start", "id": 2, "x": 80.0, "y": 60.0}, {"kind": "touch_start", "id": 3, "x": 120.0, "y": 60.0}]
+for i in 1..9 {
+    let a = 1.5707963267948966 * (i as f64) / 8.0
+    let r = 20.0 + 20.0 * (i as f64) / 8.0
+    ev.push({"kind": "touch_move", "id": 2, "x": 100.0 - r * cos(a), "y": 60.0 - r * sin(a)})
+    ev.push({"kind": "touch_move", "id": 3, "x": 100.0 + r * cos(a), "y": 60.0 + r * sin(a)})
+}
+ev = ev + [{"kind": "touch_end", "id": 2, "x": 100.0, "y": 20.0}, {"kind": "touch_end", "id": 3, "x": 100.0, "y": 100.0}]
+var pan = 0.0
+var pinch = 1.0
+var turn = 0.0
+for x in ges.feed(ev) {
+    if x["kind"] == "pan" && x["fingers"] == 1 { pan += x["dx"] }
+    if x["kind"] == "pinch" { pinch *= x["scale"] }
+    if x["kind"] == "rotate" { turn += x["angle"] }
+}
+print("gestures: one finger moved {r2(pan)} px, pinch {r2(pinch)}, turned {r2(turn)} rad, fingers left {ges.fingers()}")
+var tc = GlobeCamera.new(lat: 10.0, lon: 10.0, range: 100000.0, heading: 0.0)
+tc.handle(ev, 200.0, 150.0)
+print("the camera after them: range {(tc.range / 1000.0).round()} km, heading {r2(tc.heading)}")

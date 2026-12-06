@@ -1,0 +1,111 @@
+// Planet-scale precision (item 41): a 1 m cube on the Earth's surface seen from 4 m, the camera
+// and the cube moved together in 3 cm steps. Drawn the plain way (huge numbers multiplied on the
+// GPU in f32) the cube jumps around (or is lost); drawn relative to the eye it stays put. Points 10 cm apart
+// keep their own pixels as high/low pairs and fall onto f32's 0.5 m grid without them.
+use zyth.gfx
+use scene3d.{Scene, cube, look_at, normalize}
+use scene3d.precise.{World, view_rotation, split, reversed_perspective}
+
+let N = 64
+// a point at latitude 45, longitude 45 on a sphere of the Earth's radius (metres from the centre)
+let R = 6378137.0
+let c45 = 0.7071067811865476
+let base = [R * c45 * c45, R * c45 * c45, R * c45]
+let up = normalize(base)
+let offset = [2.0, -3.0, 1.5]
+
+fn centroid(px: any, n: i64) -> f64[] {
+    var sx = 0.0
+    var sy = 0.0
+    var k = 0.0
+    for y in 0..n {
+        for x in 0..n {
+            if px[y, x, 0].item() > 40 {
+                sx += x as f64
+                sy += y as f64
+                k += 1.0
+            }
+        }
+    }
+    if k == 0.0 { return [-1.0, -1.0, 0.0] }
+    return [sx / k, sy / k, k]
+}
+
+fn drift(cs: f64[][]) -> f64 {
+    var worst = 0.0
+    for c in cs {
+        worst = max(worst, max(abs(c[0] - cs[0][0]), abs(c[1] - cs[0][1])))
+    }
+    return worst
+}
+
+// the plain way: scene3d's Scene with a view matrix that holds the eye's position
+let s1 = gfx.surface(width: N, height: N)
+var plain = Scene.new(s1)
+let ci = plain.add(cube(), color: [1.0, 0.6, 0.2], at: base)
+var plain_c: f64[][] = []
+// the precise way: a World on a reversed-depth surface
+let s2 = gfx.surface(width: N, height: N, depth: "reversed")
+var world = World.new(s2, near: 0.1)
+let wi = world.add(cube(), at: base, color: [1.0, 0.6, 0.2])
+var world_c: f64[][] = []
+for step in 0..20 {
+    let d = (step as f64) * 0.03
+    let at = [base[0] + d, base[1] + d * 0.5, base[2] - d * 0.25]
+    let eye = [at[0] + offset[0], at[1] + offset[1], at[2] + offset[2]]
+    plain.place(ci, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, at[0], at[1], at[2], 1.0])
+    s1.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> plain.draw(f, look_at(eye, at, up), aspect: 1.0) }
+    plain_c.push(centroid(s1.read(), N))
+    world.place(wi, at)
+    let fwd = [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]]
+    s2.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> world.draw(f, eye, view_rotation(fwd, up), aspect: 1.0) }
+    world_c.push(centroid(s2.read(), N))
+}
+// (how the plain way goes wrong depends on the GPU's f32 arithmetic: lavapipe and SwiftShader
+// show the cube jumping, the RTX 5080 through GL loses it altogether)
+var lost = false
+for c in plain_c {
+    if c[2] <= 100.0 { lost = true }
+}
+print("cube seen relative to the eye {world_c[0][2] > 100.0}")
+print("plain drawing jumps by more than 1 px or loses the cube: {lost || drift(plain_c) > 1.0}")
+print("relative to the eye it stays within 0.1 px: {drift(world_c) < 0.1}")
+
+// ten points 10 cm apart across the view, 3 m in front of the camera
+let east = normalize([-base[1], base[0], 0.0])
+let north = normalize([-base[0] * base[2], -base[1] * base[2], base[0] * base[0] + base[1] * base[1]])
+let eye = [base[0] + up[0] * 3.0, base[1] + up[1] * 3.0, base[2] + up[2] * 3.0]
+var pts: f64[] = []
+var cols: f64[] = []
+for i in 0..10 {
+    let t = ((i as f64) - 4.5) * 0.1
+    pts = pts + [base[0] + east[0] * t, base[1] + east[1] * t, base[2] + east[2] * t]
+    cols = cols + [1.0, 1.0, 1.0]
+}
+fn lit_columns(px: any, n: i64) -> i64 {
+    var k = 0
+    for x in 0..n {
+        var on = false
+        for y in 0..n {
+            if px[y, x, 0].item() > 128 { on = true }
+        }
+        if on { k += 1 }
+    }
+    return k
+}
+let s3 = gfx.surface(width: N, height: N, depth: "reversed")
+var w3 = World.new(s3, near: 0.1)
+let _ = w3.points(pts, cols)
+let down = [-up[0], -up[1], -up[2]]
+s3.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> w3.draw(f, eye, view_rotation(down, north), aspect: 1.0) }
+print("points as high/low pairs: {lit_columns(s3.read(), N)} columns lit")
+let s4 = gfx.surface(width: N, height: N)
+var flat = Scene.new(s4)
+flat.points(gfx.buffer(pts), gfx.buffer(cols))
+s4.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> flat.draw(f, look_at(eye, base, north), aspect: 1.0) }
+print("points as plain f32: fewer than 6 columns lit {lit_columns(s4.read(), N) < 6}")
+// the split itself
+let sp = split(6378137.123456789)
+print("split {sp[0]} + {sp[1]}: sum within 1e-8 {abs(sp[0] + sp[1] - 6378137.123456789) < 0.00000001}")
+let rp = reversed_perspective(1.0, 1.0, 0.5)
+print("reversed projection: depth at the near plane {(rp[14]) / 0.5}, at 1e7 m {(rp[14] / 10000000.0)}")

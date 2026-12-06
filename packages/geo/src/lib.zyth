@@ -1,0 +1,332 @@
+//! geo: geographic maths in plain Zyth (no GPU, no network). Angles are degrees, distances
+//! and heights metres, unless a name says otherwise.
+//!
+//!     use geo.{to_ecef, from_ecef, distance, bearing, destination, aer, attitude_matrix}
+//!     let p = to_ecef(51.4775, -0.4614, 25.0)          // Heathrow, 25 m above the ellipsoid
+//!     let d = distance(51.4775, -0.4614, 40.6413, -73.7781)   // great circle, metres
+//!
+//! This file: the WGS84 ellipsoid and Earth-centred, Earth-fixed (ECEF) coordinates, great
+//! circles on a sphere, local east-north-up (ENU) frames, azimuth/elevation/range, and the
+//! attitude of an aircraft (heading, pitch, roll) as a model matrix.
+//! Other modules: `geo.geodesic` (shortest paths on the ellipsoid), `geo.proj` (map
+//! projections), `geo.tiles` (z/x/y map tiles), `geo.geojson`, `geo.mvt` (Mapbox vector
+//! tiles), `geo.earcut` (polygons cut into triangles).
+//!
+//! Checked against pyproj 3.8 (PROJ 9.8), GeographicLib 2.1 and pymap3d 3.2: see
+//! packages/geo/tests (the reference numbers are made by tests/make_reference.py).
+
+/// An ellipsoid of revolution: equatorial radius `a` (metres) and flattening `f`.
+pub struct Ellipsoid {
+    a: f64,
+    f: f64,
+}
+
+/// The WGS84 ellipsoid (GPS, EPSG:4326).
+pub const WGS84: Ellipsoid = Ellipsoid { a: 6378137.0, f: 1.0 / 298.257223563 }
+
+/// The Earth's mean radius (IUGG, (2a + b) / 3 of WGS84), for great-circle maths.
+pub const EARTH_RADIUS: f64 = 6371008.8
+
+/// A sphere as an ellipsoid (flattening 0).
+pub fn sphere_of(radius: f64 = EARTH_RADIUS) -> Ellipsoid = Ellipsoid { a: radius, f: 0.0 }
+
+pub fn radians(deg: f64) -> f64 = deg * PI / 180.0
+
+pub fn degrees(rad: f64) -> f64 = rad * 180.0 / PI
+
+/// A longitude brought into [-180, 180).
+pub fn wrap_lon(lon: f64) -> f64 {
+    var x = (lon + 180.0) % 360.0
+    if x < 0.0 { x += 360.0 }
+    return x - 180.0
+}
+
+/// An angle brought into [0, 360).
+pub fn wrap360(deg: f64) -> f64 {
+    var x = deg % 360.0
+    if x < 0.0 { x += 360.0 }
+    return x
+}
+
+/// The square of the first eccentricity, `f (2 - f)`.
+pub fn ecc2(e: Ellipsoid = WGS84) -> f64 = e.f * (2.0 - e.f)
+
+/// The polar radius `b`.
+pub fn polar_radius(e: Ellipsoid = WGS84) -> f64 = e.a * (1.0 - e.f)
+
+// ------------------------------------------------------------------ small vector helpers
+
+pub fn add3(a: f64[], b: f64[]) -> f64[] = [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+pub fn sub3(a: f64[], b: f64[]) -> f64[] = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+pub fn scale3(a: f64[], k: f64) -> f64[] = [a[0] * k, a[1] * k, a[2] * k]
+pub fn dot3(a: f64[], b: f64[]) -> f64 = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+pub fn cross3(a: f64[], b: f64[]) -> f64[] = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+pub fn length3(a: f64[]) -> f64 = sqrt(dot3(a, a))
+
+pub fn unit3(a: f64[]) -> f64[] {
+    let n = length3(a)
+    if n == 0.0 { return a }
+    return [a[0] / n, a[1] / n, a[2] / n]
+}
+
+fn cbrt(x: f64) -> f64 {
+    if x < 0.0 { return -((-x) ** (1.0 / 3.0)) }
+    return x ** (1.0 / 3.0)
+}
+
+// ------------------------------------------------------------------ ECEF
+
+/// Latitude, longitude (degrees) and height above the ellipsoid (metres) to Earth-centred,
+/// Earth-fixed coordinates `[x, y, z]` in metres (x through 0°N 0°E, z through the north pole).
+pub fn to_ecef(lat: f64, lon: f64, alt: f64 = 0.0, e: Ellipsoid = WGS84) -> f64[] {
+    let phi = radians(lat)
+    let lam = radians(lon)
+    let s = sin(phi)
+    let c = cos(phi)
+    let es = ecc2(e)
+    let n = e.a / sqrt(1.0 - es * s * s)
+    return [(n + alt) * c * cos(lam), (n + alt) * c * sin(lam), (n * (1.0 - es) + alt) * s]
+}
+
+/// Earth-centred coordinates (metres) back to `[lat, lon, alt]` (degrees, degrees, metres):
+/// Vermeille's closed form (J. Geodesy 76, 2002), exact to well under a millimetre anywhere
+/// more than ~45 km from the Earth's centre.
+pub fn from_ecef(p: f64[], e: Ellipsoid = WGS84) -> f64[] {
+    let x = p[0]
+    let y = p[1]
+    let z = p[2]
+    let es = ecc2(e)
+    let e4 = es * es
+    let a2 = e.a * e.a
+    let rxy = sqrt(x * x + y * y)
+    let pp = (x * x + y * y) / a2
+    let q = (1.0 - es) / a2 * z * z
+    let r = (pp + q - e4) / 6.0
+    let s = e4 * pp * q / (4.0 * r * r * r)
+    let t = cbrt(1.0 + s + sqrt(s * (2.0 + s)))
+    let u = r * (1.0 + t + 1.0 / t)
+    let v = sqrt(u * u + e4 * q)
+    let w = es * (u + v - q) / (2.0 * v)
+    let k = sqrt(u + v + w * w) - w
+    let d = k * rxy / (k + es)
+    let dz = sqrt(d * d + z * z)
+    let lat = 2.0 * atan2(z, d + dz)
+    let alt = (k + es - 1.0) / k * dz
+    return [degrees(lat), degrees(atan2(y, x)), alt]
+}
+
+/// The ellipsoid's outward normal (the local "up") at a latitude and longitude.
+pub fn up_vector(lat: f64, lon: f64) -> f64[] {
+    let phi = radians(lat)
+    let lam = radians(lon)
+    return [cos(phi) * cos(lam), cos(phi) * sin(lam), sin(phi)]
+}
+
+// ------------------------------------------------------------------ great circles (sphere)
+
+/// Great-circle distance in metres (haversine, on a sphere of `radius`).
+pub fn distance(lat1: f64, lon1: f64, lat2: f64, lon2: f64, radius: f64 = EARTH_RADIUS) -> f64 {
+    let p1 = radians(lat1)
+    let p2 = radians(lat2)
+    let dp = p2 - p1
+    let dl = radians(lon2 - lon1)
+    let h = sin(dp / 2.0) * sin(dp / 2.0) + cos(p1) * cos(p2) * sin(dl / 2.0) * sin(dl / 2.0)
+    return 2.0 * radius * atan2(sqrt(h), sqrt(1.0 - h))
+}
+
+/// The angle (radians) between two points seen from the centre of the sphere.
+pub fn central_angle(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 = distance(lat1, lon1, lat2, lon2, radius: 1.0)
+
+/// The initial bearing (degrees clockwise from north, 0 to 360) of the great circle from point
+/// 1 to point 2.
+pub fn bearing(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let p1 = radians(lat1)
+    let p2 = radians(lat2)
+    let dl = radians(lon2 - lon1)
+    let y = sin(dl) * cos(p2)
+    let x = cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dl)
+    return wrap360(degrees(atan2(y, x)))
+}
+
+/// The bearing on arrival at point 2.
+pub fn final_bearing(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 = wrap360(bearing(lat2, lon2, lat1, lon1) + 180.0)
+
+/// The point `dist` metres from (lat, lon) along the great circle starting at `bearing_deg`:
+/// `[lat, lon]`.
+pub fn destination(lat: f64, lon: f64, bearing_deg: f64, dist: f64, radius: f64 = EARTH_RADIUS) -> f64[] {
+    let p1 = radians(lat)
+    let l1 = radians(lon)
+    let th = radians(bearing_deg)
+    let d = dist / radius
+    let sp2 = sin(p1) * cos(d) + cos(p1) * sin(d) * cos(th)
+    let p2 = asin(sp2.clamp(-1.0, 1.0))
+    let l2 = l1 + atan2(sin(th) * sin(d) * cos(p1), cos(d) - sin(p1) * sp2)
+    return [degrees(p2), wrap_lon(degrees(l2))]
+}
+
+/// The point a `fraction` (0 to 1) of the way along the great circle from point 1 to point 2.
+pub fn intermediate(lat1: f64, lon1: f64, lat2: f64, lon2: f64, fraction: f64) -> f64[] {
+    let d = central_angle(lat1, lon1, lat2, lon2)
+    if d == 0.0 { return [lat1, lon1] }
+    let a = sin((1.0 - fraction) * d) / sin(d)
+    let b = sin(fraction * d) / sin(d)
+    let u1 = up_vector(lat1, lon1)
+    let u2 = up_vector(lat2, lon2)
+    let v = add3(scale3(u1, a), scale3(u2, b))
+    return [degrees(atan2(v[2], sqrt(v[0] * v[0] + v[1] * v[1]))), degrees(atan2(v[1], v[0]))]
+}
+
+pub fn midpoint(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64[] = intermediate(lat1, lon1, lat2, lon2, 0.5)
+
+/// `n` points (n >= 2) evenly spaced along the great circle, both ends included: `[[lat, lon], ...]`.
+pub fn great_circle(lat1: f64, lon1: f64, lat2: f64, lon2: f64, n: i64 = 32) -> f64[][] {
+    var out: f64[][] = []
+    let m = if n < 2 { 2 } else { n }
+    for i in 0..m {
+        out.push(intermediate(lat1, lon1, lat2, lon2, (i as f64) / ((m - 1) as f64)))
+    }
+    return out
+}
+
+/// How far (metres) the point (lat, lon) is from the great circle through points 1 and 2;
+/// positive to the right of the direction of travel.
+pub fn cross_track(lat: f64, lon: f64, lat1: f64, lon1: f64, lat2: f64, lon2: f64, radius: f64 = EARTH_RADIUS) -> f64 {
+    let d13 = central_angle(lat1, lon1, lat, lon)
+    let t13 = radians(bearing(lat1, lon1, lat, lon))
+    let t12 = radians(bearing(lat1, lon1, lat2, lon2))
+    return asin((sin(d13) * sin(t13 - t12)).clamp(-1.0, 1.0)) * radius
+}
+
+/// How far (metres) along the great circle from point 1 towards point 2 the point closest to
+/// (lat, lon) is.
+pub fn along_track(lat: f64, lon: f64, lat1: f64, lon1: f64, lat2: f64, lon2: f64, radius: f64 = EARTH_RADIUS) -> f64 {
+    let d13 = central_angle(lat1, lon1, lat, lon)
+    let dxt = cross_track(lat, lon, lat1, lon1, lat2, lon2, radius: 1.0)
+    let c = (cos(d13) / cos(dxt)).clamp(-1.0, 1.0)
+    let t13 = radians(bearing(lat1, lon1, lat, lon))
+    let t12 = radians(bearing(lat1, lon1, lat2, lon2))
+    let sign = if cos(t13 - t12) < 0.0 { -1.0 } else { 1.0 }
+    return sign * acos(c) * radius
+}
+
+// ------------------------------------------------------------------ local frames
+
+/// The east, north and up unit vectors (in ECEF) at a latitude and longitude:
+/// `[east, north, up]`, up being the ellipsoid's normal.
+pub fn enu_axes(lat: f64, lon: f64) -> f64[][] {
+    let phi = radians(lat)
+    let lam = radians(lon)
+    let sp = sin(phi)
+    let cp = cos(phi)
+    let sl = sin(lam)
+    let cl = cos(lam)
+    return [[-sl, cl, 0.0], [-sp * cl, -sp * sl, cp], [cp * cl, cp * sl, sp]]
+}
+
+/// An ECEF point `p` as east, north, up metres from the origin (lat0, lon0, alt0).
+pub fn ecef_to_enu(p: f64[], lat0: f64, lon0: f64, alt0: f64 = 0.0, e: Ellipsoid = WGS84) -> f64[] {
+    let d = sub3(p, to_ecef(lat0, lon0, alt0, e))
+    let ax = enu_axes(lat0, lon0)
+    return [dot3(ax[0], d), dot3(ax[1], d), dot3(ax[2], d)]
+}
+
+/// East, north, up metres from the origin to an ECEF point.
+pub fn enu_to_ecef(enu: f64[], lat0: f64, lon0: f64, alt0: f64 = 0.0, e: Ellipsoid = WGS84) -> f64[] {
+    let ax = enu_axes(lat0, lon0)
+    let o = to_ecef(lat0, lon0, alt0, e)
+    return [o[0] + ax[0][0] * enu[0] + ax[1][0] * enu[1] + ax[2][0] * enu[2], o[1] + ax[0][1] * enu[0] + ax[1][1] * enu[1] + ax[2][1] * enu[2], o[2] + ax[0][2] * enu[0] + ax[1][2] * enu[1] + ax[2][2] * enu[2]]
+}
+
+/// A geodetic point as east, north, up metres from the origin.
+pub fn geodetic_to_enu(lat: f64, lon: f64, alt: f64, lat0: f64, lon0: f64, alt0: f64 = 0.0, e: Ellipsoid = WGS84) -> f64[] = ecef_to_enu(to_ecef(lat, lon, alt, e), lat0, lon0, alt0, e)
+
+/// East, north, up metres from the origin as `[lat, lon, alt]`.
+pub fn enu_to_geodetic(enu: f64[], lat0: f64, lon0: f64, alt0: f64 = 0.0, e: Ellipsoid = WGS84) -> f64[] = from_ecef(enu_to_ecef(enu, lat0, lon0, alt0, e), e)
+
+/// Where a target is seen from an observer: `[azimuth, elevation, range]` (degrees clockwise
+/// from north, degrees above the local horizontal plane, metres in a straight line).
+pub fn aer(lat0: f64, lon0: f64, alt0: f64, lat: f64, lon: f64, alt: f64, e: Ellipsoid = WGS84) -> f64[] {
+    let v = geodetic_to_enu(lat, lon, alt, lat0, lon0, alt0, e)
+    let h = sqrt(v[0] * v[0] + v[1] * v[1])
+    return [wrap360(degrees(atan2(v[0], v[1]))), degrees(atan2(v[2], h)), length3(v)]
+}
+
+/// The point at azimuth, elevation and straight-line range from an observer: `[lat, lon, alt]`.
+pub fn aer_to_geodetic(lat0: f64, lon0: f64, alt0: f64, az: f64, el: f64, range: f64, e: Ellipsoid = WGS84) -> f64[] {
+    let a = radians(az)
+    let b = radians(el)
+    let enu = [range * cos(b) * sin(a), range * cos(b) * cos(a), range * sin(b)]
+    return enu_to_geodetic(enu, lat0, lon0, alt0, e)
+}
+
+/// The column-major 4x4 matrix taking local east-north-up metres at (lat, lon, alt) to ECEF
+/// metres (x east, y north, z up).
+pub fn enu_matrix(lat: f64, lon: f64, alt: f64 = 0.0, e: Ellipsoid = WGS84) -> f64[] {
+    let ax = enu_axes(lat, lon)
+    let o = to_ecef(lat, lon, alt, e)
+    return [ax[0][0], ax[0][1], ax[0][2], 0.0, ax[1][0], ax[1][1], ax[1][2], 0.0, ax[2][0], ax[2][1], ax[2][2], 0.0, o[0], o[1], o[2], 1.0]
+}
+
+/// An aircraft's body axes in ECEF from its heading (degrees clockwise from north), pitch
+/// (nose up positive) and roll (right wing down positive), the aerospace order (heading, then
+/// pitch, then roll): `[forward, right, down]`, unit vectors.
+pub fn body_axes(lat: f64, lon: f64, heading: f64, pitch: f64, roll: f64) -> f64[][] {
+    let ps = radians(heading)
+    let th = radians(pitch)
+    let ph = radians(roll)
+    let (cps, sps) = (cos(ps), sin(ps))
+    let (cth, sth) = (cos(th), sin(th))
+    let (cph, sph) = (cos(ph), sin(ph))
+    // body to north-east-down: Rz(heading) Ry(pitch) Rx(roll); its columns are the body axes
+    let fwd = [cth * cps, cth * sps, -sth]
+    let right = [sph * sth * cps - cph * sps, sph * sth * sps + cph * cps, sph * cth]
+    let down = [cph * sth * cps + sph * sps, cph * sth * sps - sph * cps, cph * cth]
+    let ax = enu_axes(lat, lon)
+    let ned = |v: f64[]| add3(add3(scale3(ax[1], v[0]), scale3(ax[0], v[1])), scale3(ax[2], -v[2]))
+    return [ned(fwd), ned(right), ned(down)]
+}
+
+/// The column-major 4x4 model matrix that places a model at (lat, lon, alt) with a heading,
+/// pitch and roll: the model's +x points forward (the nose), +y left (the left wing), +z up
+/// (out of the cockpit roof), one unit is `scale` metres; the result is in ECEF metres.
+pub fn attitude_matrix(lat: f64, lon: f64, alt: f64, heading: f64, pitch: f64 = 0.0, roll: f64 = 0.0, scale: f64 = 1.0, e: Ellipsoid = WGS84) -> f64[] {
+    let b = body_axes(lat, lon, heading, pitch, roll)
+    let f = scale3(b[0], scale)
+    let l = scale3(b[1], -scale)
+    let u = scale3(b[2], -scale)
+    let o = to_ecef(lat, lon, alt, e)
+    return [f[0], f[1], f[2], 0.0, l[0], l[1], l[2], 0.0, u[0], u[1], u[2], 0.0, o[0], o[1], o[2], 1.0]
+}
+
+/// Heading, pitch and roll back from body axes `[forward, right, down]` at (lat, lon):
+/// `[heading, pitch, roll]` in degrees.
+pub fn attitude_of(lat: f64, lon: f64, axes: f64[][]) -> f64[] {
+    let ax = enu_axes(lat, lon)
+    let to_ned = |v: f64[]| [dot3(v, ax[1]), dot3(v, ax[0]), -dot3(v, ax[2])]
+    let f = to_ned(axes[0])
+    let r = to_ned(axes[1])
+    let d = to_ned(axes[2])
+    let pitch = asin((-f[2]).clamp(-1.0, 1.0))
+    let heading = atan2(f[1], f[0])
+    let roll = atan2(r[2], d[2])
+    return [wrap360(degrees(heading)), degrees(pitch), degrees(roll)]
+}
+
+// ------------------------------------------------------------------ radar beams
+
+/// The height (metres above the radar's ground) of a radar beam's centre at slant `range`
+/// metres and `elevation` degrees, with the standard 4/3 Earth radius for refraction
+/// (Doviak and Zrnic, eq. 2.28b): `antenna` is the antenna's height above that ground.
+pub fn beam_height(range: f64, elevation: f64, antenna: f64 = 0.0, k: f64 = 4.0 / 3.0, radius: f64 = EARTH_RADIUS) -> f64 {
+    let ke = k * radius
+    let s = sin(radians(elevation))
+    return sqrt(range * range + ke * ke + 2.0 * range * ke * s) - ke + antenna
+}
+
+/// The distance along the ground (metres) under a radar beam at slant `range` and `elevation`
+/// (Doviak and Zrnic, eq. 2.28c).
+pub fn beam_ground_range(range: f64, elevation: f64, antenna: f64 = 0.0, k: f64 = 4.0 / 3.0, radius: f64 = EARTH_RADIUS) -> f64 {
+    let ke = k * radius
+    let h = beam_height(range, elevation, antenna, k, radius) - antenna
+    return ke * asin(range * cos(radians(elevation)) / (ke + h))
+}

@@ -1,0 +1,68 @@
+// A made-up thunderstorm in 3D (scene3d.volume and scene3d.iso, STATUS items 37 and 55):
+// reflectivity ray-marched with the weather service's dBZ colours, the 50 dBZ shell of the
+// cores as a solid lit surface inside it, over a ground plane with a radar tower.
+//   zyth run examples/storm3d.zyth                 a window: drag to turn, wheel to zoom,
+//                                                  v volume / lit volume / points / none,
+//                                                  i shell on and off,
+//                                                  + and - move the shell's level by 5 dBZ
+//   zyth run examples/storm3d.zyth --png out.png   one frame off screen
+use zyth.gfx
+use scene3d.{Scene, Orbit, cube, plane, mul, translate, scale}
+use scene3d.volume.{Volume}
+use scene3d.storms.{storm}
+use scene3d.iso.{Iso}
+
+let a = args()
+let png = if a.len() >= 2 && a[0] == "--png" { Some(a[1]) } else { None }
+let s = match png {
+    Some(_) => gfx.surface(width: 960, height: 600, samples: 4),
+    None => gfx.window(title: "A made-up storm: volume and 50 dBZ shell", width: 960, height: 600, samples: 4),
+}
+
+// 160 x 160 km, 16 km high, 1 km grid: three cells and a stratiform layer
+let dbz = storm(160, 160, 32, cells: [[0.32, 0.62, 0.9, 70.0, 0.1], [0.62, 0.38, 0.7, 58.0, 0.08], [0.72, 0.7, 0.5, 47.0, 0.07]])
+let box = [4.0, 4.0, 1.2]          // heights drawn 3 times taller
+var vol = Volume.new(s, dbz, size: box, at: [0.0, 0.4, 0.0], z_up: true, density: 3.0)
+// the same lit from the sun (gradient shading and the light let through), with jitter
+var lit = Volume.new(s, dbz, size: box, at: [0.0, 0.4, 0.0], z_up: true, density: 3.0, shade: true, shadows: true, shadow_every: 2, jitter: 1.0, light: [0.5, 1.0, 0.3])
+let cloud = vol.points(s, threshold: 25.0, every: 2, size: 3.0, jitter: 1.0)
+var shell = Iso.new(s, dbz, 50.0, size: box, at: [0.0, 0.4, 0.0], z_up: true, color: [0.85, 0.15, 0.2])
+
+var sc = Scene.new(s)
+let ground = sc.add(plane(), color: [0.25, 0.27, 0.25])
+sc.place(ground, mul(translate(0.0, -0.001, 0.0), scale(12.0)))
+sc.add(cube(), color: [0.8, 0.8, 0.85], at: [-1.0, 0.15, 1.2], size: 0.3)
+
+var orbit = Orbit.new(distance: 6.5)
+orbit.pitch = 0.45
+var mode = 0          // 0 volume, 1 lit volume, 2 points, 3 neither
+var show_shell = true
+s.run(frames: if png == None { 1000000 } else { 1 }, clear: [0.03, 0.04, 0.08, 1.0]) { f ->
+    orbit.handle(f.events)
+    for e in f.events {
+        if e["kind"] == "key_down" {
+            let k = e["key"]
+            if k == "Escape" { f.stop() }
+            if k == "v" { mode = (mode + 1) % 4 }
+            if k == "i" { show_shell = !show_shell }
+            if k == "+" || k == "=" { shell.set_level(shell.level + 5.0) }
+            if k == "-" { shell.set_level(shell.level - 5.0) }
+        }
+    }
+    if png == None && !orbit.dragging { orbit.yaw += f.dt * 0.1 }
+    let view = orbit.view()
+    sc.draw(f, view, aspect: f.aspect)
+    let meshes = if show_shell { [shell] } else { [] }
+    if show_shell { shell.draw(f, view, aspect: f.aspect) }
+    if mode == 2 { cloud.draw(f, view, aspect: f.aspect) }
+    if mode == 0 { vol.draw(f, view, aspect: f.aspect, scene: sc, meshes: meshes) }
+    if mode == 1 { lit.draw(f, view, aspect: f.aspect, scene: sc, meshes: meshes) }
+    f.text("{shell.level} dBZ shell, {shell.triangles} triangles   v volume/lit/points   i shell   +/- level", x: 10, y: 10, size: 16, color: [1.0, 1.0, 1.0, 1.0])
+}
+match png {
+    Some(p) => {
+        s.save(p)
+        print("saved {p}")
+    }
+    None => {},
+}

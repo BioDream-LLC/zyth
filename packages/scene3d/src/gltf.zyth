@@ -1,0 +1,1150 @@
+//! glTF 2.0 models (STATUS item 44): `.gltf` (JSON, with its buffers and images in other files
+//! or as `data:` URIs) and `.glb` (one binary file). This part reads a file into plain values
+//! and needs no GPU: meshes (triangles, strips and fans, indexed or not, sparse accessors,
+//! quantized attributes), materials (glTF's metal/roughness model), textures, images and
+//! samplers, the node tree with its transforms, skins and animations (translation, rotation,
+//! scale; linear, step and cubic-spline). `scene3d.pbr` draws what it reads (`Model`).
+//!
+//!     use scene3d.gltf
+//!     let g = gltf.load("aircraft.glb").unwrap()
+//!     print(g.meshes.len(), g.animations.len())
+//!     let pose = g.pose(0, 1.5)              // every node's world matrix 1.5 s into animation 0
+//!
+//! Also read: morph targets (with the mesh's and nodes' weights and "weights" animations),
+//! cameras (perspective and orthographic), lights (`KHR_lights_punctual`), texture transforms
+//! (`KHR_texture_transform`), quantized attributes (`KHR_mesh_quantization`), compressed buffer
+//! views (`EXT_meshopt_compression`, with its fallback buffers) and compressed meshes
+//! (`KHR_draco_mesh_compression`), both decoded in Rust (`gfx.meshopt`, `gfx.draco`). A file
+//! that requires another extension is refused with its name.
+
+use zyth.gfx
+use zyth.fs
+use zyth.json
+use scene3d.{mul, identity}
+use scene3d.mat.{trs, slerp, quat_normalize, invert, transform_point}
+
+/// One drawable part of a mesh: vertices (flat lists, 3 numbers per position, 2 per texture
+/// coordinate, ...) and the triangles' corners (`indices`, 3 per triangle).
+pub struct Primitive {
+    positions: f64[] = [],
+    normals: f64[] = [],
+    uvs: f64[] = [],
+    uvs1: f64[] = [],
+    /// 4 per vertex (x, y, z, handedness)
+    tangents: f64[] = [],
+    /// 4 per vertex (RGBA)
+    colors: f64[] = [],
+    /// 4 joints and 4 weights per vertex (skins)
+    joints: f64[] = [],
+    weights: f64[] = [],
+    indices: i64[] = [],
+    /// the material's number (-1: glTF's default material)
+    material: i64 = -1,
+    /// for each vertex, its number in the file (vertices are split when a mesh without normals
+    /// is drawn flat; empty when they are as in the file)
+    source: i64[] = [],
+    /// the bounding box of the positions
+    min: f64[] = [0.0, 0.0, 0.0],
+    max: f64[] = [0.0, 0.0, 0.0],
+    /// morph targets: what each adds to the positions, normals and tangents (3 numbers a
+    /// vertex; empty when the target leaves that attribute alone)
+    targets: MorphTarget[] = [],
+}
+
+/// One morph target of a primitive (glTF 3.7.2.2): displacements, weighted by the mesh's weights.
+pub struct MorphTarget {
+    positions: f64[] = [],
+    normals: f64[] = [],
+    tangents: f64[] = [],
+}
+
+impl Primitive {
+    pub fn vertex_count(self) -> i64 = self.positions.len() / 3
+}
+
+pub struct Mesh {
+    name: str = "",
+    primitives: Primitive[] = [],
+    /// the default weight of each morph target
+    weights: f64[] = [],
+}
+
+/// A texture reference in a material: the texture's number (-1: none), the texture
+/// coordinate set, and a scale (normal maps) or strength (occlusion).
+pub struct TexRef {
+    index: i64 = -1,
+    uv: i64 = 0,
+    scale: f64 = 1.0,
+    /// KHR_texture_transform: uv' = offset + rotate(rotation) * (scale * uv)
+    offset: f64[] = [0.0, 0.0],
+    rotation: f64 = 0.0,
+    uv_scale: f64[] = [1.0, 1.0],
+}
+
+impl TexRef {
+    /// The texture transform as the two rows of a 2 x 3 matrix (uv' = M * [u, v, 1]), as
+    /// KHR_texture_transform's translation * rotation * scale.
+    pub fn uv_matrix(self) -> f64[] {
+        let c = cos(self.rotation)
+        let s = sin(self.rotation)
+        let sx = self.uv_scale[0]
+        let sy = self.uv_scale[1]
+        return [c * sx, s * sy, self.offset[0], -s * sx, c * sy, self.offset[1]]
+    }
+}
+
+/// glTF's metal/roughness material (the defaults are glTF's).
+pub struct Material {
+    name: str = "",
+    base_color: f64[] = [1.0, 1.0, 1.0, 1.0],
+    base_texture: TexRef = TexRef {},
+    metallic: f64 = 1.0,
+    roughness: f64 = 1.0,
+    /// blue: metal, green: roughness
+    metal_rough_texture: TexRef = TexRef {},
+    normal_texture: TexRef = TexRef {},
+    occlusion_texture: TexRef = TexRef {},
+    emissive: f64[] = [0.0, 0.0, 0.0],
+    emissive_texture: TexRef = TexRef {},
+    /// KHR_materials_emissive_strength
+    emissive_strength: f64 = 1.0,
+    /// "OPAQUE", "MASK" or "BLEND"
+    alpha_mode: str = "OPAQUE",
+    alpha_cutoff: f64 = 0.5,
+    double_sided: bool = false,
+    /// KHR_materials_unlit
+    unlit: bool = false,
+}
+
+/// A texture: an image and how it is sampled (its own sampler: glTF's magFilter, the mip
+/// part of minFilter, wrapS and wrapT).
+pub struct Texture {
+    image: i64 = -1,
+    /// "repeat", "clamp" or "mirror" (glTF's 10497, 33071, 33648), for u
+    wrap: str = "repeat",
+    /// for v
+    wrap_v: str = "repeat",
+    /// "linear" or "nearest" (magFilter)
+    filter: str = "linear",
+    /// between mip levels: "linear" or "nearest" (minFilter)
+    mipmap: str = "linear",
+}
+
+/// An image: the bytes of a PNG or JPEG file (`gfx.texture(bytes)` makes a texture of them).
+pub struct Image {
+    name: str = "",
+    mime: str = "",
+    bytes: i64[] = [],
+}
+
+pub struct Node {
+    name: str = "",
+    children: i64[] = [],
+    parent: i64 = -1,
+    mesh: i64 = -1,
+    skin: i64 = -1,
+    translation: f64[] = [0.0, 0.0, 0.0],
+    rotation: f64[] = [0.0, 0.0, 0.0, 1.0],
+    scale: f64[] = [1.0, 1.0, 1.0],
+    /// a matrix given in the file instead of translation, rotation and scale (empty: none)
+    matrix: f64[] = [],
+    camera: i64 = -1,
+    /// KHR_lights_punctual
+    light: i64 = -1,
+    /// morph target weights of the node's mesh (empty: the mesh's)
+    weights: f64[] = [],
+}
+
+impl Node {
+    /// The node's matrix relative to its parent.
+    pub fn local(self) -> f64[] {
+        if self.matrix.len() == 16 { return self.matrix }
+        return trs(self.translation, self.rotation, self.scale)
+    }
+}
+
+pub struct Skin {
+    name: str = "",
+    joints: i64[] = [],
+    /// one 4 x 4 matrix per joint
+    inverse_bind: f64[][] = [],
+    skeleton: i64 = -1,
+}
+
+/// Key frames: `times` (seconds) and `values` (`width` numbers per key; three times as many,
+/// in-tangent, value, out-tangent, for "CUBICSPLINE").
+pub struct Sampler {
+    times: f64[] = [],
+    values: f64[] = [],
+    interpolation: str = "LINEAR",
+    width: i64 = 3,
+}
+
+pub struct Channel {
+    sampler: i64,
+    node: i64,
+    /// "translation", "rotation", "scale" or "weights"
+    path: str,
+}
+
+pub struct Animation {
+    name: str = "",
+    channels: Channel[] = [],
+    samplers: Sampler[] = [],
+    /// the last key's time
+    duration: f64 = 0.0,
+}
+
+/// A camera of the file (glTF 3.10). "perspective": `yfov` (radians), `aspect` (0: the
+/// viewport's), `znear`, `zfar` (0: infinite); "orthographic": `xmag`, `ymag`, `znear`, `zfar`.
+pub struct GltfCamera {
+    name: str = "",
+    kind: str = "perspective",
+    yfov: f64 = 0.8,
+    aspect: f64 = 0.0,
+    znear: f64 = 0.01,
+    zfar: f64 = 0.0,
+    xmag: f64 = 1.0,
+    ymag: f64 = 1.0,
+}
+
+impl GltfCamera {
+    /// glTF's projection matrix (3.10.3; column-major like scene3d's): `aspect` is used when
+    /// the file gives none; a perspective camera without `zfar` is infinite.
+    pub fn projection(self, aspect: f64 = 1.0) -> f64[] {
+        let n = self.znear
+        let f = self.zfar
+        if self.kind == "orthographic" {
+            let r = self.xmag
+            let t = self.ymag
+            return [1.0 / r, 0.0, 0.0, 0.0, 0.0, 1.0 / t, 0.0, 0.0, 0.0, 0.0, 2.0 / (n - f), 0.0, 0.0, 0.0, (f + n) / (n - f), 1.0]
+        }
+        let a = if self.aspect > 0.0 { self.aspect } else { aspect }
+        let y = 1.0 / tan(0.5 * self.yfov)
+        if f <= 0.0 {
+            return [y / a, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, -2.0 * n, 0.0]
+        }
+        return [y / a, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, (f + n) / (n - f), -1.0, 0.0, 0.0, 2.0 * f * n / (n - f), 0.0]
+    }
+}
+
+/// A light of KHR_lights_punctual: "directional" (lux), "point" or "spot" (candela); `range`
+/// 0 is unlimited; spot cones in radians. A light shines down its node's -z.
+pub struct Light {
+    name: str = "",
+    kind: str = "point",
+    color: f64[] = [1.0, 1.0, 1.0],
+    intensity: f64 = 1.0,
+    range: f64 = 0.0,
+    inner_cone: f64 = 0.0,
+    outer_cone: f64 = 0.7853981633974483,
+}
+
+/// A glTF file read into memory.
+pub struct Gltf {
+    cameras: GltfCamera[] = [],
+    lights: Light[] = [],
+    meshes: Mesh[] = [],
+    materials: Material[] = [],
+    textures: Texture[] = [],
+    images: Image[] = [],
+    nodes: Node[] = [],
+    skins: Skin[] = [],
+    animations: Animation[] = [],
+    /// each scene's root nodes
+    scenes: i64[][] = [],
+    scene: i64 = 0,
+    /// asset.generator, asset.version
+    generator: str = "",
+    version: str = "",
+}
+
+// ------------------------------------------------------------------ reading
+
+/// A member of a JSON object, or None.
+fn member(m: any, k: str) -> any {
+    if m == None { return None }
+    if k in m { return m[k] }
+    return None
+}
+
+fn num(v: any, d: f64) -> f64 {
+    if v == None { return d }
+    return v as f64
+}
+
+fn int_of(v: any, d: i64) -> i64 {
+    if v == None { return d }
+    return v as i64
+}
+
+fn nums(v: any, d: f64[]) -> f64[] {
+    if v == None { return d }
+    var out: f64[] = []
+    for x in v { out.push(x as f64) }
+    return out
+}
+
+fn ints(v: any) -> i64[] {
+    var out: i64[] = []
+    if v == None { return out }
+    for x in v { out.push(x as i64) }
+    return out
+}
+
+fn folder_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() <= 1 { return "" }
+    var out = ""
+    for i in 0..parts.len() - 1 { out = out + parts[i] + "/" }
+    return out
+}
+
+fn uri_bytes(uri: str, folder: str) -> Result<i64[], str> {
+    if uri.starts_with("data:") {
+        let comma = uri.find(",") ?? -1
+        if comma < 0 || !uri[0..comma].ends_with(";base64") {
+            return Err("a data: URI that is not base64 ({uri[0..min(40, uri.len())]}...)")
+        }
+        return base64_decode(uri[comma + 1..uri.len()])
+    }
+    // (spaces and other characters are escaped in URIs)
+    let name = uri.replace("%20", " ")
+    return fs.read_bytes(folder + name)
+}
+
+/// The number of components of an accessor type.
+fn width_of(t: str) -> i64 = match t {
+    "SCALAR" => 1,
+    "VEC2" => 2,
+    "VEC3" => 3,
+    "VEC4" => 4,
+    "MAT2" => 4,
+    "MAT3" => 9,
+    "MAT4" => 16,
+    _ => 0,
+}
+
+fn ctype(c: i64) -> str = match c {
+    5120 => "i8",
+    5121 => "u8",
+    5122 => "i16",
+    5123 => "u16",
+    5125 => "u32",
+    5126 => "f32",
+    _ => "",
+}
+
+fn csize(c: i64) -> i64 = match c {
+    5120 => 1,
+    5121 => 1,
+    5122 => 2,
+    5123 => 2,
+    _ => 4,
+}
+
+/// What the reader keeps while it reads one file.
+struct Reader {
+    doc: any,
+    buffers: i64[][],
+}
+
+impl Reader {
+    /// Numbers of a buffer view part: `count` elements of `width` components of type `comp`.
+    fn view_numbers(self, view: i64, offset: i64, count: i64, width: i64, comp: i64, normalized: bool) -> Result<f64[], str> {
+        let bv = self.doc["bufferViews"][view]
+        let buf = int_of(bv["buffer"], 0)
+        if buf >= self.buffers.len() { return Err("buffer view {view} names buffer {buf}, which is missing") }
+        let start = int_of(member(bv, "byteOffset"), 0) + offset
+        let stride = int_of(member(bv, "byteStride"), 0)
+        let t = ctype(comp)
+        if t == "" { return Err("an accessor of component type {comp}, which glTF does not have") }
+        // (matrices of 1- and 2-byte components have their columns padded to 4 bytes)
+        // (decoded in Rust, as floats: no loop over the numbers here)
+        return Ok(gfx.unpack(self.buffers[buf], t, offset: start, count: count, components: width, stride: stride, normalized: normalized, float: true))
+    }
+
+    /// An accessor of whole numbers (indices) as they are, without the trip through floats.
+    fn indices(self, i: i64) -> Result<i64[], str> {
+        let a = self.doc["accessors"][i]
+        if member(a, "sparse") != None || member(a, "bufferView") == None {
+            var out: i64[] = []
+            for x in self.accessor(i)? { out.push(x as i64) }
+            return Ok(out)
+        }
+        let bv = self.doc["bufferViews"][a["bufferView"]]
+        let buf = int_of(bv["buffer"], 0)
+        if buf >= self.buffers.len() { return Err("buffer view {a["bufferView"]} names buffer {buf}, which is missing") }
+        let comp = int_of(a["componentType"], 5125)
+        let t = ctype(comp)
+        if t == "" || t == "f32" { return Err("indices of component type {comp}, which glTF does not allow") }
+        let start = int_of(member(bv, "byteOffset"), 0) + int_of(member(a, "byteOffset"), 0)
+        return Ok(gfx.unpack(self.buffers[buf], t, offset: start, count: int_of(a["count"], 0), components: 1, stride: int_of(member(bv, "byteStride"), 0)))
+    }
+
+    /// An accessor's numbers, flat (`count * width` of them).
+    fn accessor(self, i: i64) -> Result<f64[], str> {
+        let a = self.doc["accessors"][i]
+        let count = int_of(a["count"], 0)
+        let width = width_of(a["type"])
+        let comp = int_of(a["componentType"], 5126)
+        let normalized = member(a, "normalized") == true
+        var out: f64[] = []
+        if member(a, "bufferView") != None {
+            out = self.view_numbers(a["bufferView"] as i64, int_of(member(a, "byteOffset"), 0), count, width, comp, normalized)?
+        } else {
+            out = [0.0; count * width]
+        }
+        let sp = member(a, "sparse")
+        if sp != None {
+            let n = int_of(sp["count"], 0)
+            let ix = sp["indices"]
+            let which = self.view_numbers(ix["bufferView"] as i64, int_of(member(ix, "byteOffset"), 0), n, 1, int_of(ix["componentType"], 5125), false)?
+            let vs = sp["values"]
+            let vals = self.view_numbers(vs["bufferView"] as i64, int_of(member(vs, "byteOffset"), 0), n, width, comp, normalized)?
+            for k in 0..n {
+                let at = (which[k] as i64) * width
+                for c in 0..width { out[at + c] = vals[k * width + c] }
+            }
+        }
+        return Ok(out)
+    }
+}
+
+fn texref(v: any) -> TexRef {
+    if v == None { return TexRef {} }
+    var s = 1.0
+    if member(v, "scale") != None { s = v["scale"] as f64 }
+    if member(v, "strength") != None { s = v["strength"] as f64 }
+    var t = TexRef { index: int_of(v["index"], -1), uv: int_of(member(v, "texCoord"), 0), scale: s }
+    let tt = member(member(v, "extensions"), "KHR_texture_transform")
+    if tt != None {
+        t.offset = nums(member(tt, "offset"), [0.0, 0.0])
+        t.rotation = num(member(tt, "rotation"), 0.0)
+        t.uv_scale = nums(member(tt, "scale"), [1.0, 1.0])
+        // (the transform may name its own texture coordinate set)
+        if member(tt, "texCoord") != None { t.uv = tt["texCoord"] as i64 }
+    }
+    return t
+}
+
+/// The extensions this reader understands (a file may require any of these).
+const KNOWN_EXTENSIONS: str[] = ["KHR_materials_unlit", "KHR_mesh_quantization", "KHR_materials_emissive_strength", "KHR_texture_transform", "KHR_lights_punctual", "EXT_meshopt_compression", "KHR_draco_mesh_compression"]
+
+/// Buffer views compressed with EXT_meshopt_compression, decoded: each such view gets a buffer
+/// of its own (appended to `buffers`) and its JSON is pointed at it.
+fn decode_meshopt(doc: any, buffers: mut i64[][]) -> Result<any[], str> {
+    var views: any[] = []
+    for (i, bv) in (member(doc, "bufferViews") ?? []).enumerate() {
+        let e = member(member(bv, "extensions"), "EXT_meshopt_compression")
+        if e == None {
+            views.push(bv)
+            continue
+        }
+        let src = int_of(e["buffer"], 0)
+        if src >= buffers.len() || buffers[src].len() == 0 { return Err("buffer view {i} is compressed in buffer {src}, which has no data") }
+        let at = int_of(member(e, "byteOffset"), 0)
+        let n = int_of(e["byteLength"], 0)
+        let data = buffers[src][at..at + n]
+        let out = try { gfx.meshopt(data, count: int_of(e["count"], 0), stride: int_of(e["byteStride"], 0), mode: "{e["mode"]}", filter: "{member(e, "filter") ?? "NONE"}") }
+        match out {
+            Ok(b) => buffers.push(b),
+            Err(m) => return Err("buffer view {i} (EXT_meshopt_compression): {m}"),
+        }
+        var nv = bv
+        nv["buffer"] = buffers.len() - 1
+        nv["byteOffset"] = 0
+        views.push(nv)
+    }
+    return Ok(views)
+}
+
+fn wrap_of(w: i64) -> str = match w {
+    33071 => "clamp",
+    33648 => "mirror",
+    _ => "repeat",
+}
+
+/// Triangles of a strip or fan (glTF modes 5, 6) as a plain list of corners.
+fn as_triangles(ix: i64[], mode: i64) -> i64[] {
+    var out: i64[] = []
+    if mode == 4 { return ix }
+    let n = ix.len()
+    for i in 2..n {
+        if mode == 5 {
+            if i % 2 == 0 {
+                out.push(ix[i - 2])
+                out.push(ix[i - 1])
+            } else {
+                out.push(ix[i - 1])
+                out.push(ix[i - 2])
+            }
+            out.push(ix[i])
+        } else {
+            out.push(ix[0])
+            out.push(ix[i - 1])
+            out.push(ix[i])
+        }
+    }
+    return out
+}
+
+/// Normals of flat triangles (glTF: a mesh without normals is drawn flat). The vertices are
+/// split so each triangle has its own.
+fn flatten(p: Primitive) -> Primitive {
+    var q = p
+    var keep = [q.uvs.len() > 0, q.uvs1.len() > 0, q.colors.len() > 0, q.joints.len() > 0]
+    var pos: f64[] = []
+    var nor: f64[] = []
+    var uv: f64[] = []
+    var uv1: f64[] = []
+    var col: f64[] = []
+    var jo: f64[] = []
+    var we: f64[] = []
+    var ix: i64[] = []
+    var src: i64[] = []
+    var t = 0
+    while t + 2 < p.indices.len() {
+        let a = p.indices[t]
+        let b = p.indices[t + 1]
+        let c = p.indices[t + 2]
+        let pa = [p.positions[a * 3], p.positions[a * 3 + 1], p.positions[a * 3 + 2]]
+        let pb = [p.positions[b * 3], p.positions[b * 3 + 1], p.positions[b * 3 + 2]]
+        let pc = [p.positions[c * 3], p.positions[c * 3 + 1], p.positions[c * 3 + 2]]
+        let u = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]]
+        let v = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]]
+        var n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+        let l = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        if l > 0.0 { n = [n[0] / l, n[1] / l, n[2] / l] }
+        for k in [a, b, c] {
+            for c3 in 0..3 {
+                pos.push(p.positions[k * 3 + c3])
+                nor.push(n[c3])
+            }
+            if keep[0] { uv.push(p.uvs[k * 2]); uv.push(p.uvs[k * 2 + 1]) }
+            if keep[1] { uv1.push(p.uvs1[k * 2]); uv1.push(p.uvs1[k * 2 + 1]) }
+            if keep[2] { for c4 in 0..4 { col.push(p.colors[k * 4 + c4]) } }
+            if keep[3] {
+                for c4 in 0..4 {
+                    jo.push(p.joints[k * 4 + c4])
+                    we.push(p.weights[k * 4 + c4])
+                }
+            }
+            ix.push(ix.len())
+            src.push(k)
+        }
+        t += 3
+    }
+    q.positions = pos
+    q.normals = nor
+    q.uvs = uv
+    q.uvs1 = uv1
+    q.colors = col
+    q.joints = jo
+    q.weights = we
+    q.indices = ix
+    q.tangents = []
+    q.source = src
+    // morph targets follow the split vertices (normals are flat, so their deltas are dropped)
+    var ts: MorphTarget[] = []
+    for t in p.targets {
+        var mt = MorphTarget {}
+        if t.positions.len() > 0 {
+            var dp: f64[] = []
+            for k in src {
+                dp.push(t.positions[k * 3])
+                dp.push(t.positions[k * 3 + 1])
+                dp.push(t.positions[k * 3 + 2])
+            }
+            mt.positions = dp
+        }
+        ts.push(mt)
+    }
+    q.targets = ts
+    return q
+}
+
+/// Read a glTF document (`json_text`, the JSON of a `.gltf` file or of a `.glb` file's first
+/// chunk); `bin` is a `.glb` file's binary chunk, `folder` where the file's other files are.
+pub fn parse(json_text: str, bin: i64[] = [], folder: str = "") -> Result<Gltf, str> {
+    let doc = json.parse(json_text)?
+    let asset = member(doc, "asset")
+    if asset == None { return Err("not a glTF file: it has no \"asset\"") }
+    let version = "{member(asset, "version") ?? ""}"
+    if !version.starts_with("2.") { return Err("glTF {version} is not read (only glTF 2.0)") }
+    let required = member(doc, "extensionsRequired")
+    if required != None {
+        for e in required {
+            if !KNOWN_EXTENSIONS.contains("{e}") {
+                return Err("the file requires the extension {e}, which is not read")
+            }
+        }
+    }
+    // buffers
+    var buffers: i64[][] = []
+    let bs = member(doc, "buffers") ?? []
+    for (i, b) in bs.enumerate() {
+        let uri = member(b, "uri")
+        if uri == None {
+            // (a fallback buffer of EXT_meshopt_compression has no data: its views are decoded)
+            if member(member(b, "extensions"), "EXT_meshopt_compression") != None {
+                buffers.push([])
+                continue
+            }
+            if i != 0 || bin.len() == 0 { return Err("buffer {i} has no data (no uri and no .glb binary chunk)") }
+            buffers.push(bin)
+        } else {
+            match uri_bytes(uri, folder) {
+                Ok(x) => buffers.push(x),
+                Err(e) => return Err("buffer {i} ({uri}): {e}"),
+            }
+        }
+    }
+    var d = doc
+    if member(doc, "bufferViews") != None { d["bufferViews"] = decode_meshopt(doc, buffers)? }
+    let r = Reader { doc: d, buffers: buffers }
+    var g = Gltf { version: version, generator: "{member(asset, "generator") ?? ""}" }
+    // images, samplers, textures
+    for im in member(doc, "images") ?? [] {
+        var img = Image { name: "{member(im, "name") ?? ""}", mime: "{member(im, "mimeType") ?? ""}" }
+        if member(im, "bufferView") != None {
+            let bv = d["bufferViews"][im["bufferView"]]
+            let start = int_of(member(bv, "byteOffset"), 0)
+            let n = int_of(bv["byteLength"], 0)
+            let buf = buffers[int_of(bv["buffer"], 0)]
+            img.bytes = buf[start..start + n]
+        } else if member(im, "uri") != None {
+            match uri_bytes(im["uri"], folder) {
+                Ok(x) => img.bytes = x,
+                Err(e) => return Err("image {im["uri"]}: {e}"),
+            }
+        }
+        g.images.push(img)
+    }
+    let samplers = member(doc, "samplers") ?? []
+    for t in member(doc, "textures") ?? [] {
+        var tx = Texture { image: int_of(member(t, "source"), -1) }
+        if member(t, "sampler") != None {
+            let s = samplers[t["sampler"]]
+            tx.wrap = wrap_of(int_of(member(s, "wrapS"), 10497))
+            tx.wrap_v = wrap_of(int_of(member(s, "wrapT"), 10497))
+            if int_of(member(s, "magFilter"), 9729) == 9728 { tx.filter = "nearest" }
+            // NEAREST_MIPMAP_NEAREST, LINEAR_MIPMAP_NEAREST: the nearest level
+            let mf = int_of(member(s, "minFilter"), 9987)
+            if mf == 9984 || mf == 9985 { tx.mipmap = "nearest" }
+        }
+        g.textures.push(tx)
+    }
+    // materials
+    for m in member(doc, "materials") ?? [] {
+        var mt = Material { name: "{member(m, "name") ?? ""}" }
+        let pbr = member(m, "pbrMetallicRoughness")
+        if pbr != None {
+            mt.base_color = nums(member(pbr, "baseColorFactor"), [1.0, 1.0, 1.0, 1.0])
+            mt.base_texture = texref(member(pbr, "baseColorTexture"))
+            mt.metallic = num(member(pbr, "metallicFactor"), 1.0)
+            mt.roughness = num(member(pbr, "roughnessFactor"), 1.0)
+            mt.metal_rough_texture = texref(member(pbr, "metallicRoughnessTexture"))
+        }
+        mt.normal_texture = texref(member(m, "normalTexture"))
+        mt.occlusion_texture = texref(member(m, "occlusionTexture"))
+        mt.emissive = nums(member(m, "emissiveFactor"), [0.0, 0.0, 0.0])
+        mt.emissive_texture = texref(member(m, "emissiveTexture"))
+        mt.alpha_mode = "{member(m, "alphaMode") ?? "OPAQUE"}"
+        mt.alpha_cutoff = num(member(m, "alphaCutoff"), 0.5)
+        mt.double_sided = member(m, "doubleSided") == true
+        let ext = member(m, "extensions")
+        if ext != None {
+            if member(ext, "KHR_materials_unlit") != None { mt.unlit = true }
+            let es = member(ext, "KHR_materials_emissive_strength")
+            if es != None { mt.emissive_strength = num(member(es, "emissiveStrength"), 1.0) }
+        }
+        g.materials.push(mt)
+    }
+    // meshes
+    for (mi, m) in (member(doc, "meshes") ?? []).enumerate() {
+        var mesh = Mesh { name: "{member(m, "name") ?? ""}", weights: nums(member(m, "weights"), []) }
+        for pr in m["primitives"] {
+            let mode = int_of(member(pr, "mode"), 4)
+            if mode < 4 { continue }
+            let at = pr["attributes"]
+            if member(at, "POSITION") == None { continue }
+            var p = Primitive { material: int_of(member(pr, "material"), -1) }
+            let dr = member(member(pr, "extensions"), "KHR_draco_mesh_compression")
+            var ix: i64[] = []
+            var drawn_ix = false
+            if dr != None {
+                // (a Draco mesh: its attributes and triangles come from the compressed view)
+                let bv = d["bufferViews"][dr["bufferView"]]
+                let start = int_of(member(bv, "byteOffset"), 0)
+                let data = r.buffers[int_of(bv["buffer"], 0)][start..start + int_of(bv["byteLength"], 0)]
+                let dm = match try { gfx.draco(data) } {
+                    Ok(x) => x,
+                    Err(m) => return Err("mesh {mi} (KHR_draco_mesh_compression): {m}"),
+                }
+                for (name, id) in dr["attributes"] {
+                    if !(id as i64 in dm["attributes"]) { return Err("mesh {mi}: the Draco data has no attribute {id} for {name}") }
+                    var vals: f64[] = dm["attributes"][id as i64]
+                    let acc = doc["accessors"][at[name]]
+                    if member(acc, "normalized") == true {
+                        let c = int_of(acc["componentType"], 5126)
+                        let top = match c { 5120 => 127.0, 5121 => 255.0, 5122 => 32767.0, 5123 => 65535.0, _ => 1.0 }
+                        if top > 1.0 { vals = vals.map(|x| (x / top).max(-1.0)) }
+                    }
+                    if name == "POSITION" { p.positions = vals }
+                    else if name == "NORMAL" { p.normals = vals }
+                    else if name == "TEXCOORD_0" { p.uvs = vals }
+                    else if name == "TEXCOORD_1" { p.uvs1 = vals }
+                    else if name == "TANGENT" { p.tangents = vals }
+                    else if name == "COLOR_0" {
+                        if dm["components"][id as i64] == 3 {
+                            var cs: f64[] = []
+                            for k in 0..vals.len() / 3 {
+                                cs.push(vals[k * 3])
+                                cs.push(vals[k * 3 + 1])
+                                cs.push(vals[k * 3 + 2])
+                                cs.push(1.0)
+                            }
+                            p.colors = cs
+                        } else {
+                            p.colors = vals
+                        }
+                    }
+                    else if name == "JOINTS_0" { p.joints = vals }
+                    else if name == "WEIGHTS_0" { p.weights = vals }
+                }
+                ix = dm["indices"]
+                drawn_ix = true
+            } else {
+                p.positions = r.accessor(at["POSITION"] as i64)?
+                if member(at, "NORMAL") != None { p.normals = r.accessor(at["NORMAL"] as i64)? }
+                if member(at, "TEXCOORD_0") != None { p.uvs = r.accessor(at["TEXCOORD_0"] as i64)? }
+                if member(at, "TEXCOORD_1") != None { p.uvs1 = r.accessor(at["TEXCOORD_1"] as i64)? }
+                if member(at, "TANGENT") != None { p.tangents = r.accessor(at["TANGENT"] as i64)? }
+                if member(at, "COLOR_0") != None {
+                    let c = r.accessor(at["COLOR_0"] as i64)?
+                    if width_of(doc["accessors"][at["COLOR_0"]]["type"]) == 3 {
+                        var cs: f64[] = []
+                        for k in 0..c.len() / 3 {
+                            cs.push(c[k * 3])
+                            cs.push(c[k * 3 + 1])
+                            cs.push(c[k * 3 + 2])
+                            cs.push(1.0)
+                        }
+                        p.colors = cs
+                    } else {
+                        p.colors = c
+                    }
+                }
+                if member(at, "JOINTS_0") != None && member(at, "WEIGHTS_0") != None {
+                    p.joints = r.accessor(at["JOINTS_0"] as i64)?
+                    p.weights = r.accessor(at["WEIGHTS_0"] as i64)?
+                }
+            }
+            let pa = doc["accessors"][at["POSITION"]]
+            p.min = nums(member(pa, "min"), [0.0, 0.0, 0.0])
+            p.max = nums(member(pa, "max"), [0.0, 0.0, 0.0])
+            if member(pa, "min") == None || member(pa, "max") == None || member(pa, "sparse") != None {
+                var lo = [1e300, 1e300, 1e300]
+                var hi = [-1e300, -1e300, -1e300]
+                var k = 0
+                while k < p.positions.len() {
+                    for c in 0..3 {
+                        lo[c] = min(lo[c], p.positions[k + c])
+                        hi[c] = max(hi[c], p.positions[k + c])
+                    }
+                    k += 3
+                }
+                p.min = lo
+                p.max = hi
+            }
+            // morph targets (not compressed by Draco in the files this reads)
+            for t in member(pr, "targets") ?? [] {
+                var mt = MorphTarget {}
+                if member(t, "POSITION") != None { mt.positions = r.accessor(t["POSITION"] as i64)? }
+                if member(t, "NORMAL") != None { mt.normals = r.accessor(t["NORMAL"] as i64)? }
+                if member(t, "TANGENT") != None { mt.tangents = r.accessor(t["TANGENT"] as i64)? }
+                p.targets.push(mt)
+            }
+            let n = p.positions.len() / 3
+            if !drawn_ix {
+                if member(pr, "indices") != None {
+                    ix = r.indices(pr["indices"] as i64)?
+                } else {
+                    for k in 0..n { ix.push(k) }
+                }
+            }
+            p.indices = as_triangles(ix, mode)
+            if p.normals.len() == 0 { p = flatten(p) }
+            mesh.primitives.push(p)
+        }
+        g.meshes.push(mesh)
+    }
+    // nodes
+    for nd in member(doc, "nodes") ?? [] {
+        g.nodes.push(Node {
+            name: "{member(nd, "name") ?? ""}",
+            children: ints(member(nd, "children")),
+            mesh: int_of(member(nd, "mesh"), -1),
+            skin: int_of(member(nd, "skin"), -1),
+            translation: nums(member(nd, "translation"), [0.0, 0.0, 0.0]),
+            rotation: nums(member(nd, "rotation"), [0.0, 0.0, 0.0, 1.0]),
+            scale: nums(member(nd, "scale"), [1.0, 1.0, 1.0]),
+            matrix: nums(member(nd, "matrix"), []),
+            camera: int_of(member(nd, "camera"), -1),
+            light: int_of(member(member(member(nd, "extensions"), "KHR_lights_punctual"), "light"), -1),
+            weights: nums(member(nd, "weights"), []),
+        })
+    }
+    for i in 0..g.nodes.len() {
+        for c in g.nodes[i].children {
+            if c < 0 || c >= g.nodes.len() { return Err("node {i} has a child {c} that does not exist") }
+            if g.nodes[c].parent >= 0 { return Err("node {c} has two parents") }
+            g.nodes[c].parent = i
+        }
+    }
+    // cameras and lights
+    for c in member(doc, "cameras") ?? [] {
+        var cam = GltfCamera { name: "{member(c, "name") ?? ""}", kind: "{member(c, "type") ?? "perspective"}" }
+        let pp = member(c, cam.kind)
+        if pp != None {
+            cam.yfov = num(member(pp, "yfov"), 0.8)
+            cam.aspect = num(member(pp, "aspectRatio"), 0.0)
+            cam.znear = num(member(pp, "znear"), 0.01)
+            cam.zfar = num(member(pp, "zfar"), 0.0)
+            cam.xmag = num(member(pp, "xmag"), 1.0)
+            cam.ymag = num(member(pp, "ymag"), 1.0)
+        }
+        g.cameras.push(cam)
+    }
+    for l in member(member(member(doc, "extensions"), "KHR_lights_punctual"), "lights") ?? [] {
+        var lt = Light { name: "{member(l, "name") ?? ""}", kind: "{member(l, "type") ?? "point"}", color: nums(member(l, "color"), [1.0, 1.0, 1.0]), intensity: num(member(l, "intensity"), 1.0), range: num(member(l, "range"), 0.0) }
+        let sp = member(l, "spot")
+        if sp != None {
+            lt.inner_cone = num(member(sp, "innerConeAngle"), 0.0)
+            lt.outer_cone = num(member(sp, "outerConeAngle"), 0.7853981633974483)
+        }
+        g.lights.push(lt)
+    }
+    // skins
+    for s in member(doc, "skins") ?? [] {
+        var sk = Skin { name: "{member(s, "name") ?? ""}", joints: ints(s["joints"]), skeleton: int_of(member(s, "skeleton"), -1) }
+        if member(s, "inverseBindMatrices") != None {
+            let m = r.accessor(s["inverseBindMatrices"] as i64)?
+            for j in 0..sk.joints.len() { sk.inverse_bind.push(m[j * 16..j * 16 + 16]) }
+        } else {
+            for _ in sk.joints { sk.inverse_bind.push(identity()) }
+        }
+        g.skins.push(sk)
+    }
+    // animations
+    for a in member(doc, "animations") ?? [] {
+        var an = Animation { name: "{member(a, "name") ?? ""}" }
+        for s in a["samplers"] {
+            let times = r.accessor(s["input"] as i64)?
+            let values = r.accessor(s["output"] as i64)?
+            let interp = "{member(s, "interpolation") ?? "LINEAR"}"
+            var w = 1
+            if times.len() > 0 {
+                w = values.len() / times.len()
+                if interp == "CUBICSPLINE" { w = w / 3 }
+            }
+            if times.len() > 0 { an.duration = max(an.duration, times[times.len() - 1]) }
+            an.samplers.push(Sampler { times: times, values: values, interpolation: interp, width: w })
+        }
+        for c in a["channels"] {
+            let t = c["target"]
+            if member(t, "node") == None { continue }
+            an.channels.push(Channel { sampler: c["sampler"] as i64, node: t["node"] as i64, path: "{t["path"]}" })
+        }
+        g.animations.push(an)
+    }
+    // scenes
+    for s in member(doc, "scenes") ?? [] { g.scenes.push(ints(member(s, "nodes"))) }
+    if g.scenes.len() == 0 {
+        // no scene: every node without a parent
+        var roots: i64[] = []
+        for i in 0..g.nodes.len() {
+            if g.nodes[i].parent < 0 { roots.push(i) }
+        }
+        g.scenes.push(roots)
+    }
+    g.scene = int_of(member(doc, "scene"), 0)
+    return Ok(g)
+}
+
+/// Read a `.glb` file's bytes.
+pub fn parse_glb(bytes: i64[], folder: str = "") -> Result<Gltf, str> {
+    if bytes.len() < 20 || gfx.unpack(bytes, "u32", offset: 0, count: 1)[0] != 1179937895 {
+        return Err("not a .glb file (it does not start with \"glTF\")")
+    }
+    let head = gfx.unpack(bytes, "u32", offset: 4, count: 2)
+    if head[0] != 2 { return Err("a .glb file of version {head[0]} (only 2 is read)") }
+    var at = 12
+    var text = ""
+    var bin: i64[] = []
+    while at + 8 <= bytes.len() {
+        let ch = gfx.unpack(bytes, "u32", offset: at, count: 2)
+        let n = ch[0] as i64
+        if at + 8 + n > bytes.len() { return Err("a .glb chunk runs past the end of the file") }
+        if ch[1] == 1313821514 {
+            text = gfx.unpack(bytes, "utf8", offset: at + 8, count: n)
+        } else if ch[1] == 5130562 {
+            bin = bytes[at + 8..at + 8 + n]
+        }
+        at += 8 + n
+    }
+    if text == "" { return Err("the .glb file has no JSON chunk") }
+    return parse(text, bin: bin, folder: folder)
+}
+
+/// Read a `.gltf` or `.glb` file (and the files it names, from the same folder).
+pub fn load(path: str) -> Result<Gltf, str> {
+    let folder = folder_of(path)
+    if path.ends_with(".glb") {
+        match fs.read_bytes(path) {
+            Ok(b) => return parse_glb(b, folder: folder),
+            Err(e) => return Err("{path}: {e}"),
+        }
+    }
+    match fs.read(path) {
+        Ok(t) => return parse(t, folder: folder),
+        Err(e) => return Err("{path}: {e}"),
+    }
+}
+
+// ------------------------------------------------------------------ poses and animation
+
+fn key_at(times: f64[], t: f64) -> (i64, f64) {
+    let n = times.len()
+    if n == 1 || t <= times[0] { return (0, 0.0) }
+    if t >= times[n - 1] { return (n - 1, 0.0) }
+    // binary search for the last key at or before t
+    var lo = 0
+    var hi = n - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if times[mid] <= t { lo = mid } else { hi = mid }
+    }
+    let span = times[lo + 1] - times[lo]
+    return (lo, if span > 0.0 { (t - times[lo]) / span } else { 0.0 })
+}
+
+impl Sampler {
+    /// The value at time `t` (`width` numbers); rotations come out normalized.
+    pub fn at(self, t: f64, rotation: bool = false) -> f64[] {
+        let w = self.width
+        let (k, u) = key_at(self.times, t)
+        var out: f64[] = []
+        if self.interpolation == "CUBICSPLINE" {
+            // keys hold in-tangent, value, out-tangent (glTF appendix C)
+            let base = k * 3 * w
+            if u == 0.0 || k + 1 >= self.times.len() {
+                for c in 0..w { out.push(self.values[base + w + c]) }
+            } else {
+                let dt = self.times[k + 1] - self.times[k]
+                let nb = (k + 1) * 3 * w
+                let u2 = u * u
+                let u3 = u2 * u
+                for c in 0..w {
+                    let p0 = self.values[base + w + c]
+                    let m0 = self.values[base + 2 * w + c] * dt
+                    let p1 = self.values[nb + w + c]
+                    let m1 = self.values[nb + c] * dt
+                    out.push((2.0 * u3 - 3.0 * u2 + 1.0) * p0 + (u3 - 2.0 * u2 + u) * m0 + (-2.0 * u3 + 3.0 * u2) * p1 + (u3 - u2) * m1)
+                }
+            }
+            if rotation { return quat_normalize(out) }
+            return out
+        }
+        let a = self.values[k * w..k * w + w]
+        if self.interpolation == "STEP" || u == 0.0 || k + 1 >= self.times.len() {
+            return a
+        }
+        let b = self.values[(k + 1) * w..(k + 1) * w + w]
+        if rotation { return slerp(a, b, u) }
+        for c in 0..w { out.push(a[c] + (b[c] - a[c]) * u) }
+        return out
+    }
+}
+
+impl Gltf {
+    /// Every node's matrix relative to its parent, `time` seconds into animation `anim`
+    /// (-1: the rest pose as the file gives it).
+    pub fn locals(self, anim: i64 = -1, time: f64 = 0.0) -> f64[][] {
+        var t: f64[][] = []
+        var r: f64[][] = []
+        var s: f64[][] = []
+        var m: f64[][] = []
+        for nd in self.nodes {
+            t.push(nd.translation)
+            r.push(nd.rotation)
+            s.push(nd.scale)
+            m.push(nd.matrix)
+        }
+        if anim >= 0 && anim < self.animations.len() {
+            let a = self.animations[anim]
+            for c in a.channels {
+                let smp = a.samplers[c.sampler]
+                if c.path == "translation" {
+                    t[c.node] = smp.at(time)
+                } else if c.path == "rotation" {
+                    r[c.node] = smp.at(time, rotation: true)
+                } else if c.path == "scale" {
+                    s[c.node] = smp.at(time)
+                } else {
+                    continue
+                }
+                // (an animated node's TRS replaces a matrix)
+                m[c.node] = []
+            }
+        }
+        var out: f64[][] = []
+        for i in 0..self.nodes.len() {
+            out.push(if m[i].len() == 16 { m[i] } else { trs(t[i], r[i], s[i]) })
+        }
+        return out
+    }
+
+    /// Every node's world matrix (parents applied), `time` seconds into animation `anim`.
+    pub fn pose(self, anim: i64 = -1, time: f64 = 0.0) -> f64[][] {
+        let local = self.locals(anim, time)
+        var world: f64[][] = []
+        var done: bool[] = []
+        for i in 0..self.nodes.len() {
+            world.push(identity())
+            done.push(false)
+        }
+        for i in 0..self.nodes.len() {
+            // the chain up to the first node already done (or the root), then down again
+            var chain: i64[] = []
+            var k = i
+            while k >= 0 && !done[k] {
+                chain.push(k)
+                k = self.nodes[k].parent
+            }
+            var j = chain.len() - 1
+            while j >= 0 {
+                let n = chain[j]
+                let p = self.nodes[n].parent
+                world[n] = if p >= 0 { mul(world[p], local[n]) } else { local[n] }
+                done[n] = true
+                j -= 1
+            }
+        }
+        return world
+    }
+
+    /// Every node's morph target weights, `time` seconds into animation `anim` (-1: as the
+    /// file gives them): the node's own weights, else its mesh's, changed by "weights" channels.
+    pub fn morph_weights(self, anim: i64 = -1, time: f64 = 0.0) -> f64[][] {
+        var out: f64[][] = []
+        for nd in self.nodes {
+            if nd.weights.len() > 0 {
+                out.push(nd.weights)
+            } else if nd.mesh >= 0 && nd.mesh < self.meshes.len() {
+                out.push(self.meshes[nd.mesh].weights)
+            } else {
+                out.push([])
+            }
+        }
+        if anim >= 0 && anim < self.animations.len() {
+            let a = self.animations[anim]
+            for c in a.channels {
+                if c.path == "weights" { out[c.node] = a.samplers[c.sampler].at(time) }
+            }
+        }
+        return out
+    }
+
+    /// The positions, normals and tangents of a primitive with its morph targets applied by
+    /// `weights` (glTF 3.7.2.2: the base plus each target's displacement times its weight).
+    pub fn morphed(self, p: Primitive, weights: f64[]) -> (f64[], f64[], f64[]) {
+        var pos = p.positions
+        var nor = p.normals
+        var tan = p.tangents
+        for (k, t) in p.targets.enumerate() {
+            let w = if k < weights.len() { weights[k] } else { 0.0 }
+            if w == 0.0 { continue }
+            if t.positions.len() == pos.len() { for i in 0..pos.len() { pos[i] += w * t.positions[i] } }
+            if t.normals.len() == nor.len() { for i in 0..nor.len() { nor[i] += w * t.normals[i] } }
+            if tan.len() > 0 && t.tangents.len() * 4 == tan.len() * 3 {
+                for i in 0..t.tangents.len() / 3 {
+                    for c in 0..3 { tan[i * 4 + c] += w * t.tangents[i * 3 + c] }
+                }
+            }
+        }
+        return (pos, nor, tan)
+    }
+
+    /// The lights of a scene placed by a pose: (light, world position, direction it shines).
+    pub fn placed_lights(self, pose: f64[][], scene: i64 = -1) -> (Light, f64[], f64[])[] {
+        var out: (Light, f64[], f64[])[] = []
+        for n in self.scene_nodes(scene) {
+            let li = self.nodes[n].light
+            if li < 0 || li >= self.lights.len() { continue }
+            let m = pose[n]
+            let at = transform_point(m, [0.0, 0.0, 0.0])
+            let ahead = transform_point(m, [0.0, 0.0, -1.0])
+            let d = [ahead[0] - at[0], ahead[1] - at[1], ahead[2] - at[2]]
+            let l = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+            out.push((self.lights[li], at, [d[0] / l, d[1] / l, d[2] / l]))
+        }
+        return out
+    }
+
+    /// The nodes that hold cameras, in scene order.
+    pub fn camera_nodes(self, scene: i64 = -1) -> i64[] = self.scene_nodes(scene).filter(|n| self.nodes[n].camera >= 0)
+
+    /// The joint matrices of skin `skin` for a mesh on node `node`, in a pose (`pose(...)`):
+    /// inverse(node's world) * joint's world * inverse bind matrix, for each joint.
+    pub fn joint_matrices(self, skin: i64, node: i64, pose: f64[][]) -> f64[][] {
+        let sk = self.skins[skin]
+        let inv = invert(pose[node])
+        var out: f64[][] = []
+        for (j, jn) in sk.joints.enumerate() {
+            out.push(mul(inv, mul(pose[jn], sk.inverse_bind[j])))
+        }
+        return out
+    }
+
+    /// The nodes of scene `scene` (-1: the file's default scene), parents before children.
+    pub fn scene_nodes(self, scene: i64 = -1) -> i64[] {
+        let si = if scene < 0 { self.scene } else { scene }
+        var out: i64[] = []
+        if si >= self.scenes.len() { return out }
+        var stack = self.scenes[si].reversed()
+        while stack.len() > 0 {
+            let n = stack.pop()
+            out.push(n)
+            let ch = self.nodes[n].children
+            var j = ch.len() - 1
+            while j >= 0 {
+                stack.push(ch[j])
+                j -= 1
+            }
+        }
+        return out
+    }
+
+    /// The box around everything in a scene (min, max), in a pose.
+    pub fn bounds(self, pose: f64[][], scene: i64 = -1) -> (f64[], f64[]) {
+        var lo = [1e300, 1e300, 1e300]
+        var hi = [-1e300, -1e300, -1e300]
+        for n in self.scene_nodes(scene) {
+            let mi = self.nodes[n].mesh
+            if mi < 0 { continue }
+            for p in self.meshes[mi].primitives {
+                for corner in 0..8 {
+                    let c = [if corner % 2 == 0 { p.min[0] } else { p.max[0] }, if (corner / 2) % 2 == 0 { p.min[1] } else { p.max[1] }, if corner / 4 == 0 { p.min[2] } else { p.max[2] }]
+                    let w = transform_point(pose[n], c)
+                    for k in 0..3 {
+                        lo[k] = min(lo[k], w[k])
+                        hi[k] = max(hi[k], w[k])
+                    }
+                }
+            }
+        }
+        return (lo, hi)
+    }
+}

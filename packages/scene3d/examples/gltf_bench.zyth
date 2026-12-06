@@ -1,0 +1,35 @@
+// How long a big glTF file takes to read and to put in a renderer (STATUS item 44). Khronos's
+// MetalRoughSpheresNoTextures (CC0-1.0): 102 meshes, 1,040,409 triangles. Run from the package's
+// folder: `zyth run examples/gltf_bench.zyth`.
+use zyth.time
+use zyth.gfx
+use scene3d.gltf.{load}
+use scene3d.pbr.{Renderer}
+use scene3d.model.{Model}
+
+let path = "tests/assets/khronos/MetalRoughSpheresNoTextures/glTF-Binary/MetalRoughSpheresNoTextures.glb"
+var best_read = 1e9
+var g = load(path).unwrap()
+for _ in 0..3 {
+    let t0 = time.now()
+    g = load(path).unwrap()
+    best_read = best_read.min(time.now() - t0)
+}
+var tri = 0
+var verts = 0
+for m in g.meshes {
+    for p in m.primitives {
+        tri += p.indices.len() / 3
+        verts += p.vertex_count()
+    }
+}
+print("read: {round(best_read * 1000.0, 0)} ms (best of 3), {g.meshes.len()} meshes, {tri} triangles, {verts} vertices")
+let s = gfx.surface(width: 64, height: 64, format: "rgba16f")
+var best_model = 1e9
+for _ in 0..3 {
+    var r = Renderer.new(s, cascades: 0)
+    let t1 = time.now()
+    let m = Model.new(r, g)
+    best_model = best_model.min(time.now() - t1)
+}
+print("Model.new: {round(best_model * 1000.0, 0)} ms (best of 3), vertices interleaved and uploaded")

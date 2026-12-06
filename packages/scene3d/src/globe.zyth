@@ -1,0 +1,1053 @@
+//! A globe of map tiles with level of detail (STATUS item 36), terrain (item 45) and a smooth
+//! change to a flat map in any `geo.proj` projection (item 53), on zyth.gfx.
+//!
+//!     use zyth.gfx
+//!     use scene3d.globe.{Globe, camera_at}
+//!     use scene3d.tilenet.{url_tiles}
+//!     let w = gfx.window(title: "globe", width: 1280, height: 800)
+//!     var globe = Globe.new(w, url_tiles(r"https://tile.example.org/{z}/{x}/{y}.png", cache: "tiles"))
+//!     w.run { f ->
+//!         let cam = camera_at(46.5, 8.0, 12000.0, heading: 30.0, pitch: -35.0)
+//!         globe.update(cam, f.width, f.height)
+//!         globe.draw(f, cam)
+//!     }
+//!
+//! Imagery is in the usual z/x/y (Web Mercator) tiles: from a URL template (fetched in the
+//! background and kept in a folder), from files, or made by a function. The tile tree starts
+//! with one tile for the whole Earth and splits a tile while one of its texels would cover more
+//! than `max_error` pixels, so finer tiles come in as the camera comes down. Tiles whose own
+//! picture has not arrived show the part of their nearest loaded parent; all pictures share one
+//! texture (an atlas of `atlas_slots` x `atlas_slots` tiles).
+//!
+//! Positions are kept in metres, Earth-centred (ECEF, WGS84), in f64 on the CPU; each tile is
+//! sent to the GPU relative to its own centre, and that centre relative to the camera, so
+//! nothing shakes at street level. Terrain (elevation tiles: Terrain-RGB, Terrarium, or heights
+//! in metres) raises each tile's grid; tiles hang a skirt below their edges, which closes the
+//! cracks between neighbours of different detail. `globe.morph` (0 globe, 1 flat) moves every
+//! point between its place on the globe and its place on a flat map in `globe.projection`.
+use zyth.gfx
+use geo.{to_ecef, from_ecef, enu_axes, up_vector, radians, degrees, add3, sub3, scale3, dot3, cross3, length3, unit3, destination, beam_height, beam_ground_range}
+use geo.proj.{Projection, web_mercator, MERCATOR_MAX_LAT}
+use geo.tiles.{Tile, tile_bounds, children, row_lat, col_lon, tile_at}
+use scene3d.{perspective, mul}
+
+// ------------------------------------------------------------------ cameras
+
+/// A camera in Earth-centred metres: where it is (`eye`), where it looks (`forward`) and which
+/// way is up on the screen (`up`), all unit vectors except `eye`; `fov` is the vertical angle
+/// in radians. `near` and `far` of 0 are chosen from the height above the ground.
+pub struct Camera {
+    eye: f64[],
+    forward: f64[],
+    up: f64[],
+    fov: f64 = 0.8,
+    near: f64 = 0.0,
+    far: f64 = 0.0,
+}
+
+/// A camera at (lat, lon, alt) looking along `heading` (degrees clockwise from north), tilted
+/// `pitch` degrees (-90 straight down, 0 at the horizon).
+pub fn camera_at(lat: f64, lon: f64, alt: f64, heading: f64 = 0.0, pitch: f64 = -90.0, fov: f64 = 0.8) -> Camera {
+    let ax = enu_axes(lat, lon)
+    let h = radians(heading)
+    let p = radians(pitch)
+    let level = add3(scale3(ax[0], sin(h)), scale3(ax[1], cos(h)))
+    let fwd = add3(scale3(level, cos(p)), scale3(ax[2], sin(p)))
+    let up = add3(scale3(level, -sin(p)), scale3(ax[2], cos(p)))
+    return Camera { eye: to_ecef(lat, lon, alt), forward: unit3(fwd), up: unit3(up), fov: fov }
+}
+
+/// A camera at `eye` looking at `target` (both ECEF metres), `up` roughly up.
+pub fn camera_looking(eye: f64[], target: f64[], up: f64[], fov: f64 = 0.8) -> Camera {
+    let f = unit3(sub3(target, eye))
+    let s = unit3(cross3(f, up))
+    return Camera { eye: eye, forward: f, up: cross3(s, f), fov: fov }
+}
+
+impl Camera {
+    /// The view matrix without its translation (positions are given relative to the eye).
+    pub fn rotation(self) -> f64[] {
+        let f = self.forward
+        let s = unit3(cross3(f, self.up))
+        let u = cross3(s, f)
+        return [s[0], u[0], -f[0], 0.0, s[1], u[1], -f[1], 0.0, s[2], u[2], -f[2], 0.0, 0.0, 0.0, 0.0, 1.0]
+    }
+
+    /// The camera as an ECEF point relative to the eye, in view space: `[x, y, -depth]`.
+    pub fn to_view(self, rel: f64[]) -> f64[] {
+        let f = self.forward
+        let s = unit3(cross3(f, self.up))
+        let u = cross3(s, f)
+        return [dot3(s, rel), dot3(u, rel), -dot3(f, rel)]
+    }
+}
+
+/// A camera you steer with the mouse: drag to move over the ground, drag with the right button
+/// to turn and tilt, the wheel to go up and down (minimal; for examples and tests).
+pub struct GlobeControl {
+    lat: f64 = 20.0,
+    lon: f64 = 0.0,
+    alt: f64 = 12000000.0,
+    heading: f64 = 0.0,
+    pitch: f64 = -90.0,
+    button: str = "",
+    last: f64[] = [0.0, 0.0],
+}
+
+impl GlobeControl {
+    pub fn handle(mut self, events: any[]) {
+        for e in events {
+            let k = e["kind"]
+            if k == "mouse_down" {
+                self.button = e["button"]
+                self.last = [e["x"], e["y"]]
+            } else if k == "mouse_up" {
+                self.button = ""
+            } else if k == "mouse_move" && self.button != "" {
+                let dx = e["x"] - self.last[0]
+                let dy = e["y"] - self.last[1]
+                self.last = [e["x"], e["y"]]
+                if self.button == "left" {
+                    // degrees per pixel at this height
+                    let k = (self.alt / 6371000.0).clamp(0.0000001, 2.0) * 0.12
+                    let h = radians(self.heading)
+                    self.lat = (self.lat + (dy * cos(h) + dx * sin(h)) * k).clamp(-89.0, 89.0)
+                    self.lon = self.lon + (-dx * cos(h) + dy * sin(h)) * k / max(cos(radians(self.lat)), 0.05)
+                } else {
+                    self.heading = self.heading + dx * 0.3
+                    self.pitch = (self.pitch - dy * 0.3).clamp(-90.0, -5.0)
+                }
+            } else if k == "wheel" {
+                self.alt = (self.alt * (1.0 - e["dy"] * 0.1)).clamp(50.0, 40000000.0)
+            }
+        }
+    }
+
+    pub fn camera(self, fov: f64 = 0.8) -> Camera = camera_at(self.lat, self.lon, self.alt, self.heading, self.pitch, fov)
+
+    /// The camera over `globe` as it is drawn now (follows the change to a flat map).
+    pub fn camera_on(self, globe: Globe, fov: f64 = 0.8) -> Camera = globe.camera_at(self.lat, self.lon, self.alt, self.heading, self.pitch, fov)
+}
+
+// ------------------------------------------------------------------ tile sources
+
+/// Where tiles come from: `make(z, x, y)` gives an image or a tensor `[H, W, 3|4]` (for terrain
+/// also `[H, W]` heights in metres); for `kind` "made" the value itself, for the others
+/// (`scene3d.tilenet`: "url", "files") a `Result`. `background` sources are loaded in tasks,
+/// the others within each frame's budget. `encoding` says how an elevation tile's pixels hold
+/// heights: "terrain-rgb" (Mapbox), "terrarium" (AWS/Mapzen) or "metres".
+pub struct TileSource {
+    kind: str,
+    make: any = None,
+    max_zoom: i64 = 19,
+    encoding: str = "",
+    background: bool = true,
+}
+
+/// Tiles made by a function `make(z, x, y)` (drawn while loading, within each frame's budget).
+pub fn made_tiles(make: any, max_zoom: i64 = 19) -> TileSource = TileSource { kind: "made", make: make, max_zoom: max_zoom, background: false }
+
+/// The same source read as elevation: `encoding` "terrain-rgb", "terrarium" or "metres".
+pub fn elevation(src: TileSource, encoding: str = "terrain-rgb") -> TileSource {
+    var s = src
+    s.encoding = encoding
+    return s
+}
+
+/// A tile's picture (or heights) from its source (blocking for "url" and "files" sources).
+pub fn load_tile(src: TileSource, z: i64, x: i64, y: i64) -> Result<any, str> {
+    let mk = src.make
+    if src.kind == "made" { return Ok(mk(z, x, y)) }
+    return mk(z, x, y)
+}
+
+/// Heights (metres) of an elevation tile's pixels, row by row: `(width, height, values)`. `v`
+/// is a picture, a tensor `[H, W, 3|4]` of colours 0..255, or a tensor `[H, W]` of metres.
+pub fn decode_heights(v: any, encoding: str) -> (i64, i64, f64[]) {
+    // a picture's pixels come as 0..1; a tensor's colours are taken as 0..255
+    let is_t = type_of(v).starts_with("tensor")
+    let t = if is_t { v } else { v.tensor() }
+    let sh = t.shape
+    if sh.len() == 2 {
+        return (sh[1], sh[0], t.to(f64).reshape(-1).tolist())
+    }
+    let k = if is_t { 1.0 } else { 255.0 }
+    let px = (t.to(f64) * k).round()
+    let r = px[:, :, 0]
+    let g = px[:, :, 1]
+    let b = px[:, :, 2]
+    let h = if encoding == "terrarium" { r * 256.0 + g + b / 256.0 - 32768.0 } else { (r * 65536.0 + g * 256.0 + b) * 0.1 - 10000.0 }
+    return (sh[1], sh[0], h.reshape(-1).tolist())
+}
+
+/// Heights in metres as Terrain-RGB colours (for writing test tiles): a tensor `[H, W]` to
+/// `[H, W, 3]` of 0..255.
+pub fn terrain_rgb(heights: any) -> any {
+    let v = ((heights.to(f64) + 10000.0) * 10.0).round()
+    let r = (v / 65536.0).floor()
+    let g = ((v - r * 65536.0) / 256.0).floor()
+    let b = v - r * 65536.0 - g * 256.0
+    return tensor.stack([r, g, b], axis: 2)
+}
+
+// ------------------------------------------------------------------ the globe
+
+const GLOBE_SHADER: str = r"""
+struct U { vp: mat4x4f, rg: vec4f, rf: vec4f, uvt: vec4f, uvc: vec4f, light: vec4f, tint: vec4f, pu: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) n: vec3f }
+@vertex fn vs(@location(0) g: vec3f, @location(1) f: vec3f, @location(2) uv: vec2f, @location(3) n: vec3f) -> V {
+    let t = u.rg.w;
+    let w = mix(u.rg.xyz + g, u.rf.xyz + f, t);
+    var v: V;
+    v.pos = u.vp * vec4f(w, 1.0);
+    v.uv = u.uvt.xy + uv * u.uvt.zw;
+    v.n = mix(n, u.pu.xyz, t);
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let c = textureSample(atlas, smp, clamp(v.uv, u.uvc.xy, u.uvc.zw)) * u.tint;
+    let d = max(dot(normalize(v.n), u.light.xyz), 0.0);
+    let shade = mix(1.0, 0.3 + 0.7 * d, u.light.w);
+    return vec4f(c.rgb * shade, 1.0);
+}
+"""
+
+/// A tile's mesh on the GPU and what selecting and culling it needs.
+struct TileMesh {
+    vertices: any,
+    uniforms: any,
+    segments: i64,
+    cg: f64[],
+    cf: f64[],
+    rg: f64,
+    rf: f64,
+    hmin: f64,
+    hmax: f64,
+    // the zoom of the elevation tile its heights came from (-1: none)
+    ez: i64,
+    used: i64,
+    // how far the mesh rises above its heights (metres), measured at its grid squares' middles
+    rise: f64 = 0.0,
+    // metres per texel of the tile's picture across its middle (for choosing tiles)
+    texel: f64 = 0.0,
+    // polar caps: their own indices, and their picture (None: the base colour from the atlas)
+    indices: any = None,
+    texture: any = None,
+}
+
+/// An elevation tile's heights, row by row.
+struct Heights {
+    w: i64,
+    h: i64,
+    v: f64[],
+    used: i64 = 0,
+}
+
+/// What the last `update` chose and did (for tests, logs and tuning).
+pub struct GlobeStats {
+    tiles: i64 = 0,
+    min_zoom: i64 = 0,
+    max_zoom: i64 = 0,
+    meshes: i64 = 0,
+    built: i64 = 0,
+    loaded: i64 = 0,
+    loading: i64 = 0,
+    waiting_meshes: i64 = 0,
+    with_own_picture: i64 = 0,
+    /// chosen tiles still showing a parent's picture (not failed)
+    missing: i64 = 0,
+}
+
+/// A globe of map tiles. Make it with `Globe.new(surface, imagery)`; each frame call
+/// `update(camera, width, height)` then `draw(frame, camera)`.
+pub struct Globe {
+    surface: any,
+    pipe: any,
+    atlas: any,
+    sampler: any,
+    index_bufs: map<str, any> = {},
+    imagery: TileSource,
+    terrain: ?TileSource = None,
+    /// grid squares along a tile's side (16; tiles at zoom 0 and 1 get 4 and 2 times more)
+    segments: i64 = 16,
+    /// split a tile while one of its texels covers more than this many pixels
+    max_error: f64 = 1.5,
+    /// what `max_error` is multiplied by now: raised while more tiles are chosen than the atlas
+    /// holds (a low view towards the horizon), lowered again when they fit easily
+    detail_scale: f64 = 1.0,
+    /// pixels on a tile's side in the atlas (pictures of another size are resized)
+    tile_size: i64 = 256,
+    atlas_slots: i64 = 16,
+    /// the flat map's projection and where its centre touches the globe ([lat, lon])
+    projection: Projection = web_mercator(),
+    flat_origin: f64[] = [0.0, 0.0],
+    /// 0: a globe, 1: a flat map, in between: on the way
+    morph: f64 = 0.0,
+    exaggeration: f64 = 1.0,
+    /// hang skirts below tile edges (they close the cracks between tiles of different detail)
+    skirts: bool = true,
+    /// light from this ECEF direction (sun shading); `shading` from 0 (none) to 1
+    light: f64[] = [1.0, 0.3, 0.5],
+    shading: f64 = 0.0,
+    /// colour of tiles whose picture is not there yet
+    base_color: f64[] = [0.06, 0.1, 0.2],
+    /// how many pictures may arrive and how many meshes may be made in one `update`
+    loads_per_frame: i64 = 8,
+    meshes_per_frame: i64 = 8,
+    max_loading: i64 = 16,
+    max_meshes: i64 = 1500,
+    meshes: map<str, TileMesh> = {},
+    slot_of: map<str, i64> = {},
+    slot_key: str[] = [],
+    slot_used: i64[] = [],
+    loading: map<str, any> = {},
+    failed: map<str, bool> = {},
+    heights: map<str, Heights> = {},
+    hloading: map<str, any> = {},
+    selected: str[] = [],
+    caps: any[] = [],
+    /// pictures for the polar caps ("north", "south"; see `set_polar`)
+    polar: map<str, any> = {},
+    stamp: i64 = 0,
+    stats: GlobeStats = GlobeStats {},
+    // the frame's matrix (projection times the eye's rotation) and the flat map's frame
+    vp: f64[] = [],
+    near: f64 = 1.0,
+    far: f64 = 1.0,
+    frame_o: f64[] = [0.0, 0.0, 0.0],
+    frame_e: f64[] = [0.0, 1.0, 0.0],
+    frame_n: f64[] = [0.0, 0.0, 1.0],
+    frame_u: f64[] = [1.0, 0.0, 0.0],
+    frame_xy: f64[] = [0.0, 0.0],
+    frame_key: str = "",
+    /// how far the chosen tiles, as drawn, rise above the heights they were made from, per
+    /// metre from the camera (the largest over the tiles of the last `update`); vector layers
+    /// lift themselves by it so coarse far tiles do not hide them
+    rise_per_metre: f64 = 0.0,
+}
+
+fn key_of(z: i64, x: i64, y: i64) -> str = "{z}/{x}/{y}"
+
+pub fn tile_of(k: str) -> Tile {
+    let p = k.split("/")
+    return Tile { z: p[0] as i64, x: p[1] as i64, y: p[2] as i64 }
+}
+
+/// Metres per texel of a tile's picture across its middle latitude.
+fn texel_of(t: Tile, tile_size: i64) -> f64 {
+    let b = tile_bounds(t)
+    return 2.0 * PI * 6378137.0 * cos(radians((b[1] + b[3]) / 2.0)) / ((1 << t.z) as f64) / (tile_size as f64)
+}
+
+fn seg_for(z: i64, n: i64) -> i64 = if z == 0 { n * 4 } else if z == 1 { n * 2 } else { n }
+
+/// Indices of a grid of n x n squares then its skirt (4 (n + 1) vertices after the grid's:
+/// the top, bottom, left and right edges, lowered).
+fn grid_indices(n: i64) -> i64[] {
+    var out: i64[] = []
+    let row = n + 1
+    for j in 0..n {
+        for i in 0..n {
+            let a = j * row + i
+            for v in [a, a + row, a + 1, a + 1, a + row, a + row + 1] { out.push(v) }
+        }
+    }
+    let base = row * row
+    for e in 0..4 {
+        for k in 0..n {
+            let a = if e == 0 { k } else if e == 1 { n * row + k } else if e == 2 { k * row } else { k * row + n }
+            let b = if e == 0 { k + 1 } else if e == 1 { n * row + k + 1 } else if e == 2 { (k + 1) * row } else { (k + 1) * row + n }
+            let a2 = base + e * row + k
+            for v in [a, b, a2 + 1, a, a2 + 1, a2] { out.push(v) }
+        }
+    }
+    return out
+}
+
+/// Bilinear height from an elevation tile at (u, v) in 0..1 across it (pixel centres at
+/// (i + 0.5) / w).
+fn sample(h: Heights, u: f64, v: f64) -> f64 {
+    let fx = (u * (h.w as f64) - 0.5).clamp(0.0, (h.w - 1) as f64)
+    let fy = (v * (h.h as f64) - 0.5).clamp(0.0, (h.h - 1) as f64)
+    let x0 = fx.floor() as i64
+    let y0 = fy.floor() as i64
+    let x1 = min(x0 + 1, h.w - 1)
+    let y1 = min(y0 + 1, h.h - 1)
+    let ax = fx - (x0 as f64)
+    let ay = fy - (y0 as f64)
+    let a = h.v[y0 * h.w + x0] * (1.0 - ax) + h.v[y0 * h.w + x1] * ax
+    let b = h.v[y1 * h.w + x0] * (1.0 - ax) + h.v[y1 * h.w + x1] * ax
+    return a * (1.0 - ay) + b * ay
+}
+
+impl Globe {
+    pub fn new(surface: any, imagery: TileSource, terrain: ?TileSource = None, segments: i64 = 16, tile_size: i64 = 256, atlas_slots: i64 = 16) -> Globe {
+        let pipe = surface.pipeline(gfx.shader(GLOBE_SHADER), buffers: [["f32x3", "f32x3", "f32x2", "f32x3"]], depth: true, cull: "none")
+        let px = tile_size * atlas_slots
+        let atlas = gfx.texture(tensor.zeros(px, px, 4))
+        var g = Globe { surface: surface, pipe: pipe, atlas: atlas, sampler: gfx.sampler(filter: "linear"), imagery: imagery, terrain: terrain, segments: segments, tile_size: tile_size, atlas_slots: atlas_slots }
+        g.slot_key = [""] * (atlas_slots * atlas_slots)
+        g.slot_used = [0] * (atlas_slots * atlas_slots)
+        g.fill_slot(0, g.base_color)
+        g.slot_key[0] = "-"
+        g.update_frame()
+        g.prepare()
+        return g
+    }
+
+    fn fill_slot(mut self, s: i64, c: f64[]) {
+        let ts = self.tile_size
+        let img = tensor.stack([tensor.ones(ts, ts) * c[0], tensor.ones(ts, ts) * c[1], tensor.ones(ts, ts) * c[2], tensor.ones(ts, ts)], axis: 2)
+        self.atlas.write(img, x: (s % self.atlas_slots) * ts, y: (s / self.atlas_slots) * ts)
+    }
+
+    /// Change the grid of every tile (the meshes are made again).
+    pub fn set_segments(mut self, n: i64) {
+        self.segments = n
+        self.meshes = {}
+        self.prepare()
+    }
+
+    /// Show a flat map in `p` (0 to 1 with `morph`), touching the globe at `origin` ([lat, lon];
+    /// by default the projection's own centre).
+    pub fn set_projection(mut self, p: Projection, origin: ?f64[] = None) {
+        self.projection = p
+        self.flat_origin = origin ?? [if p.kind == "polar_stereographic" || p.kind == "lambert_conformal" { p.lat0 } else { 0.0 }, p.lon0]
+        self.update_frame()
+    }
+
+    fn update_frame(mut self) {
+        let k = "{self.projection.kind} {self.projection.lon0} {self.projection.lat0} {self.projection.n} {self.projection.k} {self.flat_origin}"
+        if k == self.frame_key { return }
+        self.frame_key = k
+        let la = self.flat_origin[0]
+        let lo = self.flat_origin[1]
+        let ax = enu_axes(la, lo)
+        self.frame_o = to_ecef(la, lo, 0.0)
+        self.frame_e = ax[0]
+        self.frame_n = ax[1]
+        self.frame_u = ax[2]
+        self.frame_xy = self.projection.forward(la, lo)
+        self.meshes = {}
+        self.caps = [self.make_cap(true), self.make_cap(false)]
+    }
+
+    /// Draw the polar cap beyond Web Mercator's 85.05 degrees (`north` or south) from a
+    /// picture in a polar stereographic projection (`geo.proj.polar_stereographic`, for
+    /// example EPSG:3413 for the Arctic or 3031 for the Antarctic) covering x and y from
+    /// -`half_width` to `half_width` metres (row 0 at the top, +y), instead of in the base
+    /// colour. Map tiles stop at 85.05 degrees, so a polar source is the only way to show what
+    /// is beyond them.
+    pub fn set_polar(mut self, north: bool, picture: any, projection: Projection, half_width: f64) {
+        let key = if north { "north" } else { "south" }
+        self.polar[key] = { "texture": gfx.texture(picture), "projection": projection, "half": half_width }
+        self.caps = [self.make_cap(true), self.make_cap(false)]
+    }
+
+    /// The polar caps beyond Web Mercator's 85.05 degrees: in the base colour, or from a polar
+    /// picture (`set_polar`).
+    fn make_cap(self, north: bool) -> TileMesh {
+        let pic = self.polar.get(if north { "north" } else { "south" })
+        let rows = if pic == None { 6 } else { 24 }
+        let cols = if pic == None { 64 } else { 192 }
+        let sg = if north { 1.0 } else { -1.0 }
+        let cg = to_ecef(90.0 * sg, 0.0, 0.0)
+        let cf = self.flat_point(MERCATOR_MAX_LAT * sg, self.flat_origin[1], 0.0)
+        var data: f64[] = []
+        for j in 0..rows {
+            let lat = sg * (MERCATOR_MAX_LAT + (90.0 - MERCATOR_MAX_LAT) * (j as f64) / ((rows - 1) as f64))
+            for i in 0..(cols + 1) {
+                let lon = (-180.0 + 360.0 * (i as f64) / (cols as f64)).clamp(-180.0, 179.9999999)
+                let pg = sub3(to_ecef(lat, lon, -1.0), cg)
+                let pf = sub3(self.flat_point(lat, lon, -1.0), cf)
+                let n = up_vector(lat, lon)
+                // where (lat, lon) is in the polar picture (0..1 across, 0 at the top)
+                var uv = [0.5, 0.5]
+                if let Some(pp) = pic {
+                    let pr: Projection = pp["projection"]
+                    let xy = pr.forward(lat, lon)
+                    let half: f64 = pp["half"]
+                    uv = [(xy[0] / half + 1.0) / 2.0, (1.0 - xy[1] / half) / 2.0]
+                }
+                for v in [pg[0], pg[1], pg[2], pf[0], pf[1], pf[2], uv[0], uv[1], n[0], n[1], n[2]] { data.push(v) }
+            }
+        }
+        var ci: i64[] = []
+        for j in 0..(rows - 1) {
+            for i in 0..cols {
+                let a = j * (cols + 1) + i
+                for v in [a, a + cols + 1, a + 1, a + 1, a + cols + 1, a + cols + 2] { ci.push(v) }
+            }
+        }
+        return TileMesh { vertices: gfx.buffer(data), uniforms: gfx.buffer([0.0] * 48), segments: -1, cg: cg, cf: cf, rg: 700000.0, rf: 1.0, hmin: 0.0, hmax: 0.0, ez: -1, used: 0, indices: gfx.buffer(ci, type: "u32"), texture: if pic == None { None } else { pic.unwrap()["texture"] } }
+    }
+
+    /// The flat map's place (ECEF metres) for (lat, lon, height).
+    pub fn flat_point(self, lat: f64, lon: f64, h: f64 = 0.0) -> f64[] {
+        let xy = self.projection.forward(lat, lon)
+        let dx = xy[0] - self.frame_xy[0]
+        let dy = xy[1] - self.frame_xy[1]
+        let o = self.frame_o
+        let e = self.frame_e
+        let n = self.frame_n
+        let u = self.frame_u
+        return [o[0] + e[0] * dx + n[0] * dy + u[0] * h, o[1] + e[1] * dx + n[1] * dy + u[1] * h, o[2] + e[2] * dx + n[2] * dy + u[2] * h]
+    }
+
+    /// Where (lat, lon, height) is drawn now: on the globe, on the flat map or between.
+    pub fn place(self, lat: f64, lon: f64, h: f64 = 0.0) -> f64[] {
+        let g = to_ecef(lat, lon, h)
+        if self.morph <= 0.0 { return g }
+        let f = self.flat_point(lat, lon, h)
+        return add3(scale3(g, 1.0 - self.morph), scale3(f, self.morph))
+    }
+
+    /// The local up direction (ECEF) where (lat, lon) is drawn now.
+    pub fn up_at(self, lat: f64, lon: f64) -> f64[] = unit3(add3(scale3(up_vector(lat, lon), 1.0 - self.morph), scale3(self.frame_u, self.morph)))
+
+    /// A camera at (lat, lon, alt) over the surface as it is drawn now (globe, flat map or
+    /// between), looking along `heading` (degrees from the drawn north) tilted `pitch` degrees.
+    /// With `morph` 0 it is `camera_at`.
+    pub fn camera_at(self, lat: f64, lon: f64, alt: f64, heading: f64 = 0.0, pitch: f64 = -90.0, fov: f64 = 0.8) -> Camera {
+        if self.morph <= 0.0 { return camera_at(lat, lon, alt, heading, pitch, fov) }
+        let la = lat.clamp(-89.99, 89.99)
+        let o = self.place(la, lon, 0.0)
+        let up = self.up_at(la, lon)
+        // north and east as drawn: from the places of nearby points, made square to up
+        let dn = sub3(self.place(la + 0.001, lon, 0.0), o)
+        let north = unit3(sub3(dn, scale3(up, dot3(dn, up))))
+        let east = cross3(north, up)
+        let h = radians(heading)
+        let p = radians(pitch)
+        let level = add3(scale3(east, sin(h)), scale3(north, cos(h)))
+        let fwd = add3(scale3(level, cos(p)), scale3(up, sin(p)))
+        let cup = add3(scale3(level, -sin(p)), scale3(up, cos(p)))
+        return Camera { eye: add3(o, scale3(up, alt)), forward: unit3(fwd), up: unit3(cup), fov: fov }
+    }
+
+    // -------------------------------------------------------------- heights
+
+    /// The finest loaded elevation tile that holds tile z/x/y: (its zoom, its heights).
+    fn heights_for(self, z: i64, x: i64, y: i64) -> ?(i64, Heights) {
+        if self.terrain == None { return None }
+        var k = min(z, self.terrain.unwrap().max_zoom)
+        while k >= 0 {
+            let s = z - k
+            if let Some(h) = self.heights.get("{k}/{x >> s}/{y >> s}") {
+                return Some((k, h))
+            }
+            k -= 1
+        }
+        return None
+    }
+
+    /// The ground's height (metres above the ellipsoid, exaggeration included) at (lat, lon)
+    /// from the finest elevation tile loaded there; 0 without terrain.
+    pub fn height_at(self, lat: f64, lon: f64) -> f64 {
+        if self.terrain == None { return 0.0 }
+        var z = self.terrain.unwrap().max_zoom
+        let phi = radians(lat.clamp(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT))
+        let my = (1.0 - log(tan(phi) + 1.0 / cos(phi)) / PI) / 2.0
+        let mx = (lon + 180.0) / 360.0
+        while z >= 0 {
+            let n = (1 << z) as f64
+            let tx = min((mx * n).floor() as i64, (1 << z) - 1)
+            let ty = min((my * n).floor() as i64, (1 << z) - 1)
+            if let Some(h) = self.heights.get("{z}/{tx}/{ty}") {
+                return sample(h, mx * n - (tx as f64), my * n - (ty as f64)) * self.exaggeration
+            }
+            z -= 1
+        }
+        return 0.0
+    }
+
+    /// Whether the straight line from a to b (each [lat, lon, alt]) stays above the ground,
+    /// checked at `steps` points: `(clear, [lat, lon, alt] of the first point under ground)`.
+    pub fn line_of_sight(self, a: f64[], b: f64[], steps: i64 = 200) -> (bool, f64[]) {
+        let pa = to_ecef(a[0], a[1], a[2])
+        let pb = to_ecef(b[0], b[1], b[2])
+        for i in 1..steps {
+            let t = (i as f64) / (steps as f64)
+            let p = from_ecef(add3(scale3(pa, 1.0 - t), scale3(pb, t)))
+            if p[2] < self.height_at(p[0], p[1]) {
+                return (false, p)
+            }
+        }
+        return (true, [])
+    }
+
+    /// Follows a radar beam (4/3 Earth refraction) from a radar at [lat, lon, alt] along
+    /// azimuth `az` and elevation `el` (degrees) out to `range` metres: the slant range (metres)
+    /// where the ground first rises above the beam's centre, or None when it stays clear.
+    pub fn beam_blocked(self, radar: f64[], az: f64, el: f64, range: f64, step: f64 = 250.0) -> ?f64 {
+        let ground = self.height_at(radar[0], radar[1])
+        let ant = radar[2] - ground
+        var r = step
+        while r <= range {
+            let h = beam_height(r, el, antenna: ant)
+            let s = beam_ground_range(r, el, antenna: ant)
+            let p = destination(radar[0], radar[1], az, s)
+            if ground + h < self.height_at(p[0], p[1]) {
+                return Some(r)
+            }
+            r += step
+        }
+        return None
+    }
+
+    // -------------------------------------------------------------- meshes
+
+    fn index_buffer(mut self, n: i64) -> any {
+        let k = str(n)
+        if let Some(b) = self.index_bufs.get(k) { return b }
+        let b = gfx.buffer(grid_indices(n), type: "u32")
+        self.index_bufs[k] = b
+        return b
+    }
+
+    fn make_mesh(mut self, z: i64, x: i64, y: i64) -> TileMesh {
+        let n = seg_for(z, self.segments)
+        let hz = self.heights_for(z, x, y)
+        let row = n + 1
+        let nz = (1 << z) as f64
+        var lats: f64[] = []
+        var lons: f64[] = []
+        var hs: f64[] = []
+        for j in 0..row {
+            let fy = (y as f64) + (j as f64) / (n as f64)
+            let lat = row_lat(fy, z)
+            for i in 0..row {
+                let fx = (x as f64) + (i as f64) / (n as f64)
+                lats.push(lat)
+                // (180 E stays on the east side of the flat map, not wrapped to 180 W)
+                lons.push((fx / nz * 360.0 - 180.0).clamp(-180.0, 179.9999999))
+                var h = 0.0
+                if let Some((ez, hh)) = hz {
+                    let s = (1 << (z - ez)) as f64
+                    h = sample(hh, fx / s - ((x >> (z - ez)) as f64), fy / s - ((y >> (z - ez)) as f64)) * self.exaggeration
+                }
+                hs.push(h)
+            }
+        }
+        // how far the drawn mesh (two triangles per grid square, split along the a+1 / a+row
+        // diagonal) rises above the heights at each square's middle
+        var rise = 0.0
+        if let Some((ez, hh)) = hz {
+            let s = (1 << (z - ez)) as f64
+            for j in 0..n {
+                for i in 0..n {
+                    let fx = (x as f64) + ((i as f64) + 0.5) / (n as f64)
+                    let fy = (y as f64) + ((j as f64) + 0.5) / (n as f64)
+                    let mesh = (hs[j * row + i + 1] + hs[(j + 1) * row + i]) / 2.0
+                    let data = sample(hh, fx / s - ((x >> (z - ez)) as f64), fy / s - ((y >> (z - ez)) as f64)) * self.exaggeration
+                    rise = max(rise, mesh - data)
+                }
+            }
+        }
+        var hmin = hs[0]
+        var hmax = hs[0]
+        for h in hs {
+            if h < hmin { hmin = h }
+            if h > hmax { hmax = h }
+        }
+        let mi = (row / 2) * row + row / 2
+        let cg = to_ecef(lats[mi], lons[mi], (hmin + hmax) / 2.0)
+        let cf = self.flat_point(lats[mi], lons[mi], (hmin + hmax) / 2.0)
+        let width = 2.0 * PI * 6378137.0 * cos(radians(lats[mi])) / nz
+        // the skirt hangs below the edge by half a grid square and part of the relief
+        let skirt = if self.skirts { width / (n as f64) * 0.5 + 0.25 * (hmax - hmin) + 20.0 } else { 0.0 }
+        var normals: f64[][] = []
+        for j in 0..row {
+            for i in 0..row {
+                let k = j * row + i
+                if hz == None || hmax == hmin {
+                    normals.push(up_vector(lats[k], lons[k]))
+                } else {
+                    // the slope from the grid neighbours, east and north
+                    let il = max(i - 1, 0)
+                    let ir = min(i + 1, n)
+                    let jt = max(j - 1, 0)
+                    let jb = min(j + 1, n)
+                    let dx = width / (n as f64) * ((ir - il) as f64)
+                    let dn = (lats[jt * row + i] - lats[jb * row + i]) * PI / 180.0 * 6371000.0
+                    let sx = (hs[j * row + ir] - hs[j * row + il]) / dx
+                    let sy = (hs[jt * row + i] - hs[jb * row + i]) / max(dn, 1e-6)
+                    let ax = enu_axes(lats[k], lons[k])
+                    normals.push(unit3(sub3(sub3(ax[2], scale3(ax[0], sx)), scale3(ax[1], sy))))
+                }
+            }
+        }
+        var data: f64[] = []
+        var rg = 0.0
+        var rf = 0.0
+        for e in -1..4 {
+            let count = if e < 0 { row * row } else { row }
+            for k in 0..count {
+                let (i, j) = if e < 0 { (k % row, k / row) } else if e == 0 { (k, 0) } else if e == 1 { (k, n) } else if e == 2 { (0, k) } else { (n, k) }
+                let q = j * row + i
+                let h = if e < 0 { hs[q] } else { hs[q] - skirt }
+                let pg = sub3(to_ecef(lats[q], lons[q], h), cg)
+                let pf = sub3(self.flat_point(lats[q], lons[q], h), cf)
+                if e < 0 {
+                    rg = max(rg, length3(pg))
+                    rf = max(rf, length3(pf))
+                }
+                let nr = normals[q]
+                for v in [pg[0], pg[1], pg[2], pf[0], pf[1], pf[2], (i as f64) / (n as f64), (j as f64) / (n as f64), nr[0], nr[1], nr[2]] { data.push(v) }
+            }
+        }
+        self.stats.built += 1
+        return TileMesh { vertices: gfx.buffer(data), uniforms: gfx.buffer([0.0] * 48), segments: n, cg: cg, cf: cf, rg: rg, rf: rf, hmin: hmin, hmax: hmax, ez: match hz { Some((ez, _)) => ez, None => -1 }, used: self.stamp, rise: rise, texel: texel_of(Tile { z: z, x: x, y: y }, self.tile_size) }
+    }
+
+    // -------------------------------------------------------------- loading
+
+    fn start_load(mut self, key: str, src: TileSource, into_heights: bool) {
+        let t = tile_of(key)
+        if src.background {
+            let h = task.detach { load_tile(src, t.z, t.x, t.y) }
+            if into_heights { self.hloading[key] = h } else { self.loading[key] = h }
+            return
+        }
+        // made tiles: now (each counts against this frame's budget)
+        let r = try { load_tile(src, t.z, t.x, t.y)? }
+        self.arrive(key, r, into_heights)
+    }
+
+    fn arrive(mut self, key: str, r: any, into_heights: bool) {
+        match r {
+            Ok(v) => {
+                if into_heights {
+                    let (w, h, vals) = decode_heights(v, self.terrain.unwrap().encoding)
+                    self.heights[key] = Heights { w: w, h: h, v: vals, used: self.stamp }
+                    // meshes under this tile made from coarser heights are made again
+                    let t = tile_of(key)
+                    var stale: str[] = []
+                    for (mk, m) in self.meshes.items() {
+                        let mt = tile_of(mk)
+                        if mt.z >= t.z && m.ez < t.z && (mt.x >> (mt.z - t.z)) == t.x && (mt.y >> (mt.z - t.z)) == t.y { stale.push(mk) }
+                    }
+                    for mk in stale { self.meshes.remove(mk) }
+                } else {
+                    self.put_picture(key, v)
+                }
+                self.stats.loaded += 1
+            }
+            Err(_e) => {
+                self.failed[if into_heights { "h" + key } else { key }] = true
+            }
+        }
+    }
+
+    fn put_picture(mut self, key: str, v: any) {
+        let ts = self.tile_size
+        var img = v
+        if !type_of(v).starts_with("tensor") && (v.width != ts || v.height != ts) {
+            img = v.resize(ts, ts)
+        }
+        // the least recently used slot (slot 0 holds the base colour)
+        var best = 1
+        for s in 1..self.slot_key.len() {
+            if self.slot_key[s] == "" {
+                best = s
+                break
+            }
+            if self.slot_used[s] < self.slot_used[best] { best = s }
+        }
+        let old = self.slot_key[best]
+        if old != "" { self.slot_of.remove(old) }
+        self.atlas.write(img, x: (best % self.atlas_slots) * ts, y: (best / self.atlas_slots) * ts)
+        self.slot_key[best] = key
+        self.slot_used[best] = self.stamp
+        self.slot_of[key] = best
+    }
+
+    fn poll(mut self) {
+        var budget = self.loads_per_frame
+        var done: str[] = []
+        for (k, h) in self.loading.items() {
+            if budget > 0 && h.is_done() {
+                done.push(k)
+                budget -= 1
+            }
+        }
+        for k in done {
+            let h = self.loading[k]
+            self.loading.remove(k)
+            self.arrive(k, h.join(), false)
+        }
+        var hdone: str[] = []
+        for (k, h) in self.hloading.items() {
+            if h.is_done() { hdone.push(k) }
+        }
+        for k in hdone {
+            let h = self.hloading[k]
+            self.hloading.remove(k)
+            self.arrive(k, h.join(), true)
+        }
+    }
+
+    /// Nothing is loading or waiting to be made: the view is as detailed as it will get.
+    pub fn settled(self) -> bool = self.loading.len() == 0 && self.hloading.len() == 0 && self.stats.waiting_meshes == 0 && self.stats.loading == 0 && self.stats.missing == 0 && (self.selected.len() as f64) <= ((self.atlas_slots * self.atlas_slots - 1) as f64) * 0.9
+
+    // -------------------------------------------------------------- choosing tiles
+
+    /// Choose the tiles for this camera and screen, start loading what they need, make
+    /// meshes (within the frame's budget).
+    pub fn update(mut self, cam: Camera, width: i64, height: i64) {
+        self.stamp += 1
+        self.stats = GlobeStats { loaded: self.stats.loaded, built: self.stats.built }
+        self.update_frame()
+        self.poll()
+        let aspect = (width as f64) / (max(height, 1) as f64)
+        // near and far from the height above what is under the camera
+        let geo_eye = from_ecef(cam.eye)
+        let flat_h = dot3(sub3(cam.eye, self.frame_o), self.frame_u)
+        let alt = geo_eye[2] * (1.0 - self.morph) + flat_h * self.morph
+        let ground = if self.terrain == None { 0.0 } else { self.height_at(geo_eye[0], geo_eye[1]) }
+        let above = max(alt - ground, 1.0)
+        self.near = if cam.near > 0.0 { cam.near } else { max(above * 0.25, 0.5) }
+        let horizon = sqrt(max(alt, 1.0) * (2.0 * 6378137.0 + max(alt, 1.0))) + 350000.0
+        self.far = if cam.far > 0.0 { cam.far } else { horizon * (1.0 - self.morph) + (max(alt, 1.0) * 30.0 + 2.0e7) * self.morph }
+        self.vp = mul(perspective(cam.fov, aspect, self.near, self.far), cam.rotation())
+        let tan_y = tan(cam.fov / 2.0)
+        let tan_x = tan_y * aspect
+        let max_h = if self.terrain == None { 100.0 } else { 9000.0 * self.exaggeration }
+        // the horizon: a point P is hidden behind the Earth when dot(P, eye) is below this
+        let e = length3(cam.eye)
+        let rmin = 6356752.0
+        let th = if e > rmin { acos(rmin / e) + acos(rmin / (rmin + max_h)) } else { PI }
+        let horizon_dot = rmin * cos(th)
+        let eye_dir = scale3(cam.eye, 1.0 / max(e, 1.0))
+        let src_max = self.imagery.max_zoom
+        let tmax = if self.terrain == None { 0 } else { self.terrain.unwrap().max_zoom }
+        var stack: Tile[] = [Tile { z: 0, x: 0, y: 0 }]
+        var chosen: str[] = []
+        var chosen_t: Tile[] = []
+        // the camera's axes, once (to_view would make them again for every tile)
+        let cfw = cam.forward
+        let csd = unit3(cross3(cfw, cam.up))
+        let cud = cross3(csd, cfw)
+        let (cs0, cs1, cs2) = (csd[0], csd[1], csd[2])
+        let (cu0, cu1, cu2) = (cud[0], cud[1], cud[2])
+        let (cf0, cf1, cf2) = (cfw[0], cfw[1], cfw[2])
+        let (ex, ey, ez) = (cam.eye[0], cam.eye[1], cam.eye[2])
+        let kx = sqrt(1.0 + tan_x * tan_x)
+        let ky = sqrt(1.0 + tan_y * tan_y)
+        let err_k = (height as f64) / (2.0 * tan_y)
+        let flat_free = self.morph <= 0.0
+        var mesh_budget = self.meshes_per_frame
+        var sync_budget = self.loads_per_frame
+        var waiting = 0
+        var rise_pm = 0.0
+        while stack.len() > 0 {
+            let t = stack.pop().unwrap()
+            let k = key_of(t.z, t.x, t.y)
+            // a bounding sphere: from the mesh when it exists, else from the tile's corners
+            var c = [0.0, 0.0, 0.0]
+            var r = 0.0
+            var texel = 0.0
+            if let Some(m) = self.meshes.get(k) {
+                c = if flat_free { m.cg } else { add3(scale3(m.cg, 1.0 - self.morph), scale3(m.cf, self.morph)) }
+                r = max(m.rg, m.rf) + 1.0
+                texel = m.texel
+            } else {
+                let b = tile_bounds(t)
+                let mid = [(b[1] + b[3]) / 2.0, (b[0] + b[2]) / 2.0]
+                c = self.place(mid[0], mid[1], 0.0)
+                let east = min(b[2], 179.9999999)
+                for p in [[b[1], b[0]], [b[1], east], [b[3], b[0]], [b[3], east], [b[1], mid[1]], [b[3], mid[1]], [mid[0], b[0]], [mid[0], east]] {
+                    r = max(r, length3(sub3(self.place(p[0], p[1], 0.0), c)))
+                }
+                r += max_h
+                texel = texel_of(t, self.tile_size)
+            }
+            // the centre in view space (the camera's axes worked out once above)
+            let dx = c[0] - ex
+            let dy = c[1] - ey
+            let dz = c[2] - ez
+            let vx = cs0 * dx + cs1 * dy + cs2 * dz
+            let vy = cu0 * dx + cu1 * dy + cu2 * dz
+            let depth = cf0 * dx + cf1 * dy + cf2 * dz
+            // outside the view (a cone test per side), behind the camera, or over the horizon
+            if depth + r < 0.0 { continue }
+            if abs(vx) - depth * tan_x > r * kx { continue }
+            if abs(vy) - depth * tan_y > r * ky { continue }
+            if self.morph < 0.01 && t.z >= 2 && (c[0] * eye_dir[0] + c[1] * eye_dir[1] + c[2] * eye_dir[2]) + r < horizon_dot { continue }
+            let dist = max(sqrt(dx * dx + dy * dy + dz * dz) - r, self.near)
+            let err = texel * err_k / dist
+            let split = t.z < 2 || (t.z < src_max && err > self.max_error * self.detail_scale)
+            if split {
+                // go down only when every child's mesh is there (or can be made now)
+                let kids = children(t)
+                var ready = true
+                for ch in kids {
+                    let ck = key_of(ch.z, ch.x, ch.y)
+                    if !self.meshes.contains(ck) {
+                        if mesh_budget > 0 {
+                            self.meshes[ck] = self.make_mesh(ch.z, ch.x, ch.y)
+                            mesh_budget -= 1
+                        } else {
+                            ready = false
+                        }
+                    }
+                }
+                if ready {
+                    for ch in kids { stack.push(ch) }
+                    continue
+                }
+                // meanwhile this tile stands in for them
+                waiting += 1
+            }
+            if !self.meshes.contains(k) {
+                if mesh_budget > 0 {
+                    self.meshes[k] = self.make_mesh(t.z, t.x, t.y)
+                    mesh_budget -= 1
+                } else {
+                    waiting += 1
+                    continue
+                }
+            }
+            chosen.push(k)
+            chosen_t.push(t)
+            rise_pm = max(rise_pm, self.meshes[k].rise / dist)
+            // its picture and (for terrain) its heights
+            if !self.slot_of.contains(k) && !self.loading.contains(k) && !self.failed.contains(k) && self.loading.len() < self.max_loading && (self.imagery.background || sync_budget > 0) {
+                if !self.imagery.background { sync_budget -= 1 }
+                self.start_load(k, self.imagery, false)
+            }
+            if self.terrain != None {
+                let tz = min(t.z, tmax)
+                let s = t.z - tz
+                let hk = key_of(tz, t.x >> s, t.y >> s)
+                if !self.heights.contains(hk) && !self.hloading.contains(hk) && !self.failed.contains("h" + hk) {
+                    let ts = self.terrain.unwrap()
+                    if ts.background {
+                        self.start_load(hk, ts, true)
+                    } else if sync_budget > 0 {
+                        sync_budget -= 1
+                        self.start_load(hk, ts, true)
+                    }
+                }
+            }
+        }
+        // a made mesh whose heights were coarser than what is loaded now is made again
+        for (ci, k) in chosen.enumerate() {
+            let t = chosen_t[ci]
+            // (heights that arrived during this update made it stale)
+            if !self.meshes.contains(k) { self.meshes[k] = self.make_mesh(t.z, t.x, t.y) }
+            if self.terrain != None && mesh_budget > 0 {
+                let m = self.meshes[k]
+                let best = match self.heights_for(t.z, t.x, t.y) { Some((ez, _)) => ez, None => -1 }
+                if best > m.ez {
+                    self.meshes[k] = self.make_mesh(t.z, t.x, t.y)
+                    mesh_budget -= 1
+                }
+            }
+            self.meshes[k].used = self.stamp
+            if let Some(s) = self.slot_of.get(k) { self.slot_used[s] = self.stamp }
+        }
+        // forget the least recently used meshes
+        if self.meshes.len() > self.max_meshes {
+            let old = self.meshes.items().map(|(k, m)| (m.used, k)).sorted_by(|a, b| a.0 - b.0)
+            let drop = self.meshes.len() - self.max_meshes
+            for i in 0..drop { self.meshes.remove(old[i].1) }
+        }
+        self.selected = chosen
+        self.rise_per_metre = rise_pm
+        // more tiles than pictures fit in the atlas would push each other out for ever: choose
+        // coarser ones from the next update on (finer again when they fit easily)
+        let room = self.atlas_slots * self.atlas_slots - 1
+        if (chosen.len() as f64) > (room as f64) * 0.9 {
+            self.detail_scale = self.detail_scale * 1.25
+        } else if (chosen.len() as f64) < (room as f64) * 0.45 && self.detail_scale > 1.0 {
+            self.detail_scale = max(self.detail_scale / 1.1, 1.0)
+        }
+        var zmin = 99
+        var zmax = 0
+        var own = 0
+        for (ci, k) in chosen.enumerate() {
+            let z = chosen_t[ci].z
+            zmin = min(zmin, z)
+            zmax = max(zmax, z)
+            if self.slot_of.contains(k) {
+                own += 1
+            } else if !self.failed.contains(k) {
+                self.stats.missing += 1
+            }
+        }
+        self.stats.tiles = chosen.len()
+        self.stats.min_zoom = if chosen.len() > 0 { zmin } else { 0 }
+        self.stats.max_zoom = zmax
+        self.stats.meshes = self.meshes.len()
+        self.stats.loading = self.loading.len() + self.hloading.len()
+        self.stats.waiting_meshes = waiting
+        self.stats.with_own_picture = own
+    }
+
+    /// The atlas rectangle a tile's picture comes from: its own, else the part of its nearest
+    /// loaded parent: `[u0, v0, du, dv]` and the slot's edges (half a texel in).
+    fn picture_of(self, t: Tile) -> (f64[], f64[]) {
+        let n = self.atlas_slots as f64
+        let half = 0.5 / ((self.tile_size * self.atlas_slots) as f64)
+        var z = t.z
+        while z >= 0 {
+            let s = t.z - z
+            let k = key_of(z, t.x >> s, t.y >> s)
+            if let Some(slot) = self.slot_of.get(k) {
+                let sx = ((slot % self.atlas_slots) as f64) / n
+                let sy = ((slot / self.atlas_slots) as f64) / n
+                let part = 1.0 / ((1 << s) as f64)
+                let ox = ((t.x - ((t.x >> s) << s)) as f64) * part
+                let oy = ((t.y - ((t.y >> s) << s)) as f64) * part
+                return ([sx + ox / n, sy + oy / n, part / n, part / n], [sx + half, sy + half, sx + 1.0 / n - half, sy + 1.0 / n - half])
+            }
+            z -= 1
+        }
+        let c = 0.5 / n
+        return ([c, c, 0.0, 0.0], [half, half, 1.0 / n - half, 1.0 / n - half])
+    }
+
+    /// Draw the chosen tiles in frame `f` (after `update` with the same camera).
+    pub fn draw(self, f: any, cam: Camera) {
+        let l = unit3(self.light)
+        for k in self.selected {
+            let m = self.meshes[k]
+            let t = tile_of(k)
+            let (uvt, uvc) = self.picture_of(t)
+            let rg = sub3(m.cg, cam.eye)
+            let rf = sub3(m.cf, cam.eye)
+            let u = self.frame_u
+            m.uniforms.write(self.vp + [rg[0], rg[1], rg[2], self.morph, rf[0], rf[1], rf[2], 0.0] + uvt + uvc + [l[0], l[1], l[2], self.shading, 1.0, 1.0, 1.0, 1.0, u[0], u[1], u[2], 0.0])
+            f.draw(self.pipe, vertices: [m.vertices], indices: self.index_buffer_of(m.segments), bind: [m.uniforms, self.atlas, self.sampler])
+        }
+        let n = self.atlas_slots as f64
+        let c = 0.5 / n
+        let half = 0.5 / ((self.tile_size * self.atlas_slots) as f64)
+        for m in self.caps {
+            let rg = sub3(m.cg, cam.eye)
+            let rf = sub3(m.cf, cam.eye)
+            let u = self.frame_u
+            if m.texture == None {
+                m.uniforms.write(self.vp + [rg[0], rg[1], rg[2], self.morph, rf[0], rf[1], rf[2], 0.0, c, c, 0.0, 0.0, half, half, 1.0 / n - half, 1.0 / n - half, l[0], l[1], l[2], self.shading, 1.0, 1.0, 1.0, 1.0, u[0], u[1], u[2], 0.0])
+                f.draw(self.pipe, vertices: [m.vertices], indices: m.indices, bind: [m.uniforms, self.atlas, self.sampler])
+            } else {
+                // the polar picture itself: texture coordinates as they are, clamped to it
+                m.uniforms.write(self.vp + [rg[0], rg[1], rg[2], self.morph, rf[0], rf[1], rf[2], 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, l[0], l[1], l[2], self.shading, 1.0, 1.0, 1.0, 1.0, u[0], u[1], u[2], 0.0])
+                f.draw(self.pipe, vertices: [m.vertices], indices: m.indices, bind: [m.uniforms, m.texture, self.sampler])
+            }
+        }
+    }
+
+    fn index_buffer_of(self, n: i64) -> any = self.index_bufs.get(str(n)) ?? gfx.buffer(grid_indices(n), type: "u32")
+
+    /// Make the index buffers for the grids in use (call once after changing `segments`).
+    pub fn prepare(mut self) {
+        for z in 0..3 {
+            let _ = self.index_buffer(seg_for(z, self.segments))
+        }
+    }
+}

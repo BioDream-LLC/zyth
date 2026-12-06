@@ -1,0 +1,145 @@
+// Item 38 against pyproj (PROJ 9.8), pymap3d and numpy: numbers in reference.zyth.
+use geo.{to_ecef, from_ecef, distance, bearing, final_bearing, destination, intermediate, cross_track, along_track, geodetic_to_enu, aer, aer_to_geodetic, body_axes, attitude_matrix, attitude_of, enu_axes, enu_to_geodetic, wrap_lon, beam_height, beam_ground_range, dot3, great_circle}
+use geo.tests.reference.{DATA}
+
+fn ref(name: str) -> any[] = json.parse(DATA).unwrap()[name]
+
+fn near_angle(a: f64, b: f64, tol: f64) -> bool {
+    var d = (a - b) % 360.0
+    if d < 0.0 { d += 360.0 }
+    return d < tol || 360.0 - d < tol
+}
+
+@test
+fn ecef_matches_proj() {
+    var worst = 0.0
+    for c in ref("ecef") {
+        let p = to_ecef(c["lat"], c["lon"], c["alt"])
+        for (i, k) in ["x", "y", "z"].enumerate() {
+            let d = abs(p[i] - c[k])
+            if d > worst { worst = d }
+        }
+    }
+    // PROJ and these formulas agree to rounding (metres)
+    assert(worst < 1e-6, "worst {worst} m")
+}
+
+@test
+fn ecef_back_to_geodetic() {
+    var worst_deg = 0.0
+    var worst_m = 0.0
+    for c in ref("ecef") {
+        let g = from_ecef([c["x"], c["y"], c["z"]])
+        let dlat = abs(g[0] - c["lat"])
+        let dlon = if abs(c["lat"]) > 89.9999 { 0.0 } else { abs(wrap_lon(g[1] - c["lon"])) }
+        let dh = abs(g[2] - c["alt"])
+        if dlat > worst_deg { worst_deg = dlat }
+        if dlon > worst_deg { worst_deg = dlon }
+        if dh > worst_m { worst_m = dh }
+    }
+    assert(worst_deg < 1e-11, "worst {worst_deg} degrees")
+    assert(worst_m < 1e-6, "worst {worst_m} m")
+}
+
+@test
+fn great_circles_match_proj_on_a_sphere() {
+    for c in ref("sphere") {
+        let d = distance(c["lat1"], c["lon1"], c["lat2"], c["lon2"])
+        assert(abs(d - c["dist"]) < 1e-5, "distance {d} vs {c["dist"]}")
+        assert(near_angle(bearing(c["lat1"], c["lon1"], c["lat2"], c["lon2"]), c["az1"], 1e-8), "bearing")
+        assert(near_angle(final_bearing(c["lat1"], c["lon1"], c["lat2"], c["lon2"]), c["az2"], 1e-8), "final bearing")
+        let q = intermediate(c["lat1"], c["lon1"], c["lat2"], c["lon2"], 0.25)
+        assert(abs(q[0] - c["quarter"][0]) < 1e-9 && abs(wrap_lon(q[1] - c["quarter"][1])) < 1e-9, "quarter {q} vs {c["quarter"]}")
+        let h = intermediate(c["lat1"], c["lon1"], c["lat2"], c["lon2"], 0.5)
+        assert(abs(h[0] - c["half"][0]) < 1e-9 && abs(wrap_lon(h[1] - c["half"][1])) < 1e-9, "half")
+        let t = destination(c["lat1"], c["lon1"], c["brg"], c["go"])
+        assert(abs(t[0] - c["dest"][0]) < 1e-9 && abs(wrap_lon(t[1] - c["dest"][1])) < 1e-9, "destination {t} vs {c["dest"]}")
+    }
+}
+
+@test
+fn great_circle_points_have_equal_steps() {
+    let ps = great_circle(51.47, -0.46, 40.64, -73.78, n: 11)
+    assert(ps.len() == 11)
+    let step = distance(ps[0][0], ps[0][1], ps[1][0], ps[1][1])
+    for i in 1..10 {
+        assert(abs(distance(ps[i][0], ps[i][1], ps[i + 1][0], ps[i + 1][1]) - step) < 1e-6)
+    }
+    assert_close(ps[10][0], 40.64, tol: 1e-9)
+}
+
+@test
+fn cross_and_along_track() {
+    for c in ref("track") {
+        let xt = cross_track(c["lat"], c["lon"], c["lat1"], c["lon1"], c["lat2"], c["lon2"])
+        let at = along_track(c["lat"], c["lon"], c["lat1"], c["lon1"], c["lat2"], c["lon2"])
+        assert(abs(xt - c["xt"]) < 1e-4, "cross track {xt} vs {c["xt"]}")
+        assert(abs(at - c["at"]) < 1e-3, "along track {at} vs {c["at"]}")
+    }
+}
+
+@test
+fn enu_and_aer_match_pymap3d() {
+    var worst = 0.0
+    for c in ref("enu") {
+        let e = geodetic_to_enu(c["lat"], c["lon"], c["alt"], c["lat0"], c["lon0"], c["alt0"])
+        for i in 0..3 {
+            let d = abs(e[i] - c["enu"][i])
+            if d > worst { worst = d }
+        }
+        let v = aer(c["lat0"], c["lon0"], c["alt0"], c["lat"], c["lon"], c["alt"])
+        assert(near_angle(v[0], c["aer"][0], 1e-9) && abs(v[1] - c["aer"][1]) < 1e-9 && abs(v[2] - c["aer"][2]) < 1e-6, "aer {v} vs {c["aer"]}")
+        let b = aer_to_geodetic(c["lat0"], c["lon0"], c["alt0"], c["paz"], c["pel"], c["prng"])
+        // (pymap3d finds latitude by iterating to about 1e-10 degrees, 0.01 mm)
+        assert(abs(b[0] - c["beam"][0]) < 1e-9 && abs(wrap_lon(b[1] - c["beam"][1])) < 1e-10 && abs(b[2] - c["beam"][2]) < 1e-5, "aer to geodetic {b} vs {c["beam"]}")
+        let back = enu_to_geodetic(e, c["lat0"], c["lon0"], c["alt0"])
+        assert(abs(back[0] - c["lat"]) < 1e-10 && abs(back[2] - c["alt"]) < 1e-5)
+    }
+    assert(worst < 1e-6, "worst {worst} m")
+}
+
+@test
+fn attitude_matches_numpy_rotations() {
+    for c in ref("attitude") {
+        let b = body_axes(c["lat"], c["lon"], c["heading"], c["pitch"], c["roll"])
+        for (i, k) in ["fwd", "right", "down"].enumerate() {
+            for j in 0..3 {
+                assert(abs(b[i][j] - c[k][j]) < 1e-12, "{k} {b[i]} vs {c[k]}")
+            }
+        }
+        let hpr = attitude_of(c["lat"], c["lon"], b)
+        assert(near_angle(hpr[0], c["heading"], 1e-9) && abs(hpr[1] - c["pitch"]) < 1e-9 && abs(hpr[2] - c["roll"]) < 1e-9, "back {hpr}")
+    }
+}
+
+@test
+fn attitude_in_words() {
+    // heading 90 at the equator and 0 E: the nose points east (ECEF +y); pitch 90: straight up
+    let ax = enu_axes(0.0, 0.0)
+    let b = body_axes(0.0, 0.0, 90.0, 0.0, 0.0)
+    assert(dot3(b[0], ax[0]) > 0.999999999)
+    let up = body_axes(0.0, 0.0, 0.0, 90.0, 0.0)
+    assert(dot3(up[0], ax[2]) > 0.999999999)
+    // roll 30 right: the right wing points 30 degrees below the horizon
+    let r = body_axes(10.0, 20.0, 0.0, 0.0, 30.0)
+    assert_close(dot3(r[1], enu_axes(10.0, 20.0)[2]), -0.5, tol: 1e-12)
+    // the model matrix: +x forward, +y left, +z up, translated to the ECEF point
+    let m = attitude_matrix(0.0, 0.0, 1000.0, 90.0, scale: 2.0)
+    assert_close(m[1], 2.0, tol: 1e-12)
+    assert_close(m[12], 6378137.0 + 1000.0, tol: 1e-6)
+    // (up at 0 N 0 E is ECEF +x)
+    assert_close(m[8], 2.0, tol: 1e-12)
+}
+
+@test
+fn radar_beam_heights() {
+    // 4/3 Earth: at 0.5 degrees, 230 km out (the edge of NEXRAD's reflectivity range) the beam
+    // centre is about 5.1 km up: r^2 / (2 k R) + r sin(elevation) to first order
+    let h = beam_height(230000.0, 0.5)
+    let approx = 230000.0 * 230000.0 / (2.0 * 4.0 / 3.0 * 6371008.8) + 230000.0 * sin(0.5 * PI / 180.0)
+    assert(abs(h - approx) < 10.0, "{h} vs {approx}")
+    assert_close(beam_height(100000.0, 0.0), 100000.0 * 100000.0 / (2.0 * 4.0 / 3.0 * 6371008.8), tol: 2.0)
+    let s = beam_ground_range(230000.0, 0.5)
+    // (the same formula evaluated in Python: 229880.780 m)
+    assert(abs(s - 229880.78010017282) < 1e-6, "{s}")
+}

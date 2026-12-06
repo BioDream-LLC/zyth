@@ -1,0 +1,686 @@
+//! Shortest paths on the ellipsoid by Karney's method (C. F. F. Karney, "Algorithms for
+//! geodesics", J. Geodesy 87, 43-55, 2013): distance and azimuths between two points (the
+//! inverse problem) and the point reached from one along an azimuth (the direct problem).
+//! It converges everywhere, nearly antipodal points included, and agrees with GeographicLib
+//! to a few nanometres (series to order 6, as GeographicLib's default).
+//!
+//! This is a port of the geodesic parts of GeographicLib's Python package (geodesic.py,
+//! geodesicline.py and geomath.py, version 2.1):
+//!     Copyright (c) Charles Karney (2011-2022) <karney@alum.mit.edu> and licensed under the
+//!     MIT/X11 License. For more information, see https://geographiclib.sourceforge.io/
+//! MIT/X11 licence text: Permission is hereby granted, free of charge, to any person obtaining
+//! a copy of this software and associated documentation files (the "Software"), to deal in the
+//! Software without restriction, including without limitation the rights to use, copy, modify,
+//! merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+//! persons to whom the Software is furnished to do so, subject to the following conditions:
+//! The above copyright notice and this permission notice shall be included in all copies or
+//! substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+//! ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//! MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//! AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+//! AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+//! SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+use geo.{Ellipsoid, WGS84}
+
+/// The answer to the inverse problem: `distance` in metres, the azimuths (degrees clockwise
+/// from north, -180 to 180) at the start and at the end, the arc length `arc` on the auxiliary
+/// sphere (degrees), the reduced length `m12` (metres) and `converged` (always true with
+/// Karney's method; kept for programs written for the earlier Vincenty version).
+pub struct Geodesic {
+    distance: f64,
+    azi1: f64,
+    azi2: f64,
+    arc: f64,
+    m12: f64,
+    converged: bool,
+}
+
+const TINY: f64 = 1.4916681462400413e-154      // sqrt(smallest normal f64)
+const TOL0: f64 = 2.220446049250313e-16        // f64 epsilon
+const TOL1: f64 = 4.440892098500626e-14        // 200 * TOL0
+const TOL2: f64 = 1.4901161193847656e-08       // sqrt(TOL0)
+const XTHRESH: f64 = 1.4901161193847656e-05    // 1000 * TOL2
+const MAXIT1: i64 = 20
+const MAXIT2: i64 = 83                         // MAXIT1 + 53 mantissa bits + 10
+
+// ------------------------------------------------------------------ small maths (geomath)
+
+fn sq(x: f64) -> f64 = x * x
+
+fn neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0
+
+fn copysign(m: f64, s: f64) -> f64 {
+    let a = abs(m)
+    if s < 0.0 || neg_zero(s) { return -a }
+    return a
+}
+
+fn cbrt(x: f64) -> f64 = copysign(pow(abs(x), 1.0 / 3.0), x)
+
+fn norm2(x: f64, y: f64) -> (f64, f64) {
+    let r = hypot(x, y)
+    return (x / r, y / r)
+}
+
+/// Error-free sum: (s, t) with u + v = s + t exactly.
+fn sum2(u: f64, v: f64) -> (f64, f64) {
+    let s = u + v
+    var up = s - v
+    var vpp = s - up
+    up -= u
+    vpp -= v
+    let t = if s == 0.0 { s } else { 0.0 - (up + vpp) }
+    return (s, t)
+}
+
+fn polyval(n: i64, p: f64[], s: i64, x: f64) -> f64 {
+    if n < 0 { return 0.0 }
+    var y = p[s]
+    var k = s
+    var left = n
+    while left > 0 {
+        left -= 1
+        k += 1
+        y = y * x + p[k]
+    }
+    return y
+}
+
+fn ang_round(x: f64) -> f64 {
+    let z = 1.0 / 16.0
+    var y = abs(x)
+    if y < z { y = z - (z - y) }
+    return copysign(y, x)
+}
+
+/// Round half to even, as IEEE remainder needs.
+fn round_even(x: f64) -> f64 {
+    let r = round(x)
+    if abs(x - floor(x) - 0.5) == 0.0 && r % 2.0 != 0.0 {
+        return r - copysign(1.0, x)
+    }
+    return r
+}
+
+/// x - y * n with n the integer nearest x / y (ties to even): a result in [-y/2, y/2].
+fn remainder(x: f64, y: f64) -> f64 {
+    let r = x % y
+    var m = r
+    if abs(r) * 2.0 > y { m = r - copysign(y, r) }
+    else if abs(r) * 2.0 == y {
+        // a tie: take the even quotient
+        let q = (x - r) / y
+        if q % 2.0 != 0.0 { m = r - copysign(y, r) }
+    }
+    if m == 0.0 { return copysign(0.0, x) }
+    return m
+}
+
+fn ang_normalize(x: f64) -> f64 {
+    let y = remainder(x, 360.0)
+    if abs(y) == 180.0 { return copysign(180.0, x) }
+    return y
+}
+
+/// y - x reduced to [-180, 180] accurately, with its rounding error.
+fn ang_diff(x: f64, y: f64) -> (f64, f64) {
+    let (d0, t0) = sum2(remainder(-x, 360.0), remainder(y, 360.0))
+    var (d, t) = sum2(remainder(d0, 360.0), t0)
+    if d == 0.0 || abs(d) == 180.0 {
+        d = copysign(d, if t == 0.0 { y - x } else { -t })
+    }
+    return (d, t)
+}
+
+fn quadrant(q: i64, s: f64, c: f64) -> (f64, f64) {
+    var m = q % 4
+    if m < 0 { m += 4 }
+    if m == 1 { return (c, -s) }
+    if m == 2 { return (-s, -c) }
+    if m == 3 { return (-c, s) }
+    return (s, c)
+}
+
+/// Sine and cosine of an angle in degrees, exact at multiples of 90.
+fn sincosd(x: f64) -> (f64, f64) {
+    var r = x % 360.0
+    let q = round_even(r / 90.0).to_int()
+    r = (r - 90.0 * q.to_float()) * PI / 180.0
+    var (s, c) = quadrant(q, sin(r), cos(r))
+    c = c + 0.0
+    if s == 0.0 { s = copysign(s, x) }
+    return (s, c)
+}
+
+/// Sine and cosine of (x + t) degrees, with x in [-180, 180] and t a small correction.
+fn sincosde(x: f64, t: f64) -> (f64, f64) {
+    let q = round_even(x / 90.0).to_int()
+    let r = ang_round(x - 90.0 * q.to_float() + t) * PI / 180.0
+    var (s, c) = quadrant(q, sin(r), cos(r))
+    c = c + 0.0
+    if s == 0.0 { s = copysign(s, x) }
+    return (s, c)
+}
+
+fn atan2d(y0: f64, x0: f64) -> f64 {
+    var x = x0
+    var y = y0
+    var q = 0
+    if abs(y) > abs(x) {
+        q = 2
+        x = y0
+        y = x0
+    }
+    if x < 0.0 {
+        q += 1
+        x = -x
+    }
+    var ang = atan2(y, x) * 180.0 / PI
+    if q == 1 { ang = copysign(180.0, y) - ang }
+    else if q == 2 { ang = 90.0 - ang }
+    else if q == 3 { ang = -90.0 + ang }
+    return ang
+}
+
+// ------------------------------------------------------------------ the series (order 6)
+
+/// Clenshaw summation of sum c[k] sin(2kx) (sinp) or sum c[k] cos((2k+1)x).
+fn sin_cos_series(sinp: bool, sinx: f64, cosx: f64, c: f64[]) -> f64 {
+    var k = c.len()
+    var n = k - (if sinp { 1 } else { 0 })
+    let ar = 2.0 * (cosx - sinx) * (cosx + sinx)
+    var y1 = 0.0
+    var y0 = 0.0
+    if n % 2 == 1 {
+        k -= 1
+        y0 = c[k]
+    }
+    n = n / 2
+    while n > 0 {
+        n -= 1
+        k -= 1
+        y1 = ar * y0 - y1 + c[k]
+        k -= 1
+        y0 = ar * y1 - y0 + c[k]
+    }
+    if sinp { return 2.0 * sinx * cosx * y0 }
+    return cosx * (y0 - y1)
+}
+
+fn astroid(x: f64, y: f64) -> f64 {
+    let p = sq(x)
+    let q = sq(y)
+    let r = (p + q - 1.0) / 6.0
+    if q == 0.0 && r <= 0.0 { return 0.0 }
+    let s = p * q / 4.0
+    let r2 = sq(r)
+    let r3 = r * r2
+    let disc = s * (s + 2.0 * r3)
+    var u = r
+    if disc >= 0.0 {
+        var t3 = s + r3
+        t3 += if t3 < 0.0 { -sqrt(disc) } else { sqrt(disc) }
+        let t = cbrt(t3)
+        u += t + (if t != 0.0 { r2 / t } else { 0.0 })
+    } else {
+        let ang = atan2(sqrt(-disc), -(s + r3))
+        u += 2.0 * r * cos(ang / 3.0)
+    }
+    let v = sqrt(sq(u) + q)
+    let uv = if u < 0.0 { q / (v - u) } else { u + v }
+    let w = (uv - q) / (2.0 * v)
+    return uv / (sqrt(uv + sq(w)) + w)
+}
+
+fn a1m1f(eps: f64) -> f64 {
+    let t = polyval(3, [1.0, 4.0, 64.0, 0.0, 256.0], 0, sq(eps)) / 256.0
+    return (t + eps) / (1.0 - eps)
+}
+
+fn a2m1f(eps: f64) -> f64 {
+    let t = polyval(3, [-11.0, -28.0, -192.0, 0.0, 256.0], 0, sq(eps)) / 256.0
+    return (t - eps) / (1.0 + eps)
+}
+
+/// C1, C1' and C2: c[1..6] from a packed coefficient table.
+fn series6(eps: f64, coeff: f64[]) -> f64[] {
+    var c = [0.0; 7]
+    let eps2 = sq(eps)
+    var d = eps
+    var o = 0
+    for l in 1..7 {
+        let m = (6 - l) / 2
+        c[l] = d * polyval(m, coeff, o, eps2) / coeff[o + m + 1]
+        o += m + 2
+        d *= eps
+    }
+    return c
+}
+
+const C1_COEFF: f64[] = [-1.0, 6.0, -16.0, 32.0, -9.0, 64.0, -128.0, 2048.0, 9.0, -16.0, 768.0, 3.0, -5.0, 512.0, -7.0, 1280.0, -7.0, 2048.0]
+const C1P_COEFF: f64[] = [205.0, -432.0, 768.0, 1536.0, 4005.0, -4736.0, 3840.0, 12288.0, -225.0, 116.0, 384.0, -7173.0, 2695.0, 7680.0, 3467.0, 7680.0, 38081.0, 61440.0]
+const C2_COEFF: f64[] = [1.0, 2.0, 16.0, 32.0, 35.0, 64.0, 384.0, 2048.0, 15.0, 80.0, 768.0, 7.0, 35.0, 512.0, 63.0, 1280.0, 77.0, 2048.0]
+const A3_COEFF: f64[] = [-3.0, 128.0, -2.0, -3.0, 64.0, -1.0, -3.0, -1.0, 16.0, 3.0, -1.0, -2.0, 8.0, 1.0, -1.0, 2.0, 1.0, 1.0]
+const C3_COEFF: f64[] = [3.0, 128.0, 2.0, 5.0, 128.0, -1.0, 3.0, 3.0, 64.0, -1.0, 0.0, 1.0, 8.0, -1.0, 1.0, 4.0, 5.0, 256.0, 1.0, 3.0, 128.0, -3.0, -2.0, 3.0, 64.0, 1.0, -3.0, 2.0, 32.0, 7.0, 512.0, -10.0, 9.0, 384.0, 5.0, -9.0, 5.0, 192.0, 7.0, 512.0, -14.0, 7.0, 512.0, 21.0, 2560.0]
+
+/// The constants of one ellipsoid that the series need.
+struct Ell {
+    a: f64,
+    f: f64,
+    f1: f64,
+    e2: f64,
+    ep2: f64,
+    n: f64,
+    b: f64,
+    etol2: f64,
+    a3x: f64[],
+    c3x: f64[],
+}
+
+fn ell_of(e: Ellipsoid) -> Ell {
+    let f = e.f
+    let n = f / (2.0 - f)
+    var a3x = [0.0; 6]
+    var o = 0
+    var k = 0
+    var j = 5
+    while j >= 0 {
+        let m = min(6 - j - 1, j)
+        a3x[k] = polyval(m, A3_COEFF, o, n) / A3_COEFF[o + m + 1]
+        k += 1
+        o += m + 2
+        j -= 1
+    }
+    var c3x = [0.0; 15]
+    o = 0
+    k = 0
+    for l in 1..6 {
+        var jj = 5
+        while jj >= l {
+            let m = min(6 - jj - 1, jj)
+            c3x[k] = polyval(m, C3_COEFF, o, n) / C3_COEFF[o + m + 1]
+            k += 1
+            o += m + 2
+            jj -= 1
+        }
+    }
+    let e2 = f * (2.0 - f)
+    return Ell {
+        a: e.a, f: f, f1: 1.0 - f, e2: e2, ep2: e2 / sq(1.0 - f), n: n, b: e.a * (1.0 - f),
+        etol2: 0.1 * TOL2 / sqrt(max(0.001, abs(f)) * min(1.0, 1.0 - f / 2.0) / 2.0),
+        a3x: a3x, c3x: c3x,
+    }
+}
+
+const WGS84_ELL: Ell = ell_of(WGS84)
+
+/// The series constants, worked out once for WGS84.
+fn ell(e: Ellipsoid) -> Ell {
+    if e.a == WGS84.a && e.f == WGS84.f { return WGS84_ELL }
+    return ell_of(e)
+}
+
+fn a3f(g: Ell, eps: f64) -> f64 = polyval(5, g.a3x, 0, eps)
+
+fn c3f(g: Ell, eps: f64) -> f64[] {
+    var c = [0.0; 6]
+    var mult = 1.0
+    var o = 0
+    for l in 1..6 {
+        let m = 6 - l - 1
+        mult *= eps
+        c[l] = mult * polyval(m, g.c3x, o, eps)
+        o += m + 1
+    }
+    return c
+}
+
+/// Distance and reduced length (both divided by b) along a geodesic: (s12b, m12b, m0).
+fn lengths(g: Ell, eps: f64, sig12: f64, ssig1: f64, csig1: f64, dn1: f64, ssig2: f64, csig2: f64, dn2: f64) -> (f64, f64, f64) {
+    let a1m = a1m1f(eps)
+    let c1a = series6(eps, C1_COEFF)
+    let a2m = a2m1f(eps)
+    let c2a = series6(eps, C2_COEFF)
+    let m0x = a1m - a2m
+    let a1 = 1.0 + a1m
+    let a2 = 1.0 + a2m
+    let b1 = sin_cos_series(true, ssig2, csig2, c1a) - sin_cos_series(true, ssig1, csig1, c1a)
+    let s12b = a1 * (sig12 + b1)
+    let b2 = sin_cos_series(true, ssig2, csig2, c2a) - sin_cos_series(true, ssig1, csig1, c2a)
+    let j12 = m0x * sig12 + (a1 * b1 - a2 * b2)
+    let m12b = dn2 * (csig1 * ssig2) - dn1 * (ssig1 * csig2) - csig1 * csig2 * j12
+    return (s12b, m12b, m0x)
+}
+
+/// The first guess for the azimuth (Karney 2013, sections 4 and 5).
+/// Returns [sig12, salp1, calp1, salp2, calp2, dnm]; sig12 >= 0 when the short-line answer is final.
+fn inverse_start(g: Ell, sbet1: f64, cbet1: f64, dn1: f64, sbet2: f64, cbet2: f64, dn2: f64, lam12: f64, slam12: f64, clam12: f64) -> f64[] {
+    var sig12 = -1.0
+    var salp2 = NAN
+    var calp2 = NAN
+    var dnm = NAN
+    let sbet12 = sbet2 * cbet1 - cbet2 * sbet1
+    let cbet12 = cbet2 * cbet1 + sbet2 * sbet1
+    var sbet12a = sbet2 * cbet1
+    sbet12a += cbet2 * sbet1
+    let shortline = cbet12 >= 0.0 && sbet12 < 0.5 && cbet2 * lam12 < 0.5
+    var somg12 = slam12
+    var comg12 = clam12
+    if shortline {
+        var sbetm2 = sq(sbet1 + sbet2)
+        sbetm2 /= sbetm2 + sq(cbet1 + cbet2)
+        dnm = sqrt(1.0 + g.ep2 * sbetm2)
+        let omg12 = lam12 / (g.f1 * dnm)
+        somg12 = sin(omg12)
+        comg12 = cos(omg12)
+    }
+    var salp1 = cbet2 * somg12
+    var calp1 = if comg12 >= 0.0 { sbet12 + cbet2 * sbet1 * sq(somg12) / (1.0 + comg12) }
+                else { sbet12a - cbet2 * sbet1 * sq(somg12) / (1.0 - comg12) }
+    let ssig12 = hypot(salp1, calp1)
+    let csig12 = sbet1 * sbet2 + cbet1 * cbet2 * comg12
+    if shortline && ssig12 < g.etol2 {
+        salp2 = cbet1 * somg12
+        calp2 = sbet12 - cbet1 * sbet2 * (if comg12 >= 0.0 { sq(somg12) / (1.0 + comg12) } else { 1.0 - comg12 })
+        let (s2, c2) = norm2(salp2, calp2)
+        salp2 = s2
+        calp2 = c2
+        sig12 = atan2(ssig12, csig12)
+    } else if abs(g.n) >= 0.1 || csig12 >= 0.0 || ssig12 >= 6.0 * abs(g.n) * PI * sq(cbet1) {
+        // nothing: the first guess above is good enough
+    } else {
+        // nearly antipodal: solve the astroid problem (f >= 0 here)
+        let lam12x = atan2(-slam12, -clam12)
+        let k2 = sq(sbet1) * g.ep2
+        let eps = k2 / (2.0 * (1.0 + sqrt(1.0 + k2)) + k2)
+        let lamscale = g.f * cbet1 * a3f(g, eps) * PI
+        let betscale = lamscale * cbet1
+        let x = lam12x / lamscale
+        let y = sbet12a / betscale
+        if y > -TOL1 && x > -1.0 - XTHRESH {
+            salp1 = min(1.0, -x)
+            calp1 = -sqrt(1.0 - sq(salp1))
+        } else {
+            let k = astroid(x, y)
+            let omg12a = lamscale * (-x * k / (1.0 + k))
+            somg12 = sin(omg12a)
+            comg12 = -cos(omg12a)
+            salp1 = cbet2 * somg12
+            calp1 = sbet12a - cbet2 * sbet1 * sq(somg12) / (1.0 - comg12)
+        }
+    }
+    if !(salp1 <= 0.0) {
+        let (s1, c1) = norm2(salp1, calp1)
+        salp1 = s1
+        calp1 = c1
+    } else {
+        salp1 = 1.0
+        calp1 = 0.0
+    }
+    return [sig12, salp1, calp1, salp2, calp2, dnm]
+}
+
+/// The longitude error for a guessed azimuth, and its derivative (Newton's method).
+/// Returns [lam12, salp2, calp2, sig12, ssig1, csig1, ssig2, csig2, eps, domg12, dlam12].
+fn lambda12(g: Ell, sbet1: f64, cbet1: f64, dn1: f64, sbet2: f64, cbet2: f64, dn2: f64, salp1: f64, calp1_in: f64, slam120: f64, clam120: f64, diffp: bool) -> f64[] {
+    var calp1 = calp1_in
+    if sbet1 == 0.0 && calp1 == 0.0 { calp1 = -TINY }
+    let salp0 = salp1 * cbet1
+    let calp0 = hypot(calp1, salp1 * sbet1)
+    let somg1 = salp0 * sbet1
+    let comg1 = calp1 * cbet1
+    let (ssig1, csig1) = norm2(sbet1, calp1 * cbet1)
+    let salp2 = if cbet2 != cbet1 { salp0 / cbet2 } else { salp1 }
+    let calp2 = if cbet2 != cbet1 || abs(sbet2) != -sbet1 {
+        sqrt(sq(calp1 * cbet1) + (if cbet1 < -sbet1 { (cbet2 - cbet1) * (cbet1 + cbet2) } else { (sbet1 - sbet2) * (sbet1 + sbet2) })) / cbet2
+    } else { abs(calp1) }
+    let somg2 = salp0 * sbet2
+    let comg2 = calp2 * cbet2
+    let (ssig2, csig2) = norm2(sbet2, calp2 * cbet2)
+    let sig12 = atan2(max(0.0, csig1 * ssig2 - ssig1 * csig2) + 0.0, csig1 * csig2 + ssig1 * ssig2)
+    let somg12 = max(0.0, comg1 * somg2 - somg1 * comg2) + 0.0
+    let comg12 = comg1 * comg2 + somg1 * somg2
+    let eta = atan2(somg12 * clam120 - comg12 * slam120, comg12 * clam120 + somg12 * slam120)
+    let k2 = sq(calp0) * g.ep2
+    let eps = k2 / (2.0 * (1.0 + sqrt(1.0 + k2)) + k2)
+    let c3a = c3f(g, eps)
+    let b312 = sin_cos_series(true, ssig2, csig2, c3a) - sin_cos_series(true, ssig1, csig1, c3a)
+    let domg12 = -g.f * a3f(g, eps) * salp0 * (sig12 + b312)
+    let lam12 = eta + domg12
+    var dlam12 = NAN
+    if diffp {
+        if calp2 == 0.0 {
+            dlam12 = -2.0 * g.f1 * dn1 / sbet1
+        } else {
+            let (_s, m12b, _m0) = lengths(g, eps, sig12, ssig1, csig1, dn1, ssig2, csig2, dn2)
+            dlam12 = m12b * g.f1 / (calp2 * cbet2)
+        }
+    }
+    return [lam12, salp2, calp2, sig12, ssig1, csig1, ssig2, csig2, eps, domg12, dlam12]
+}
+
+/// The shortest path on the ellipsoid between two points (Karney's method; converges for
+/// every pair of points, nearly antipodal ones included).
+pub fn inverse(lat1_in: f64, lon1: f64, lat2_in: f64, lon2: f64, e: Ellipsoid = WGS84) -> Geodesic {
+    let g = ell(e)
+    var (lon12, lon12s) = ang_diff(lon1, lon2)
+    var lonsign = copysign(1.0, lon12)
+    lon12 = lonsign * lon12
+    lon12s = lonsign * lon12s
+    let lam12 = lon12 * PI / 180.0
+    let (slam12, clam12) = sincosde(lon12, lon12s)
+    lon12s = (180.0 - lon12) - lon12s
+    var lat1 = ang_round(lat1_in)
+    var lat2 = ang_round(lat2_in)
+    let swapp = if abs(lat1) < abs(lat2) { -1.0 } else { 1.0 }
+    if swapp < 0.0 {
+        lonsign *= -1.0
+        let t = lat1
+        lat1 = lat2
+        lat2 = t
+    }
+    let latsign = copysign(1.0, -lat1)
+    lat1 *= latsign
+    lat2 *= latsign
+    let (sb1, cb1) = sincosd(lat1)
+    let (sbet1, cbet1a) = norm2(sb1 * g.f1, cb1)
+    let cbet1 = max(TINY, cbet1a)
+    let (sb2, cb2) = sincosd(lat2)
+    var (sbet2, cbet2) = norm2(sb2 * g.f1, cb2)
+    cbet2 = max(TINY, cbet2)
+    if cbet1 < -sbet1 {
+        if cbet2 == cbet1 { sbet2 = copysign(sbet1, sbet2) }
+    } else if abs(sbet2) == -sbet1 {
+        cbet2 = cbet1
+    }
+    let dn1 = sqrt(1.0 + g.ep2 * sq(sbet1))
+    let dn2 = sqrt(1.0 + g.ep2 * sq(sbet2))
+
+    var a12 = NAN
+    var s12x = NAN
+    var m12x = NAN
+    var sig12 = 0.0
+    var salp1 = 0.0
+    var calp1 = 0.0
+    var salp2 = 0.0
+    var calp2 = 0.0
+    var meridian = lat1 == -90.0 || slam12 == 0.0
+    if meridian {
+        calp1 = clam12
+        salp1 = slam12
+        calp2 = 1.0
+        salp2 = 0.0
+        let ssig1 = sbet1
+        let csig1 = calp1 * cbet1
+        let ssig2 = sbet2
+        let csig2 = calp2 * cbet2
+        sig12 = atan2(max(0.0, csig1 * ssig2 - ssig1 * csig2) + 0.0, csig1 * csig2 + ssig1 * ssig2)
+        let (s0, m0, _x) = lengths(g, g.n, sig12, ssig1, csig1, dn1, ssig2, csig2, dn2)
+        s12x = s0
+        m12x = m0
+        if sig12 < TOL2 || m12x >= 0.0 {
+            if sig12 < 3.0 * TINY || (sig12 < TOL0 && (s12x < 0.0 || m12x < 0.0)) {
+                sig12 = 0.0
+                m12x = 0.0
+                s12x = 0.0
+            }
+            m12x *= g.b
+            s12x *= g.b
+            a12 = sig12 * 180.0 / PI
+        } else {
+            meridian = false
+        }
+    }
+    if !meridian && sbet1 == 0.0 && (g.f <= 0.0 || lon12s >= g.f * 180.0) {
+        // along the equator
+        calp1 = 0.0
+        calp2 = 0.0
+        salp1 = 1.0
+        salp2 = 1.0
+        s12x = g.a * lam12
+        sig12 = lam12 / g.f1
+        m12x = g.b * sin(sig12)
+        a12 = lon12 / g.f1
+    } else if !meridian {
+        let st = inverse_start(g, sbet1, cbet1, dn1, sbet2, cbet2, dn2, lam12, slam12, clam12)
+        sig12 = st[0]
+        salp1 = st[1]
+        calp1 = st[2]
+        salp2 = st[3]
+        calp2 = st[4]
+        let dnm = st[5]
+        if sig12 >= 0.0 {
+            s12x = sig12 * g.b * dnm
+            m12x = sq(dnm) * g.b * sin(sig12 / dnm)
+            a12 = sig12 * 180.0 / PI
+        } else {
+            var numit = 0
+            var tripn = false
+            var tripb = false
+            var salp1a = TINY
+            var calp1a = 1.0
+            var salp1b = TINY
+            var calp1b = -1.0
+            var r = [0.0; 11]
+            loop {
+                r = lambda12(g, sbet1, cbet1, dn1, sbet2, cbet2, dn2, salp1, calp1, slam12, clam12, numit < MAXIT1)
+                let v = r[0]
+                let dv = r[10]
+                if tripb || !(abs(v) >= (if tripn { 8.0 } else { 1.0 }) * TOL0) || numit == MAXIT2 { break }
+                if v > 0.0 && (numit > MAXIT1 || calp1 / salp1 > calp1b / salp1b) {
+                    salp1b = salp1
+                    calp1b = calp1
+                } else if v < 0.0 && (numit > MAXIT1 || calp1 / salp1 < calp1a / salp1a) {
+                    salp1a = salp1
+                    calp1a = calp1
+                }
+                numit += 1
+                var newton = false
+                if numit < MAXIT1 && dv > 0.0 {
+                    let dalp1 = -v / dv
+                    if abs(dalp1) < PI {
+                        let sd = sin(dalp1)
+                        let cd = cos(dalp1)
+                        let nsalp1 = salp1 * cd + calp1 * sd
+                        if nsalp1 > 0.0 {
+                            let (ns, nc) = norm2(nsalp1, calp1 * cd - salp1 * sd)
+                            salp1 = ns
+                            calp1 = nc
+                            tripn = abs(v) <= 16.0 * TOL0
+                            newton = true
+                        }
+                    }
+                }
+                if !newton {
+                    // bisection between the bracketing azimuths
+                    let (bs, bc) = norm2((salp1a + salp1b) / 2.0, (calp1a + calp1b) / 2.0)
+                    salp1 = bs
+                    calp1 = bc
+                    tripn = false
+                    tripb = abs(salp1a - salp1) + (calp1a - calp1) < TOL0 || abs(salp1 - salp1b) + (calp1 - calp1b) < TOL0
+                }
+            }
+            salp2 = r[1]
+            calp2 = r[2]
+            sig12 = r[3]
+            let (s0, m0, _x) = lengths(g, r[8], sig12, r[4], r[5], dn1, r[6], r[7], dn2)
+            m12x = m0 * g.b
+            s12x = s0 * g.b
+            a12 = sig12 * 180.0 / PI
+        }
+    }
+    let s12 = 0.0 + s12x
+    let m12 = 0.0 + m12x
+    if swapp < 0.0 {
+        let ts = salp1
+        salp1 = salp2
+        salp2 = ts
+        let tc = calp1
+        calp1 = calp2
+        calp2 = tc
+    }
+    salp1 *= swapp * lonsign
+    calp1 *= swapp * latsign
+    salp2 *= swapp * lonsign
+    calp2 *= swapp * latsign
+    return Geodesic { distance: s12, azi1: atan2d(salp1, calp1), azi2: atan2d(salp2, calp2), arc: a12, m12: m12, converged: true }
+}
+
+/// The ellipsoidal distance in metres (see `inverse`).
+pub fn geodesic_distance(lat1: f64, lon1: f64, lat2: f64, lon2: f64, e: Ellipsoid = WGS84) -> f64 = inverse(lat1, lon1, lat2, lon2, e).distance
+
+/// The point `s` metres from (lat, lon) along the geodesic that starts at azimuth `azi`:
+/// `[lat, lon, azimuth on arrival]` (longitude in [-180, 180]).
+pub fn direct(lat: f64, lon: f64, azi: f64, s: f64, e: Ellipsoid = WGS84) -> f64[] {
+    let g = ell(e)
+    let (salp1, calp1) = sincosd(ang_round(azi))
+    let (sb, cb) = sincosd(ang_round(lat))
+    let (sbet1, cbet1a) = norm2(sb * g.f1, cb)
+    let cbet1 = max(TINY, cbet1a)
+    let salp0 = salp1 * cbet1
+    let calp0 = hypot(calp1, salp1 * sbet1)
+    let somg1 = salp0 * sbet1
+    let c1 = if sbet1 != 0.0 || calp1 != 0.0 { cbet1 * calp1 } else { 1.0 }
+    let comg1 = c1
+    let (ssig1, csig1) = norm2(sbet1, c1)
+    let k2 = sq(calp0) * g.ep2
+    let eps = k2 / (2.0 * (1.0 + sqrt(1.0 + k2)) + k2)
+    let a1m = a1m1f(eps)
+    let c1a = series6(eps, C1_COEFF)
+    let b11 = sin_cos_series(true, ssig1, csig1, c1a)
+    let sb11 = sin(b11)
+    let cb11 = cos(b11)
+    let stau1 = ssig1 * cb11 + csig1 * sb11
+    let ctau1 = csig1 * cb11 - ssig1 * sb11
+    let c1pa = series6(eps, C1P_COEFF)
+    let c3a = c3f(g, eps)
+    let a3c = -g.f * salp0 * a3f(g, eps)
+    let b31 = sin_cos_series(true, ssig1, csig1, c3a)
+
+    let tau12 = s / (g.b * (1.0 + a1m))
+    let st = sin(tau12)
+    let ct = cos(tau12)
+    let b12 = -sin_cos_series(true, stau1 * ct + ctau1 * st, ctau1 * ct - stau1 * st, c1pa)
+    let sig12 = tau12 - (b12 - b11)
+    let ssig12 = sin(sig12)
+    let csig12 = cos(sig12)
+    // (|f| <= 0.01 for the Earth: no extra Newton step needed)
+    let ssig2 = ssig1 * csig12 + csig1 * ssig12
+    var csig2 = csig1 * csig12 - ssig1 * ssig12
+    let sbet2 = calp0 * ssig2
+    var cbet2 = hypot(salp0, calp0 * csig2)
+    if cbet2 == 0.0 {
+        cbet2 = TINY
+        csig2 = TINY
+    }
+    let salp2 = salp0
+    let calp2 = calp0 * csig2
+    let somg2 = salp0 * ssig2
+    let comg2 = csig2
+    let omg12 = atan2(somg2 * comg1 - comg2 * somg1, comg2 * comg1 + somg2 * somg1)
+    let lam12 = omg12 + a3c * (sig12 + (sin_cos_series(true, ssig2, csig2, c3a) - b31))
+    let lon12 = lam12 * 180.0 / PI
+    let lon2 = ang_normalize(ang_normalize(lon) + ang_normalize(lon12))
+    let lat2 = atan2d(sbet2, g.f1 * cbet2)
+    return [lat2, lon2, atan2d(salp2, calp2)]
+}

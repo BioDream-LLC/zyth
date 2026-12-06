@@ -1,0 +1,290 @@
+//! Isosurfaces (STATUS item 55; gfx-vol): marching cubes over a 3D grid of values, so that one
+//! chosen value (the 50 dBZ shell of a storm core) becomes a solid, lit surface.
+//!
+//!     use scene3d.iso.{Iso}
+//!     var shell = Iso.new(surface, dbz, 50.0, color: [0.9, 0.2, 0.2], size: [4.0, 4.0, 1.0])
+//!     s.frame { f -> shell.draw(f, view, aspect: f.aspect) }
+//!
+//! Two paths make the same triangles: on the GPU (`gpu: true`, the default) two compute passes
+//! over a 3D texture, one counting the triangles and one writing them; on the CPU
+//! `scene3d.mc.marching_cubes` (whole-grid tensor operations, no loop over cells in Zyth; see
+//! there for the case table, the vertices and the normals). Triangles face the lower values: a
+//! blob of high values gets outward faces.
+
+use zyth.gfx
+use scene3d.{mul, translate, identity, normalize}
+use scene3d.volume.{scale3, box_model, normal_matrix, eye_of, projection_of}
+use scene3d.tiled.{tiled}
+use scene3d.mc.{TRI_TABLE, marching_cubes}
+
+// ------------------------------------------------------------------ on the GPU
+
+// shared by the counting and the writing pass; the counting pass leaves out `out`
+const MC_COMMON: str = r"""
+struct P { level: f32, cap: f32, _a: f32, _b: f32 }
+@group(0) @binding(0) var<uniform> pr: P;
+@group(0) @binding(1) var vol: texture_3d<f32>;
+@group(0) @binding(2) var<storage, read> tri: array<i32>;
+@group(0) @binding(3) var<storage, read_write> counter: array<atomic<u32>>;
+var<private> CORNER: array<vec3i, 8> = array<vec3i, 8>(vec3i(0, 0, 0), vec3i(1, 0, 0), vec3i(1, 1, 0), vec3i(0, 1, 0), vec3i(0, 0, 1), vec3i(1, 0, 1), vec3i(1, 1, 1), vec3i(0, 1, 1));
+var<private> EDGE_A: array<i32, 12> = array<i32, 12>(0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3);
+var<private> EDGE_B: array<i32, 12> = array<i32, 12>(1, 2, 3, 0, 5, 6, 7, 4, 4, 5, 6, 7);
+fn val(c: vec3i) -> f32 { return textureLoad(vol, c, 0).r; }
+fn cell_case(c: vec3i) -> u32 {
+    var k = 0u;
+    for (var i = 0; i < 8; i++) {
+        if (val(c + CORNER[i]) > pr.level) { k = k | (1u << u32(i)); }
+    }
+    return k;
+}
+fn triangles(k: u32) -> u32 {
+    var n = 0u;
+    for (var j = 0u; j < 15u; j += 3u) {
+        if (tri[k * 16u + j] < 0) { break; }
+        n += 1u;
+    }
+    return n;
+}
+fn cells() -> vec3u { return textureDimensions(vol) - 1u; }
+"""
+
+const MC_COUNT: str = r"""
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id >= cells())) { return; }
+    let n = triangles(cell_case(vec3i(id)));
+    if (n > 0u) { atomicAdd(&counter[0], n); }
+}
+"""
+
+const MC_WRITE: str = r"""
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+// central differences inside, one-sided at the faces (as the CPU path)
+fn grad1(c: vec3i, axis: i32) -> f32 {
+    let d = vec3i(textureDimensions(vol));
+    var o = vec3i(0);
+    o[axis] = 1;
+    if (d[axis] < 2) { return 0.0; }
+    if (c[axis] == 0) { return val(c + o) - val(c); }
+    if (c[axis] == d[axis] - 1) { return val(c) - val(c - o); }
+    return (val(c + o) - val(c - o)) * 0.5;
+}
+fn grad(c: vec3i) -> vec3f { return vec3f(grad1(c, 0), grad1(c, 1), grad1(c, 2)); }
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id >= cells())) { return; }
+    let c = vec3i(id);
+    let k = cell_case(c);
+    let n = triangles(k);
+    if (n == 0u) { return; }
+    let slot = atomicAdd(&counter[0], n);
+    if (f32(slot + n) > pr.cap) { return; }
+    for (var j = 0u; j < n * 3u; j++) {
+        let e = tri[k * 16u + j];
+        let a = c + CORNER[EDGE_A[e]];
+        let b = c + CORNER[EDGE_B[e]];
+        let va = val(a);
+        let d = val(b) - va;
+        let t = (va * -1.0 + pr.level) / (d + select(0.0, 1.0, d == 0.0));
+        let pa = vec3f(a);
+        let p = pa + (vec3f(b) - pa) * t;
+        let ga = grad(a);
+        let g = ga + (grad(b) - ga) * t;
+        let nrm = g / (length(g) + 1.0e-20) * -1.0;
+        let o = (slot * 3u + j) * 6u;
+        out[o] = p.x;
+        out[o + 1u] = p.y;
+        out[o + 2u] = p.z;
+        out[o + 3u] = nrm.x;
+        out[o + 4u] = nrm.y;
+        out[o + 5u] = nrm.z;
+    }
+}
+"""
+
+fn ceil_div(a: i64, b: i64) -> i64 = (a + b - 1) / b
+
+/// The compute pipelines and the case table on the GPU, made once and kept.
+pub struct MarchingCubes {
+    count: any,
+    write: any,
+    table: any,
+    counter: any,
+}
+
+impl MarchingCubes {
+    pub fn new() -> MarchingCubes {
+        return MarchingCubes {
+            count: gfx.compute(gfx.shader(MC_COMMON + MC_COUNT)),
+            write: gfx.compute(gfx.shader(MC_COMMON + MC_WRITE)),
+            table: gfx.buffer(TRI_TABLE, type: "i32"),
+            counter: gfx.buffer([0], type: "u32"),
+        }
+    }
+
+    /// How many triangles the surface of 3D texture `tex` at `level` has.
+    pub fn triangles(self, tex: any, level: f64) -> i64 {
+        let groups = [ceil_div(tex.width - 1, 4), ceil_div(tex.height - 1, 4), ceil_div(tex.depth - 1, 4)]
+        if tex.width < 2 || tex.height < 2 || tex.depth < 2 { return 0 }
+        self.counter.write([0])
+        gfx.dispatch(self.count, groups: groups, bind: [gfx.buffer([level, 0.0, 0.0, 0.0]), tex, self.table, self.counter])
+        return self.counter.read()[0].item() as i64
+    }
+
+    /// Write the triangles (as `marching_cubes` gives them: 3 vertices of x y z nx ny nz each,
+    /// in grid units) into `out`, a gfx buffer with room for `cap` triangles; gives how many
+    /// there are (at most `cap` are written).
+    pub fn write(self, tex: any, level: f64, out: any, cap: i64) -> i64 {
+        if tex.width < 2 || tex.height < 2 || tex.depth < 2 { return 0 }
+        let groups = [ceil_div(tex.width - 1, 4), ceil_div(tex.height - 1, 4), ceil_div(tex.depth - 1, 4)]
+        self.counter.write([0])
+        gfx.dispatch(self.write, groups: groups, bind: [gfx.buffer([level, cap as f64, 0.0, 0.0]), tex, self.table, self.counter, out])
+        return (self.counter.read()[0].item() as i64).min(cap)
+    }
+}
+
+/// Marching cubes on the GPU: the triangles of 3D texture `tex` at `level`, as a gfx buffer
+/// and the number of triangles (vertex layout and units as `marching_cubes`).
+pub fn marching_cubes_gpu(tex: any, level: f64) -> (any, i64) {
+    let mc = MarchingCubes.new()
+    let n = mc.triangles(tex, level)
+    let out = gfx.buffer(tensor.zeros([n.max(1) * 18]))
+    return (out, mc.write(tex, level, out, n))
+}
+
+// ------------------------------------------------------------------ drawing
+
+const ISO_SHADER: str = r"""
+struct U { view_proj: mat4x4f, model: mat4x4f, color: vec4f, light: vec4f, nmat: mat4x4f, eye: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+struct V { @builtin(position) pos: vec4f, @location(0) n: vec3f, @location(1) w: vec3f }
+@vertex fn vs(@location(0) p: vec3f, @location(1) n: vec3f) -> V {
+    var v: V;
+    let w = u.model * vec4f(p, 1.0);
+    v.pos = u.view_proj * w;
+    v.n = (u.nmat * vec4f(n, 0.0)).xyz;
+    v.w = w.xyz;
+    return v;
+}
+@fragment fn fs(v: V, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    // lit on both sides (a surface cut open by the grid's edge shows its inside)
+    let n = normalize(v.n) * select(-1.0, 1.0, front);
+    let l = normalize(u.light.xyz);
+    let d = max(dot(n, l), 0.0);
+    let h = normalize(l + normalize(u.eye.xyz - v.w));
+    let s = pow(max(dot(n, h), 0.0), 32.0) * 0.25 * u.light.w;
+    return vec4f(u.color.rgb * (0.25 + 0.75 * d) + vec3f(s), u.color.a);
+}
+"""
+
+/// From grid units (x along W, first point at 0) to the unit box around the origin, where the
+/// volume's texture puts the same points.
+pub fn grid_to_box(w: i64, h: i64, d: i64) -> f64[] {
+    let fw = w as f64
+    let fh = h as f64
+    let fd = d as f64
+    return mul(translate(0.5 / fw - 0.5, 0.5 / fh - 0.5, 0.5 / fd - 0.5), scale3(1.0 / fw, 1.0 / fh, 1.0 / fd))
+}
+
+/// A lit isosurface of a 3D grid, placed in a box like a `Volume` (the same `at`, `size`,
+/// `turn`, `z_up` or `model` put it exactly on the volume's values).
+pub struct Iso {
+    pipe: any,
+    uniforms: any,
+    vertices: any,
+    count: i64,
+    triangles: i64,
+    capacity: i64,
+    level: f64,
+    gpu: bool,
+    texture: any,
+    data: any,
+    has_texture: bool,
+    has_data: bool,
+    dims: i64[],
+    box: f64[],
+    model: f64[],
+    color: f64[],
+    light: f64[] = [0.4, 1.0, 0.6],
+    shine: f64 = 1.0,
+    mc: any = None,
+    fov: f64 = 0.9,
+    reversed: bool = false,
+}
+
+impl Iso {
+    /// The surface where `data` (a 3D texture, or a tensor [D, H, W]) crosses `level`, drawn
+    /// on `surface` in `color`. `gpu: true` makes it by compute passes on the GPU, `false` on
+    /// the CPU (a texture is then read back first).
+    pub fn new(surface: any, data: any, level: f64, color: f64[] = [0.85, 0.2, 0.2], gpu: bool = true, at: f64[] = [0.0, 0.0, 0.0], size: any = 1.0, turn: f64[] = identity(), z_up: bool = false, model: f64[] = [], shine: f64 = 1.0) -> Iso {
+        let tensor_in = type_of(data).starts_with("tensor")
+        let dims: i64[] = if tensor_in { [data.shape[2], data.shape[1], data.shape[0]] } else { [data.width, data.height, data.depth] }
+        let bm = if model.len() == 16 { model } else { box_model(at, size, z_up, turn) }
+        let pipe = surface.pipeline(gfx.shader(ISO_SHADER), buffers: [["f32x3", "f32x3"]], depth: true)
+        var it = Iso {
+            pipe: pipe, uniforms: gfx.buffer([0.0; 60]), vertices: gfx.buffer([0.0; 18]), count: 0, triangles: 0, capacity: 0,
+            level: level, gpu: gpu, texture: if tensor_in { None } else { data }, data: if tensor_in { data } else { None },
+            has_texture: !tensor_in, has_data: tensor_in,
+            dims: dims, box: bm, model: mul(bm, grid_to_box(dims[0], dims[1], dims[2])), color: color, shine: shine,
+            reversed: surface.depth_mode == "reversed",
+        }
+        it.rebuild()
+        return it
+    }
+
+    /// Make the triangles again (after the values changed, or with `set_level`).
+    pub fn rebuild(mut self) {
+        if self.gpu {
+            if !self.has_texture {
+                self.texture = gfx.texture3d(self.data.to(f32), format: "r32f")
+                self.has_texture = true
+            }
+            if self.mc == None { self.mc = MarchingCubes.new() }
+            let n = self.mc.triangles(self.texture, self.level)
+            if n > self.capacity {
+                // room for half as many again, so that small changes need no new buffer
+                self.capacity = n + n / 2
+                self.vertices = gfx.buffer(tensor.zeros([self.capacity * 18]))
+            }
+            self.triangles = if n > 0 { self.mc.write(self.texture, self.level, self.vertices, self.capacity) } else { 0 }
+        } else {
+            if !self.has_data {
+                let r = self.texture.read()
+                self.data = r.narrow(3, 0, 1).reshape([r.shape[0], r.shape[1], r.shape[2]])
+                self.has_data = true
+            }
+            let m = marching_cubes(self.data, self.level)
+            self.triangles = m.shape[0] / 3
+            if self.triangles > 0 { self.vertices = gfx.buffer(m) }
+        }
+        self.count = self.triangles * 3
+    }
+
+    /// Another level (the 40 dBZ shell instead of 50): the triangles are made again.
+    pub fn set_level(mut self, level: f64) {
+        self.level = level
+        self.rebuild()
+    }
+
+    /// Move it (a box model matrix, as `box_model` makes and `Volume.place` takes).
+    pub fn place(mut self, box: f64[]) {
+        self.box = box
+        self.model = mul(box, grid_to_box(self.dims[0], self.dims[1], self.dims[2]))
+    }
+
+    /// The triangles as `marching_cubes` gives them (`[3T, 6]`, grid units), read back.
+    pub fn mesh(self) -> tensor {
+        if self.count == 0 { return tensor.zeros([0, 6]) }
+        return self.vertices.read().narrow(0, 0, self.count * 6).reshape([self.count, 6])
+    }
+
+    /// Draw in frame `f` seen through `view` (`fov` as the scene's, 0.9 by default).
+    pub fn draw(self, f: any, view: f64[], aspect: f64 = 1.0, fov: f64 = 0.0) {
+        let vp = mul(tiled(f, projection_of(self.reversed, if fov > 0.0 { fov } else { self.fov }, aspect)), view)
+        let l = normalize(self.light)
+        let e = eye_of(view)
+        let c = self.color
+        self.uniforms.write(vp + self.model + [c[0], c[1], c[2], 1.0] + [l[0], l[1], l[2], self.shine] + normal_matrix(self.model) + [e[0], e[1], e[2], 0.0])
+        if self.count > 0 {
+            f.draw(self.pipe, vertices: [self.vertices], count: self.count, bind: [self.uniforms])
+        }
+    }
+}

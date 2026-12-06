@@ -1,0 +1,275 @@
+//! Vector map data on the globe and on flat maps (STATUS item 54): GeoJSON features and Mapbox
+//! vector tile layers (both read by the geo package) drawn as filled polygons (cut into
+//! triangles by earcut), lines and points, styled by their properties.
+//!
+//!     use geo.geojson.{parse}
+//!     use scene3d.vector.{VectorLayer, rules}
+//!     var borders = VectorLayer.new(surface)
+//!     let style = rules([
+//!         { where: { kind: "warning" }, fill: [1.0, 0.2, 0.1, 0.35], stroke: [1.0, 0.2, 0.1, 1.0], width: 3.0 },
+//!         { layer: "water", fill: [0.2, 0.4, 0.9, 1.0] },
+//!         { stroke: [1.0, 1.0, 1.0, 1.0] },            // everything else
+//!     ])
+//!     borders.add(parse(text)?, globe, style)
+//!     ...  borders.draw(f, cam, globe)               // after globe.draw, same frame
+//!
+//! A style is a function `(feature, layer name) -> Style` or the rules made by `rules`. The
+//! heavy work is done in Rust by `gfx.vector_mesh` (crates/zyth-interp/src/gfx_vector.rs):
+//! polygons are cut into triangles (earcut), features crossing the antimeridian are split
+//! there, triangles and lines are cut along a grid of `step` degrees so they follow the globe's
+//! curve, and over terrain (`drape`) also along the elevation data's own grid, so they follow
+//! the ground between their vertices. Everything is lifted a little above the ground (more far
+//! from the camera, where depth is coarser, and by how far a straight edge of its size dips
+//! below the curve) so it is not hidden in it. Lines are scene3d.lines' wide lines (`width`
+//! pixels, miter joins, anti-aliased). Features are taken in degrees ([lon, lat]).
+use zyth.gfx
+use geo.{sub3}
+use geo.geojson.{Feature}
+use geo.mvt.{Layer}
+use scene3d.globe.{Globe, Camera, tile_of}
+use scene3d.lines.{LINE_CORE}
+
+/// How a feature is drawn: colours as [r, g, b, a] (None: not drawn that way), the width of
+/// its lines in pixels, the radius of a point's disc in metres (0: one pixel), and how high
+/// above the ground (metres).
+pub struct Style {
+    fill: ?f64[] = None,
+    stroke: ?f64[] = None,
+    point: ?f64[] = None,
+    radius: f64 = 0.0,
+    lift: f64 = 2.0,
+    width: f64 = 2.0,
+}
+
+/// A style from rules tried in order: a rule is a map with optional `layer` (the vector tile
+/// layer's name), `where` (properties that must be equal), `has` (a property that must be
+/// there), and what to draw (`fill`, `stroke`, `point`, `radius`, `lift`, `width`). The first
+/// rule that matches styles the feature; none: it is not drawn.
+pub fn rules(list: any[]) -> any {
+    return |f: Feature, layer: str| -> Style {
+        for r in list {
+            if r.contains("layer") && r["layer"] != layer { continue }
+            if r.contains("has") && !f.properties.contains(r["has"]) { continue }
+            var ok = true
+            if r.contains("where") {
+                for (k, v) in r["where"].items() {
+                    if (f.properties.get(k) ?? None) != v { ok = false }
+                }
+            }
+            if !ok { continue }
+            return Style { fill: r.get("fill"), stroke: r.get("stroke"), point: r.get("point"), radius: r.get("radius") ?? 0.0, lift: r.get("lift") ?? 2.0, width: r.get("width") ?? 2.0 }
+        }
+        return Style {}
+    }
+}
+
+const VECTOR_SHADER: str = r"""
+struct U { vp: mat4x4f, rg: vec4f, rf: vec4f, pu: vec4f, k: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
+@vertex fn vs(@location(0) g: vec3f, @location(1) f: vec3f, @location(2) up: vec4f, @location(3) c: vec4f) -> V {
+    let t = u.rg.w;
+    var w = mix(u.rg.xyz + g, u.rf.xyz + f, t);
+    let d = length(w);
+    // lifted by what depth can tell apart at this distance, one step more per rank (up.w:
+    // 0 fills, 1 lines, 2 points and discs, plus 3 per layer order) so later ranks draw over
+    // earlier ones, and over terrain by how much the tiles as drawn rise above their heights
+    // per metre away (u.k.x)
+    w = w + normalize(mix(up.xyz, u.pu.xyz, t)) * (u.pu.w * d * d * (1.0 + 0.25 * (up.w + u.k.y)) + u.k.x * d);
+    var v: V;
+    v.pos = u.vp * vec4f(w, 1.0);
+    v.c = c;
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return v.c; }
+"""
+
+/// Wide lines on the globe: scene3d.lines' `wide_line` on points placed as the fills are.
+const VECTOR_LINE_SHADER: str = r"""
+struct U { vp: mat4x4f, rg: vec4f, rf: vec4f, pu: vec4f, k: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+""" + LINE_CORE + r"""
+// a line is widened on the screen, so the ground beside it (nearer the camera on a slope or
+// on the curve of the globe) would hide part of its width: it is also lifted by twice its half
+// width in metres at its distance (u.rf.w: metres per pixel per metre away), which keeps it
+// whole on ground tilted up to about 60 degrees from the view
+fn place(g: vec3f, f: vec3f, up: vec4f, half: f32) -> vec4f {
+    let t = u.rg.w;
+    var w = mix(u.rg.xyz + g, u.rf.xyz + f, t);
+    let d = length(w);
+    w = w + normalize(mix(up.xyz, u.pu.xyz, t)) * (u.pu.w * d * d * (1.0 + 0.25 * (up.w + u.k.y)) + u.k.x * d + 2.0 * (half + 1.0) * u.rf.w * d);
+    return u.vp * vec4f(w, 1.0);
+}
+@vertex fn vs(@builtin(vertex_index) vi: u32, @location(0) g0: vec3f, @location(1) g1: vec3f,
+              @location(2) gp: vec3f, @location(3) gn: vec3f, @location(4) f0: vec3f, @location(5) f1: vec3f,
+              @location(6) fp: vec3f, @location(7) fq: vec3f, @location(8) up: vec4f, @location(9) color: vec4f,
+              @location(10) prm: vec4f) -> LineV {
+    let h = prm.x * 0.5;
+    return wide_line(vi, place(g0, f0, up, h), place(g1, f1, up, h), place(gp, fp, up, h), place(gn, fq, up, h), color, prm, u.k.zw, true);
+}
+@fragment fn fs(v: LineV) -> @location(0) vec4f {
+    let c = wide_line_color(v, true);
+    if (c.a < 0.0) { discard; }
+    return c;
+}
+"""
+
+/// A batch of vertices (or line segments) drawn in one call, kept relative to its centre.
+struct Chunk {
+    vertices: any,
+    uniforms: any,
+    kind: str,
+    cg: f64[],
+    cf: f64[],
+    count: i64,
+}
+
+/// Lines, fills and points from vector data, drawn over a `Globe`.
+pub struct VectorLayer {
+    fill_pipe: any,
+    line_pipe: any,
+    point_pipe: any,
+    chunks: Chunk[] = [],
+    /// the grid, in degrees, that fills and lines are cut along so they follow the curve (set
+    /// before `add`; smaller for close views, since everything is lifted by how far a cell's
+    /// diagonal dips below the curve; layers drawn over each other should use the same grid)
+    step: f64 = 0.5,
+    /// lift per metre of distance squared, times the near plane (what depth can tell apart;
+    /// measured: 4e-7 left gaps in fills over large flat tiles, 4e-6 none)
+    depth_lift: f64 = 4e-6,
+    /// layers with a higher order draw over those with a lower one (fills over lines and
+    /// points of a lower order too)
+    order: i64 = 0,
+    /// over terrain, cut along the elevation data's grid too, so fills and lines follow the
+    /// ground between their vertices (at most `drape_cells` data cells per feature; beyond
+    /// that a coarser zoom's grid is used)
+    drape: bool = true,
+    drape_cells: i64 = 200000,
+    /// over terrain, also lift by how far the globe's tiles, as drawn now, rise above the
+    /// heights they were made from (coarse tiles far away are flatter than the data; see
+    /// `Globe.rise_per_metre`)
+    follow_tiles: bool = true,
+    // being collected for `finish`
+    items: any[] = [],
+    features: i64 = 0,
+    triangles: i64 = 0,
+    segments: i64 = 0,
+}
+
+impl VectorLayer {
+    pub fn new(surface: any) -> VectorLayer {
+        let attrs = [["f32x3", "f32x3", "f32x4", "f32x4"]]
+        let sh = gfx.shader(VECTOR_SHADER)
+        let line_attrs = ["f32x3", "f32x3", "f32x3", "f32x3", "f32x3", "f32x3", "f32x3", "f32x3", "f32x4", "f32x4", "f32x4"]
+        return VectorLayer {
+            fill_pipe: surface.pipeline(sh, buffers: attrs, depth: true, blend: "alpha", cull: "none"),
+            line_pipe: surface.pipeline(gfx.shader(VECTOR_LINE_SHADER), topology: "triangle_strip", blend: "alpha", depth: true, buffers: [{attrs: line_attrs, instance: true}]),
+            point_pipe: surface.pipeline(sh, buffers: attrs, depth: true, blend: "alpha", topology: "points"),
+        }
+    }
+
+    fn add_feature(mut self, f: Feature, s: Style) {
+        if let Some(col) = s.fill {
+            for poly in f.polygons {
+                self.items.push({ "kind": "fill", "rings": poly, "color": col, "lift": s.lift })
+            }
+        }
+        if let Some(col) = s.stroke {
+            for l in f.lines {
+                self.items.push({ "kind": "line", "points": l, "color": col, "lift": s.lift, "width": s.width })
+            }
+            for poly in f.polygons {
+                for r in poly { self.items.push({ "kind": "line", "points": r, "color": col, "lift": s.lift, "width": s.width }) }
+            }
+        }
+        if let Some(col) = s.point {
+            if s.radius <= 0.0 {
+                self.items.push({ "kind": "point", "points": f.points, "color": col, "lift": s.lift })
+            } else {
+                // a disc of `radius` metres: a 12-sided polygon around the point, drawn over fills
+                for p in f.points {
+                    let dlat = s.radius / 111320.0
+                    let dlon = dlat / max(cos(p[1] * PI / 180.0), 0.01)
+                    var ring: f64[][] = []
+                    for k in 0..12 {
+                        let a = 2.0 * PI * (k as f64) / 12.0
+                        ring.push([p[0] + dlon * cos(a), p[1] + dlat * sin(a)])
+                    }
+                    self.items.push({ "kind": "disc", "rings": [ring], "color": col, "lift": s.lift })
+                }
+            }
+        }
+        self.features += 1
+    }
+
+    /// Add features (in degrees) with a style; `layer` names their vector tile layer for the
+    /// rules. The GPU buffers are made at the end (or by `finish`).
+    pub fn add(mut self, fs: Feature[], globe: Globe, style: any, layer: str = "") {
+        for f in fs {
+            let s: Style = style(f, layer)
+            self.add_feature(f, s)
+        }
+        self.finish(globe)
+    }
+
+    /// Add the layers of a vector tile (already in degrees: `geo.mvt.to_lonlat`).
+    pub fn add_tile(mut self, layers: Layer[], globe: Globe, style: any) {
+        for l in layers {
+            for f in l.features {
+                let s: Style = style(f, l.name)
+                self.add_feature(f, s)
+            }
+        }
+        self.finish(globe)
+    }
+
+    /// Turn what was added into GPU buffers (chunks of at most 30,000 vertices or segments, each
+    /// relative to its own centre), with the globe's projection, flat-map frame and the
+    /// elevation tiles loaded now (add features after the terrain under them has loaded, or
+    /// add them again). On the globe a vertex is placed on its grid cell's surface (between
+    /// the cell's four corners on the ellipsoid), then raised along the up direction.
+    pub fn finish(mut self, globe: Globe) {
+        if self.items.len() == 0 { return }
+        let p = globe.projection
+        var terrain: any = None
+        if globe.terrain != None {
+            var tiles: any[] = []
+            for (k, h) in globe.heights.items() {
+                let t = tile_of(k)
+                tiles.push([t.z, t.x, t.y, h.w, h.h, h.v])
+            }
+            terrain = { "max_zoom": globe.terrain.unwrap().max_zoom, "exaggeration": globe.exaggeration, "tiles": tiles }
+        }
+        let job = {
+            "items": self.items, "step": self.step, "drape": self.drape, "drape_cells": self.drape_cells, "terrain": terrain,
+            "projection": { "kind": p.kind, "a": p.a, "e": p.e, "lon0": p.lon0, "lat0": p.lat0, "north": p.north, "n": p.n, "big_f": p.big_f, "rho0": p.rho0, "k": p.k, "lat_ts": p.lat_ts },
+            "frame": { "o": globe.frame_o, "e": globe.frame_e, "n": globe.frame_n, "u": globe.frame_u, "xy": globe.frame_xy },
+        }
+        let r = gfx.vector_mesh(job)
+        for c in r["chunks"] {
+            self.chunks.push(Chunk { vertices: gfx.buffer(c["data"]), uniforms: gfx.buffer([0.0] * 32), kind: c["kind"], cg: c["cg"], cf: c["cf"], count: c["count"] })
+        }
+        self.triangles += r["triangles"]
+        self.segments += r["segments"]
+        self.items = []
+    }
+
+    /// Draw over the globe in frame `f` (after `globe.update` and `globe.draw` with `cam`).
+    pub fn draw(self, f: any, cam: Camera, globe: Globe) {
+        let u = globe.frame_u
+        let rise = if self.follow_tiles && globe.terrain != None { globe.rise_per_metre } else { 0.0 }
+        // metres per pixel, per metre away (for the wide lines' lift)
+        let mpp = 2.0 * tan(cam.fov / 2.0) / (f.height as f64)
+        for c in self.chunks {
+            let rg = sub3(c.cg, cam.eye)
+            let rf = sub3(c.cf, cam.eye)
+            c.uniforms.write(globe.vp + [rg[0], rg[1], rg[2], globe.morph, rf[0], rf[1], rf[2], mpp, u[0], u[1], u[2], self.depth_lift / globe.near, rise, 3.0 * (self.order as f64), f.width as f64, f.height as f64])
+            if c.kind == "line" {
+                f.draw(self.line_pipe, vertices: [c.vertices], count: 4, instances: c.count, bind: [c.uniforms])
+            } else {
+                let p = if c.kind == "fill" || c.kind == "disc" { self.fill_pipe } else { self.point_pipe }
+                f.draw(p, vertices: [c.vertices], bind: [c.uniforms])
+            }
+        }
+    }
+}

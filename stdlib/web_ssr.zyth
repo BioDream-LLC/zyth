@@ -1,0 +1,55 @@
+/// Pages of a `zyth.web.ui` site rendered by a Zyth server (module `zyth.web.ssr`): the first
+/// view arrives as HTML, then the page hydrates it (takes over the server's nodes, drawing
+/// nothing again). The site is the folder `zyth build --target static` writes.
+///
+///     use zyth.net.{server}
+///     use zyth.web.ssr
+///
+///     let site = ssr.load("dist/site")
+///     server(port: 8080) { app ->
+///         app.get("/*path") { req -> site.respond(req) }
+///     }
+///
+/// Rendering runs the page's own code (`_zyth/ssr.js`) in the JavaScript engine npm packages
+/// use, with a small DOM of its own. Effects do not run there, resources stay `None` and the
+/// WebAssembly half of a mixed package is not called (the browser does all three once it has
+/// the page). Every page shows the site's component at the path asked for (`route()` is that
+/// path), with the props given to the build (`--props`) unless `props:` says otherwise.
+/// This declares what the checker knows; the functions are built into `zyth`.
+
+/// A site folder loaded for rendering.
+pub struct Site {
+    /// the folder
+    dir: str,
+    /// the component every page shows
+    entry: str,
+    /// "history" or "hash" (with hash routing every page is drawn at "/")
+    router: str,
+    /// the paths the build wrote as files
+    routes: str[],
+
+    /// The HTML of the component's first view at `path` (only the app, as `renderToString`
+    /// gives it). `props`: a map or record of the component's props.
+    fn render(self, path: str = "/", props: any = None) -> str {
+        return ""
+    }
+
+    /// The whole page for `path`: the site's shell page with the app's HTML, its props and
+    /// the script that hydrates it.
+    fn page(self, path: str = "/", props: any = None) -> str {
+        return ""
+    }
+
+    /// The answer to a request: a file of `_zyth/` (the page's code, the WebAssembly runtime),
+    /// or the page for its path (an error while rendering is a 500 with the reason).
+    fn respond(self, req: any, props: any = None) -> any {
+        return None
+    }
+}
+
+/// Load a folder written by `zyth build --target static` (E0198 when it is not one, or its code
+/// does not load). `engines`: how many pages are rendered at once, each in a JavaScript engine
+/// of its own (default: one per core, at most 4).
+pub fn load(dir: str, engines: ?i64 = None) -> Site {
+    return Site { dir: dir, entry: "", router: "history", routes: [] }
+}

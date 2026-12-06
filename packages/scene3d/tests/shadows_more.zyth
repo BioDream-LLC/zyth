@@ -1,0 +1,122 @@
+// Shadows (item 50's gaps, closed by gap-look): alpha-masked casters cut holes in their
+// shadows, cascades are blended at their borders, and a planet's own shadow (the night side,
+// with a penumbra as wide as the sun) falls on what the renderer draws.
+use zyth.gfx
+use scene3d.{plane, cube, sphere, mul, translate, scale}
+use scene3d.mat.{project}
+use scene3d.pbr.{Renderer, Camera, Environment, Material, material, geometry, geometry_of}
+
+let W = 128
+let s = gfx.surface(width: W, height: W, format: "rgba16f")
+let black = Environment.uniform([0.0, 0.0, 0.0])
+fn at(px: any, vp: f64[], p: f64[], w: f64) -> f64 {
+    let (xy, _, _) = project(vp, p, w, w)
+    return px[xy[1] as i64, xy[0] as i64, 0].item() as f64
+}
+
+// 1. a 1 x 1 card floating at height 1, its left half (x < 0) cut away by its texture's
+// alpha (MASK, cut-off 0.5); the sun 45 degrees up in the east puts its shadow 1 unit west
+let card = geometry([-0.5, 0.0, 0.5, 0.5, 0.0, 0.5, 0.5, 0.0, -0.5, -0.5, 0.0, -0.5], [0, 1, 2, 0, 2, 3], normals: [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0], uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+let halves = gfx.texture(tensor.from([[[1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]]]))
+fn masked_scene(cut: bool) -> any {
+    var r = Renderer.new(s, cascades: 2, shadow_size: 1024, shadow_distance: 20.0)
+    r.sun([1.0, 1.0, 0.0], intensity: 3.0)
+    r.environment(Environment.uniform([0.0, 0.0, 0.0]))
+    r.add(geometry_of(plane()), material(base_color: [0.5, 0.5, 0.5, 1.0], roughness: 1.0), model: scale(40.0))
+    var m = Material { base_color: [1.0, 1.0, 1.0, 1.0], metallic: 0.0, alpha_mode: if cut { "MASK" } else { "OPAQUE" }, double_sided: true, base_texture: halves, sampler: gfx.sampler(filter: "nearest", wrap: "clamp") }
+    r.add(card, m, model: translate(0.0, 1.0, 0.0))
+    return r
+}
+let top = Camera { eye: [-1.0, 8.0, 0.001], target: [-1.0, 0.0, 0.0], fov: 0.5, near: 0.5, far: 50.0 }
+let vp = top.view_proj()
+var rm = masked_scene(true)
+rm.prepare(top)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rm.draw(f) }
+let mpx = s.read()
+let lit_ground = at(mpx, vp, [-3.0, 0.0, 2.0], 128.0)
+let under_cut = at(mpx, vp, [-1.25, 0.0, 0.0], 128.0)
+let under_solid = at(mpx, vp, [-0.75, 0.0, 0.0], 128.0)
+var rs = masked_scene(false)
+rs.prepare(top)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rs.draw(f) }
+let spx = s.read()
+print("alpha-masked card: ground behind its cut-away half lit {abs(under_cut - lit_ground) < lit_ground * 0.02}, behind its solid half in shadow {under_solid < lit_ground * 0.05}; as an opaque card both in shadow {at(spx, vp, [-1.25, 0.0, 0.0], 128.0) < lit_ground * 0.05}")
+// (the masked card's own visible pixels: only its solid half is drawn)
+print("the card drawn: solid half seen {at(mpx, vp, [0.25, 1.0, 0.0], 128.0) > lit_ground}, cut half shows the ground {abs(at(mpx, vp, [-0.25, 1.0, 0.0], 128.0) - lit_ground) < lit_ground * 0.3}")
+
+// 2. cascade borders: a wall's shadow edge runs along the view across the border between
+// cascades 0 and 1 (256 x 256 maps, so their texels differ a lot: about 0.02 and 0.09 units),
+// sampled 0.05 inside the shadow's edge, where the far cascade's wider penumbra lets in light
+// and the near one's does not. Without blending the value jumps at the border; blended over
+// the last 20% of the near slice it changes over several samples.
+fn border_profile(blend: f64) -> f64[] {
+    var r = Renderer.new(s, cascades: 2, shadow_size: 256, shadow_distance: 24.0)
+    r.cascade_blend = blend
+    r.sun([1.0, 1.0, 0.0], intensity: 3.0)
+    r.environment(Environment.uniform([0.0, 0.0, 0.0]))
+    r.add(geometry_of(plane()), material(base_color: [0.5, 0.5, 0.5, 1.0], roughness: 1.0), model: scale(80.0))
+    // a wall 1 high, 60 long along z, its east face at x = 0.5: the shadow's edge at x = -0.5
+    r.add(geometry_of(cube()), material(), model: mul(translate(0.0, 0.5, -20.0), scale3(1.0, 1.0, 60.0)))
+    let cam = Camera { eye: [-0.8, 1.2, 4.0], target: [-0.8, 0.0, -6.0], fov: 0.8, near: 0.1, far: 100.0 }
+    r.prepare(cam)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+    let px = s.read()
+    let vpc = cam.view_proj()
+    let lit = at(px, vpc, [-3.0, 0.0, -2.0], 128.0)
+    var out: f64[] = []
+    for k in 0..40 {
+        let z = 1.0 - 0.25 * (k as f64)
+        out.push(at(px, vpc, [-1.45, 0.0, z], 128.0) / lit)
+    }
+    return out
+}
+fn scale3(x: f64, y: f64, z: f64) -> f64[] = [x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0]
+fn largest_step(xs: f64[]) -> f64 {
+    var w = 0.0
+    for i in 1..xs.len() { w = max(w, abs(xs[i] - xs[i - 1])) }
+    return w
+}
+fn spread(xs: f64[]) -> f64 {
+    var lo = 1e9
+    var hi = -1e9
+    for x in xs {
+        lo = min(lo, x)
+        hi = max(hi, x)
+    }
+    return hi - lo
+}
+let hard = border_profile(0.0)
+let soft = border_profile(0.2)
+// (llvmpipe: a change of 0.58 of the lit value across the border; SwiftShader 0.56. The largest
+// step between samples was 0.88 of it unblended and 0.3 blended on llvmpipe, 0.99 and 0.31 on
+// the RTX 5080 through GL, so only the comparison is printed)
+print("~ largest step between samples {round(largest_step(hard) / spread(hard), 2)} of the change unblended, {round(largest_step(soft) / spread(soft), 2)} blended")
+print("cascade border: the two cascades differ there by more than 0.3 of the lit value {spread(hard) > 0.3}; the largest step between samples is smaller blended (under 0.6 of unblended): {largest_step(soft) / spread(soft) < 0.6 * largest_step(hard) / spread(hard)}")
+
+// 3. a planet's shadow: a planet of radius 10 at the origin, the sun along +x (sun_angle, the
+// sun's angular radius, 0.00465 rad); three balls 12 from the centre: on the day side's limb,
+// behind the planet, and grazing its edge (half the sun's disc hidden)
+var pr = Renderer.new(s, cascades: 0)
+pr.sun([1.0, 0.0, 0.0], intensity: 3.0)
+pr.environment(black)
+pr.planet([0.0, 0.0, 0.0], 10.0)
+let ball = geometry_of(sphere(rings: 24, segments: 32))
+for p in [[0.0, 0.0, 12.0], [-12.0, 0.0, 0.0], [-12.0, 0.0, 10.0]] {
+    pr.add(ball, material(base_color: [1.0, 1.0, 1.0, 1.0], roughness: 1.0), model: mul(translate(p[0], p[1], p[2]), scale(0.02)))
+}
+// (each ball seen from the sun's side, so its middle faces the sun)
+var lights: f64[] = []
+for p in [[0.0, 0.0, 12.0], [-12.0, 0.0, 0.0], [-12.0, 0.0, 10.0]] {
+    let c = Camera { eye: [p[0] + 0.2, p[1], p[2]], target: p, fov: 0.2, near: 0.01, far: 1.0 }
+    pr.prepare(c)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> pr.draw(f) }
+    lights.push(s.read()[64, 64, 0].item() as f64)
+}
+// (on the edge: 0.54 of the day side's light on llvmpipe, 0.50 in SwiftShader)
+print("planet's shadow: day side lit {lights[0] > 0.5}, night side {round(lights[1] / lights[0], 3)} of it, on the edge about half (0.4 to 0.6): {abs(lights[2] / lights[0] - 0.5) < 0.1}")
+// the same balls without the planet are all lit alike
+pr.planet([0.0, 0.0, 0.0], 0.0)
+let c2 = Camera { eye: [-11.8, 0.0, 0.0], target: [-12.0, 0.0, 0.0], fov: 0.2, near: 0.01, far: 1.0 }
+pr.prepare(c2)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> pr.draw(f) }
+print("without the planet the night ball is lit as the day one: {abs(s.read()[64, 64, 0].item() as f64 - lights[0]) < lights[0] * 0.02}")

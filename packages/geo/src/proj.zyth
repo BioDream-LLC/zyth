@@ -1,0 +1,177 @@
+//! Map projections: Web Mercator (EPSG:3857, the projection of web map tiles), Mercator on the
+//! ellipsoid (EPSG methods 9804/9805, as GRIB grid 3.10 uses it), plate carrée
+//! (equirectangular, EPSG:4087 style), Lambert conformal conic with one or two standard
+//! parallels (weather charts; EPSG methods 9801/9802) and polar stereographic (EPSG methods
+//! 9810/9829, e.g. EPSG:3413 and 3031). Coordinates are metres east (`x`) and north (`y`) of
+//! the projection's origin. Formulas from IOGP Guidance Note 7-2; checked against PROJ 9.8.
+//!
+//!     use geo.proj.{lambert_conformal}
+//!     let p = lambert_conformal(lat1: 33.0, lat2: 45.0, lat0: 39.0, lon0: -96.0)
+//!     let xy = p.forward(40.0, -100.0)          // [x, y] metres
+//!     let ll = p.inverse(xy[0], xy[1])          // [lat, lon] degrees
+use geo.{Ellipsoid, WGS84, radians, degrees, wrap_lon, ecc2}
+
+/// Web Mercator's limit of latitude, where the square map ends (atan(sinh(pi))).
+pub const MERCATOR_MAX_LAT: f64 = 85.0511287798066
+
+/// A projection. Make one with `web_mercator()`, `plate_carree()`, `lambert_conformal(...)` or
+/// `polar_stereographic(...)`; `kind` names it.
+pub struct Projection {
+    kind: str,
+    a: f64 = 6378137.0,
+    e: f64 = 0.0,
+    lon0: f64 = 0.0,
+    lat0: f64 = 0.0,
+    north: bool = true,
+    // Lambert: cone constant n, F and the radius at the origin; stereographic: the scale factor
+    // of rho (a m_c / t_c or 2 a k0 / sqrt(...))
+    n: f64 = 0.0,
+    big_f: f64 = 0.0,
+    rho0: f64 = 0.0,
+    k: f64 = 0.0,
+    lat_ts: f64 = 0.0,
+}
+
+/// Web Mercator on the sphere of radius 6378137 m (EPSG:3857).
+pub fn web_mercator() -> Projection = Projection { kind: "web_mercator" }
+
+/// Plate carrée (equirectangular): x = a (lon - lon0), y = a lat, both in radians times a, with
+/// true scale along the parallel `lat_ts`.
+pub fn plate_carree(lon0: f64 = 0.0, lat_ts: f64 = 0.0, e: Ellipsoid = WGS84) -> Projection = Projection { kind: "plate_carree", a: e.a, lon0: lon0, lat_ts: lat_ts }
+
+fn tfn(phi: f64, e: f64) -> f64 {
+    let s = e * sin(phi)
+    return tan(PI / 4.0 - phi / 2.0) / ((1.0 - s) / (1.0 + s)) ** (e / 2.0)
+}
+
+fn mfn(phi: f64, e: f64) -> f64 = cos(phi) / sqrt(1.0 - e * e * sin(phi) * sin(phi))
+
+/// The latitude (radians) whose `tfn` is `t` (iterated to 1e-15).
+fn phi_of_t(t: f64, e: f64) -> f64 {
+    var phi = PI / 2.0 - 2.0 * atan(t)
+    for _ in 0..30 {
+        let s = e * sin(phi)
+        let next = PI / 2.0 - 2.0 * atan(t * ((1.0 - s) / (1.0 + s)) ** (e / 2.0))
+        if abs(next - phi) < 1e-15 {
+            return next
+        }
+        phi = next
+    }
+    return phi
+}
+
+/// Mercator on the ellipsoid (EPSG methods 9804/9805), true to scale along the parallels
+/// `lat_ts` north and south (`e: Ellipsoid { a: r, f: 0.0 }` for a sphere of radius r).
+pub fn mercator(lat_ts: f64 = 0.0, lon0: f64 = 0.0, e: Ellipsoid = WGS84) -> Projection {
+    let ec = sqrt(ecc2(e))
+    return Projection { kind: "mercator", a: e.a, e: ec, lon0: lon0, lat_ts: lat_ts, k: mfn(radians(lat_ts), ec) }
+}
+
+/// Lambert conformal conic on the ellipsoid, with standard parallels `lat1` and `lat2` (the
+/// same twice for the one-parallel form), origin at (lat0, lon0).
+pub fn lambert_conformal(lat1: f64, lat2: f64, lat0: f64, lon0: f64, e: Ellipsoid = WGS84) -> Projection {
+    let ec = sqrt(ecc2(e))
+    let p1 = radians(lat1)
+    let p2 = radians(lat2)
+    let m1 = mfn(p1, ec)
+    let m2 = mfn(p2, ec)
+    let t1 = tfn(p1, ec)
+    let t2 = tfn(p2, ec)
+    let n = if abs(lat1 - lat2) < 1e-12 { sin(p1) } else { (log(m1) - log(m2)) / (log(t1) - log(t2)) }
+    let big_f = m1 / (n * t1 ** n)
+    let rho0 = e.a * big_f * tfn(radians(lat0), ec) ** n
+    return Projection { kind: "lambert_conformal", a: e.a, e: ec, lon0: lon0, lat0: lat0, n: n, big_f: big_f, rho0: rho0 }
+}
+
+/// Polar stereographic on the ellipsoid, centred on the north (or south) pole, `lon0` pointing
+/// down the map (north) or up it (south). With `lat_ts` (EPSG 9829) the scale is true on that
+/// parallel; without it (EPSG 9810) the scale at the pole is `k0`.
+pub fn polar_stereographic(north: bool = true, lon0: f64 = 0.0, lat_ts: ?f64 = None, k0: f64 = 1.0, e: Ellipsoid = WGS84) -> Projection {
+    let ec = sqrt(ecc2(e))
+    let k = match lat_ts {
+        Some(ts) if abs(abs(ts) - 90.0) > 1e-12 => {
+            let pc = radians(abs(ts))
+            e.a * mfn(pc, ec) / tfn(pc, ec)
+        }
+        _ => 2.0 * e.a * k0 / sqrt((1.0 + ec) ** (1.0 + ec) * (1.0 - ec) ** (1.0 - ec)),
+    }
+    return Projection { kind: "polar_stereographic", a: e.a, e: ec, lon0: lon0, north: north, k: k, lat0: if north { 90.0 } else { -90.0 } }
+}
+
+impl Projection {
+    /// (lat, lon) in degrees to `[x, y]` in metres.
+    pub fn forward(self, lat: f64, lon: f64) -> f64[] {
+        let dl = radians(wrap_lon(lon - self.lon0))
+        if self.kind == "web_mercator" {
+            let phi = radians(lat.clamp(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT))
+            return [self.a * dl, self.a * log(tan(PI / 4.0 + phi / 2.0))]
+        }
+        if self.kind == "plate_carree" {
+            return [self.a * dl * cos(radians(self.lat_ts)), self.a * radians(lat)]
+        }
+        if self.kind == "mercator" {
+            let phi = radians(lat.clamp(-89.999999, 89.999999))
+            return [self.a * self.k * dl, -self.a * self.k * log(tfn(phi, self.e))]
+        }
+        if self.kind == "lambert_conformal" {
+            let phi = radians(lat.clamp(-89.999999, 89.999999))
+            let rho = self.a * self.big_f * tfn(phi, self.e) ** self.n
+            let th = self.n * dl
+            return [rho * sin(th), self.rho0 - rho * cos(th)]
+        }
+        // polar stereographic
+        if self.north {
+            let rho = self.k * tfn(radians(lat), self.e)
+            return [rho * sin(dl), -rho * cos(dl)]
+        }
+        let rho = self.k * tfn(radians(-lat), self.e)
+        return [rho * sin(dl), rho * cos(dl)]
+    }
+
+    /// `[x, y]` metres back to `[lat, lon]` degrees.
+    pub fn inverse(self, x: f64, y: f64) -> f64[] {
+        if self.kind == "web_mercator" {
+            return [degrees(2.0 * atan(exp(y / self.a)) - PI / 2.0), wrap_lon(self.lon0 + degrees(x / self.a))]
+        }
+        if self.kind == "plate_carree" {
+            return [degrees(y / self.a), wrap_lon(self.lon0 + degrees(x / (self.a * cos(radians(self.lat_ts)))))]
+        }
+        if self.kind == "mercator" {
+            return [degrees(phi_of_t(exp(-y / (self.a * self.k)), self.e)), wrap_lon(self.lon0 + degrees(x / (self.a * self.k)))]
+        }
+        if self.kind == "lambert_conformal" {
+            let s = if self.n < 0.0 { -1.0 } else { 1.0 }
+            let dy = self.rho0 - y
+            let rho = s * sqrt(x * x + dy * dy)
+            let th = atan2(s * x, s * dy)
+            if rho == 0.0 {
+                return [90.0 * s, self.lon0]
+            }
+            let t = (rho / (self.a * self.big_f)) ** (1.0 / self.n)
+            return [degrees(phi_of_t(t, self.e)), wrap_lon(self.lon0 + degrees(th / self.n))]
+        }
+        let rho = sqrt(x * x + y * y)
+        let t = rho / self.k
+        if self.north {
+            return [degrees(phi_of_t(t, self.e)), wrap_lon(self.lon0 + degrees(atan2(x, -y)))]
+        }
+        return [-degrees(phi_of_t(t, self.e)), wrap_lon(self.lon0 + degrees(atan2(x, y)))]
+    }
+
+    /// The PROJ string of this projection (for comparing with other tools).
+    pub fn proj_string(self) -> str {
+        if self.kind == "web_mercator" {
+            return "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +no_defs"
+        }
+        if self.kind == "plate_carree" {
+            return "+proj=eqc +lat_ts={self.lat_ts} +lon_0={self.lon0} +a={self.a} +b={self.a}"
+        }
+        if self.kind == "mercator" {
+            return "+proj=merc +lat_ts={self.lat_ts} +lon_0={self.lon0} +a={self.a} +e={self.e}"
+        }
+        if self.kind == "lambert_conformal" {
+            return "+proj=lcc +lat_0={self.lat0} +lon_0={self.lon0} (n {self.n})"
+        }
+        return "+proj=stere +lat_0={self.lat0} +lon_0={self.lon0}"
+    }
+}

@@ -1,0 +1,37 @@
+// A to-do list with zyth.tui. Type and press Enter to add; Tab moves to the list, where
+// Enter (or a double click) marks an item done, d deletes it; q or Ctrl-C quits.
+use zyth.tui
+
+fn update(s, m) {
+    var s = s
+    if m.id == "new" && m.kind == "change" {
+        s.draft = m.value
+    } else if m.id == "new" && m.kind == "submit" && m.value.trim() != "" {
+        s.todos.push({text: m.value.trim(), done: false})
+        s.draft = ""
+    } else if m.id == "todos" && m.kind == "select" {
+        s.at = m.index
+    } else if m.id == "todos" && m.kind == "submit" {
+        s.todos[m.index].done = !s.todos[m.index].done
+    } else if m.key == "d" && s.todos.len() > 0 {
+        s.todos.remove(s.at)
+        s.at = max(0, min(s.at, s.todos.len() - 1))
+    } else if m.key == "q" {
+        return tui.quit()
+    }
+    return s
+}
+
+fn view(s) {
+    let left = s.todos.filter(|t| !t.done).len()
+    let items = s.todos.map(|t| if t.done { tui.span("✓ {t.text}", "muted strike") } else { tui.span(t.text, "") })
+    return tui.column([
+        tui.input(id: "new", value: s.draft, placeholder: "What needs doing?", border: "rounded", title: "New"),
+        tui.list(items, id: "todos", selected: s.at, title: "To do"),
+        tui.status_bar(left: "{left} left", right: "{s.todos.len()} in all"),
+        tui.key_hints([("tab", "switch"), ("enter", "add / done"), ("d", "delete"), ("q", "quit")]),
+    ])
+}
+
+let last = tui.run(init: {draft: "", todos: [], at: 0}, update: update, view: view)
+print("{last.todos.len()} items, {last.todos.filter(|t| t.done).len()} done")

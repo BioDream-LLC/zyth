@@ -1,0 +1,53 @@
+// Pictures larger than the window (item 58): a scene drawn on a 192 x 144 surface at once and
+// the same scene drawn by a 64 x 48 surface in 3 x 3 tiles (`save_tiled`) into a PNG give the
+// same picture (scene3d applies each frame's tile to its projection).
+use zyth.gfx
+use zyth.fs
+use zyth.media
+use scene3d.{Scene, Orbit, cube, sphere, plane}
+
+fn scene_on(s: any) -> Scene {
+    var sc = Scene.new(s)
+    sc.add(cube(), color: [1.0, 0.55, 0.2], at: [0.0, 0.5, 0.0])
+    sc.add(sphere(), color: [0.3, 0.6, 1.0], at: [1.4, 0.5, 0.0], size: 0.8)
+    sc.add(plane(), color: [0.5, 0.5, 0.5], size: 6.0)
+    return sc
+}
+let view = Orbit.new(distance: 5.0).view()
+let big = gfx.surface(width: 192, height: 144)
+let a = scene_on(big)
+big.frame(clear: [0.05, 0.05, 0.08, 1.0]) { f -> a.draw(f, view, aspect: f.aspect) }
+let want = big.read()
+
+let small = gfx.surface(width: 64, height: 48)
+let b = scene_on(small)
+var seen: str[] = []
+let r = small.save_tiled("pass_tiled.png", width: 192, height: 144, clear: [0.05, 0.05, 0.08, 1.0]) { f ->
+    if let Some(t) = f.tile { seen.push("{t["x"]},{t["y"]}") }
+    b.draw(f, view, aspect: f.aspect)
+}
+print("tiles {r["tiles"]}, {r["width"]} x {r["height"]}, first {seen[0]}, last {seen[seen.len() - 1]}")
+let got = media.image("pass_tiled.png")
+print("png {got.width} x {got.height}")
+let g = got.tensor()
+// pixels that differ by more than 2 of 255 in a channel: only where a triangle's edge passes
+// through the pixel's centre may the two drawings round differently
+var off = 0
+var at: str[] = []
+for y in 0..144 {
+    for x in 0..192 {
+        var d = 0.0
+        for c in 0..3 {
+            d = max(d, abs(g[y, x, c].item() * 255.0 - (want[y, x, c].item() as f64)))
+        }
+        if d > 2.0 {
+            off += 1
+            at.push("{x},{y}")
+        }
+    }
+}
+print("pixels that differ: fewer than 0.1% of them {off < 28}")
+if fs.exists("PASS_TILED_DEBUG") { print(at) }
+let _ = fs.remove("pass_tiled.png")
+// outside save_tiled a frame has no tile
+big.frame { f -> print("tile outside save_tiled: {f.tile}") }

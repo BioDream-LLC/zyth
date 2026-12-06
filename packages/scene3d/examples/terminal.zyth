@@ -1,0 +1,45 @@
+// scene3d in the terminal: the demo's lit cube, sphere, floor and spiral of points, drawn on the
+// GPU and shown in the terminal (kitty graphics through shared memory where the terminal has
+// it, else Sixel, iTerm2 pictures or coloured characters). Drag to turn, wheel to zoom, q or
+// Esc to leave. `--protocol blocks` (or quadrants, sextants, braille, ascii, sixel, kitty)
+// picks the way; `--frames N` stops after N frames; `--fps N` asks for N frames a second (30).
+use zyth.gfx
+use scene3d.{Scene, Orbit, cube, sphere, plane, mul, translate, rotate_y}
+
+let a = args()
+var protocol = "auto"
+var frames = 1000000000
+var fps = 30.0
+var i = 0
+while i < a.len() {
+    if a[i] == "--protocol" && i + 1 < a.len() { protocol = a[i + 1]; i += 1 }
+    if a[i] == "--frames" && i + 1 < a.len() { frames = a[i + 1].to_int(); i += 1 }
+    if a[i] == "--fps" && i + 1 < a.len() { fps = a[i + 1].parse_float()?; i += 1 }
+    i += 1
+}
+let s = gfx.terminal(fps: fps, protocol: protocol)
+
+var scene = Scene.new(s)
+let c = scene.add(cube(), color: [1.0, 0.55, 0.2], at: [0.0, 0.5, 0.0])
+scene.add(sphere(), color: [0.3, 0.6, 1.0], at: [1.4, 0.5, 0.0], size: 0.8)
+scene.add(plane(), color: [0.5, 0.5, 0.5], at: [0.0, 0.0, 0.0], size: 6.0)
+
+let n = 2000
+let t = tensor.arange(n).to(f32) / (n as f32)
+let pos = tensor.stack([(t * 30.0).cos() * 2.2, t * 2.5, (t * 30.0).sin() * 2.2], axis: 1) on gpu
+let col = tensor.stack([t, tensor.ones(n) * 0.9, 1.0 - t], axis: 1) on gpu
+scene.points(pos, col)
+
+var orbit = Orbit.new(distance: 6.0)
+let t0 = clock()
+let drawn = s.run(frames: frames, clear: [0.05, 0.05, 0.08, 1.0]) { f ->
+    for e in f.events {
+        if e["kind"] == "key_down" && (e["key"] == "q" || e["key"] == "Escape") { f.stop() }
+    }
+    orbit.handle(f.events)
+    scene.place(c, mul(translate(0.0, 0.5, 0.0), rotate_y(f.time)))
+    scene.draw(f, orbit.view(), aspect: f.aspect)
+}
+let secs = clock() - t0
+let st = s.stats()
+print("{drawn} frames in {secs:.2} s ({drawn as f64 / secs:.1} a second), {st["protocol"]} {st["via"]}, {st["width"]} x {st["height"]} pixels, {st["bytes_total"] / drawn.max(1)} bytes and {st["encode_ms"]:.2} + {st["write_ms"]:.2} ms a frame")

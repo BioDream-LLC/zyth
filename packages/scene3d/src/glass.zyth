@@ -1,0 +1,411 @@
+//! See-through things in any order (STATUS item 48; gfx-pass): weighted blended
+//! order-independent transparency (McGuire and Bavoil, JCGT 2013). Stacked see-through layers
+//! (a storm volume's shells, clouds, coverage areas, glass) come out the same whatever order
+//! they are drawn in, without sorting.
+//!
+//! Each see-through surface adds its premultiplied color times a weight into one extra output
+//! (`rgba16f`, blend "sum") and its opacity into another (`r16f`, blend "coverage", which keeps
+//! 1 - (1 - a1)(1 - a2)...); a last pass divides the first by its weights and lays the result
+//! over the opaque picture with that coverage. The weight falls with distance, so nearer layers
+//! count more; it is exact for one layer and close for several (the order of overlapping
+//! layers of very different colors is only approximated: that is the method's trade).
+//!
+//!     use scene3d.glass.{Glass, GLASS_OUTPUTS}
+//!     let s = gfx.window(title: "storm", width: 800, height: 600, outputs: GLASS_OUTPUTS)
+//!     var glass = Glass.new(s)
+//!     glass.add(sphere(), color: [0.2, 0.6, 1.0, 0.4], at: [0.0, 0.0, 0.0])
+//!     s.run { f ->
+//!         scene.draw(f, view, aspect: f.aspect)          // the opaque things first
+//!         glass.draw(f, mul(perspective(...), view))       // then the see-through ones
+//!     }
+//!
+//! See-through points and lines (gap-vol) go into the same sums: `glass.points(positions,
+//! color:, size:)` and `glass.lines(points, color:, width:)`. To put see-through things in one
+//! exact order with ray-marched volumes, draw the Glass with scene3d.compose's `Composer`
+//! instead (`Glass.new(s, blended: false)` when it is drawn only that way).
+//!
+//! A surface with other extra outputs too (ids for picking, ...) lists the glass's two where
+//! it likes and says where: `Glass.new(s, first_output: 2)`. The opaque things must be drawn
+//! first in the same frame (their depth hides the glass behind them).
+
+use zyth.gfx
+use scene3d.{Mesh, mul, translate, scale, identity, normalize}
+use scene3d.lines.{LINE_CORE}
+
+/// The extra outputs a surface needs for `Glass` (`outputs: GLASS_OUTPUTS`).
+pub const GLASS_OUTPUTS: str[] = ["rgba16f", "r16f"]
+
+fn layer_shader(k: i64) -> str = r"""
+struct U { view_proj: mat4x4f, model: mat4x4f, color: vec4f, light: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+struct V { @builtin(position) pos: vec4f, @location(0) n: vec3f, @location(1) w: f32 }
+struct O { @location(""" + str(k) + r""") sum: vec4f, @location(""" + str(k + 1) + r""") cover: f32 }
+@vertex fn vs(@location(0) p: vec3f, @location(1) n: vec3f) -> V {
+    var v: V;
+    v.pos = u.view_proj * u.model * vec4f(p, 1.0);
+    v.n = (u.model * vec4f(n, 0.0)).xyz;
+    v.w = v.pos.w;
+    return v;
+}
+@fragment fn fs(v: V) -> O {
+    // lit from both sides (a see-through surface's back is seen too)
+    let d = abs(dot(normalize(v.n), normalize(u.light.xyz)));
+    let c = u.color.rgb * (0.4 + 0.6 * d);
+    let a = u.color.a;
+    // McGuire and Bavoil's weight (their equation 7), the distance in units of light.w
+    let z = v.w / u.light.w;
+    let w = a * clamp(10.0 / (1e-5 + pow(z / 5.0, 2.0) + pow(z / 200.0, 6.0)), 1e-2, 3e3);
+    var o: O;
+    o.sum = vec4f(c * a, a) * w;
+    o.cover = a;
+    return o;
+}
+"""
+
+const COMPOSITE: str = r"""
+@group(0) @binding(0) var sum: texture_2d<f32>;
+@group(0) @binding(1) var cover: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) q: vec4f) -> @location(0) vec4f {
+    let s = textureLoad(sum, vec2i(q.xy), 0);
+    let a = textureLoad(cover, vec2i(q.xy), 0).r;
+    return vec4f(s.rgb / max(s.a, 1e-5), a);
+}
+"""
+
+/// One see-through mesh.
+pub struct Pane {
+    vertices: any,
+    uniforms: any,
+    model: f64[],
+    color: f64[],
+}
+
+/// See-through meshes drawn in any order (see the module's text).
+pub struct Glass {
+    surface: any,
+    layer_pipe: any,
+    composite_pipe: any,
+    first: i64,
+    panes: Pane[] = [],
+    light: f64[] = [0.4, 1.0, 0.6],
+    /// the distance that counts as one unit in the weight (5 units: weight 1); 1 for scenes in
+    /// metres a few metres across, larger for bigger ones (1000 for kilometres of clouds)
+    unit: f64 = 1.0,
+    /// see-through points (x y z size r g b a each) and line segments (scene3d.lines' layout)
+    dots: f64[] = [],
+    segs: f64[] = [],
+    dot_buf: any = None,
+    seg_buf: any = None,
+    dirty: bool = false,
+    /// line joins: "miter" or "round"
+    joins: str = "miter",
+    dot_pipe: any = None,
+    line_pipe: any = None,
+    g_uniforms: any = None,
+}
+
+impl Glass {
+    /// Glass on `surface`, which has `GLASS_OUTPUTS` as its extra outputs `first_output` and
+    /// `first_output + 1`.
+    /// `blended: false` makes a Glass that only holds see-through things for scene3d.compose's
+    /// exact layers (the surface then needs no extra outputs, and `draw` is not used).
+    pub fn new(surface: any, first_output: i64 = 1, unit: f64 = 1.0, blended: bool = true) -> Glass {
+        if !blended {
+            return Glass { surface: surface, layer_pipe: None, composite_pipe: None, first: first_output, unit: unit }
+        }
+        let outs: str[] = surface.outputs
+        if outs.len() < first_output + 1 || outs[first_output - 1] != "rgba16f" || outs[first_output] != "r16f" {
+            panic("Glass needs the surface's outputs {first_output} and {first_output + 1} to be \"rgba16f\" and \"r16f\" (make it with `outputs: GLASS_OUTPUTS`), it has {outs}")
+        }
+        var blends: str[] = []
+        for i in 0..outs.len() + 1 {
+            blends.push(if i == first_output { "sum" } else if i == first_output + 1 { "coverage" } else { "off" })
+        }
+        let lp = surface.pipeline(gfx.shader(layer_shader(first_output)), buffers: [["f32x3", "f32x3"]], blend: blends, depth: "test")
+        let cp = surface.pipeline(gfx.shader(COMPOSITE), blend: ["alpha"], depth: false)
+        var blends2: str[] = blends
+        let dp = surface.pipeline(gfx.shader(kind_shader("dot", false, k: first_output)), buffers: kind_buffers("dot"), blend: blends2, depth: "test")
+        let ln = surface.pipeline(gfx.shader(kind_shader("line", false, k: first_output)), buffers: kind_buffers("line"), topology: "triangle_strip", blend: blends2, depth: "test")
+        return Glass { surface: surface, layer_pipe: lp, composite_pipe: cp, first: first_output, unit: unit, dot_pipe: dp, line_pipe: ln, g_uniforms: gfx.buffer([0.0; 28]) }
+    }
+
+    /// Add see-through points at `positions` (each [x, y, z]), round, `size` pixels across,
+    /// all in `color` (RGBA) or each in its own (`colors`, one RGBA each).
+    pub fn points(mut self, positions: f64[][], color: f64[] = [1.0, 1.0, 1.0, 0.5], colors: f64[][] = [], size: f64 = 8.0) {
+        for i in 0..positions.len() {
+            let p = positions[i]
+            let c = if colors.len() > 0 { colors[i] } else { color }
+            for x in [p[0], p[1], p[2], size, c[0], c[1], c[2], if c.len() > 3 { c[3] } else { 1.0 }] { self.dots.push(x) }
+        }
+        self.dirty = true
+    }
+
+    /// Add a see-through polyline through `points`, `width` pixels wide, in `color` (RGBA),
+    /// joined as `joins` says (as scene3d.lines' Lines).
+    pub fn lines(mut self, points: f64[][], color: f64[] = [1.0, 1.0, 1.0, 0.5], width: f64 = 2.0, closed: bool = false) {
+        self.segs = self.segs + line_segments(points, color, width, closed)
+        self.dirty = true
+    }
+
+    /// How many see-through points and line segments there are.
+    pub fn dot_count(self) -> i64 = self.dots.len() / 8
+    pub fn segment_count(self) -> i64 = self.segs.len() / 20
+
+    /// The buffers of the points and lines, made again after `points` or `lines`.
+    pub fn buffers(mut self) {
+        if self.dirty {
+            self.dot_buf = if self.dots.len() > 0 { gfx.buffer(self.dots) } else { None }
+            self.seg_buf = if self.segs.len() > 0 { gfx.buffer(self.segs) } else { None }
+            self.dirty = false
+        }
+    }
+
+    /// Add a see-through mesh: `color` is RGBA (A the opacity, 0 to 1), moved to `at`, scaled
+    /// by `size`, turned by `turn`.
+    pub fn add(mut self, m: Mesh, color: f64[], at: f64[] = [0.0, 0.0, 0.0], size: f64 = 1.0, turn: f64[] = identity()) -> i64 {
+        let model = mul(translate(at[0], at[1], at[2]), mul(turn, scale(size)))
+        self.panes.push(Pane { vertices: gfx.buffer(m.data), uniforms: gfx.buffer([0.0] * 40), model: model, color: color })
+        return self.panes.len() - 1
+    }
+
+    /// Change mesh `i`'s placement (a matrix) or color.
+    pub fn place(mut self, i: i64, model: f64[]) {
+        self.panes[i].model = model
+    }
+
+    pub fn recolor(mut self, i: i64, color: f64[]) {
+        self.panes[i].color = color
+    }
+
+    /// Draw the see-through meshes in frame `f` (after the opaque ones) seen through
+    /// `view_proj`. For a World drawn relative to the eye, give its `eye` and a `view_proj`
+    /// without translation (`World.view_proj`): placements are then made relative in f64.
+    pub fn draw(mut self, f: any, view_proj: f64[], eye: f64[] = [0.0, 0.0, 0.0]) {
+        if self.layer_pipe == None { panic("this Glass was made with `blended: false`: draw it with scene3d.compose's Composer") }
+        let l = normalize(self.light)
+        for p in self.panes {
+            var m = p.model
+            m[12] = m[12] - eye[0]
+            m[13] = m[13] - eye[1]
+            m[14] = m[14] - eye[2]
+            p.uniforms.write(view_proj + m + p.color + [l[0], l[1], l[2], self.unit])
+            f.draw(self.layer_pipe, vertices: [p.vertices], bind: [p.uniforms])
+        }
+        self.buffers()
+        if self.dot_buf != None || self.seg_buf != None {
+            self.g_uniforms.write(view_proj + [f.width as f64, f.height as f64, if self.joins == "miter" { 1.0 } else { 0.0 }, 0.0] + [eye[0], eye[1], eye[2], self.unit] + [l[0], l[1], l[2], 0.0])
+            if self.dot_buf != None { f.draw(self.dot_pipe, vertices: [self.dot_buf], count: 6, instances: self.dot_count(), bind: [self.g_uniforms]) }
+            if self.seg_buf != None { f.draw(self.line_pipe, vertices: [self.seg_buf], count: 4, instances: self.segment_count(), bind: [self.g_uniforms]) }
+        }
+        f.draw(self.composite_pipe, count: 3, bind: [self.surface.output(self.first), self.surface.output(self.first + 1)])
+    }
+}
+
+// ------------------------------------------------------------------ points and lines (gap-vol)
+//
+// See-through points and lines go through the same two ways as the meshes: into the weighted
+// sums (`Glass.draw`) or peeled into exact layers (scene3d.compose). Every kind's vertex
+// shader gives the fragment its colour, its place in the scene and its distance along the
+// view; `emit` then adds it to the sums or keeps it as a layer.
+
+// G: view_proj, frame (W, H, joins 1 miter / 0 round, first layer 1/0), eye (xyz, unit)
+const KIND_HEAD: str = r"""
+struct G { vp: mat4x4f, frame: vec4f, eye: vec4f, light: vec4f }
+struct P { view_proj: mat4x4f, model: mat4x4f, color: vec4f, light: vec4f }
+struct V {
+    @builtin(position) pos: vec4f,
+    @location(0) color: vec4f,
+    @location(1) world: vec3f,
+    @location(2) vd: f32,
+    @location(3) local: vec3f,
+    @location(4) half_w: f32,
+    @location(5) n: vec3f,
+}
+"""
+
+const DOT_VS: str = r"""
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) p: vec4f, @location(1) col: vec4f) -> V {
+    let corners = array(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
+    let q = corners[i];
+    var v: V;
+    let c = g.vp * vec4f(p.xyz - g.eye.xyz, 1.0);
+    v.pos = vec4f(c.xy + q * p.w / g.frame.xy * c.w, c.z, c.w);
+    v.color = col;
+    v.world = p.xyz;
+    v.vd = c.w;
+    v.local = vec3f(q, 0.0);
+    v.half_w = 0.0;
+    v.n = vec3f(0.0);
+    return v;
+}
+fn shade(v: V) -> vec4f {
+    if (dot(v.local.xy, v.local.xy) > 1.0) { discard; }
+    return v.color;
+}
+"""
+
+// (the wide lines of scene3d.lines, LINE_CORE: one quad per segment widened on the screen, cut
+// at the near plane, miter or round joins; here also with the place along the segment)
+const LINE_VS: str = LINE_CORE + r"""
+@vertex fn vs(@builtin(vertex_index) vi: u32, @location(0) q0: vec3f, @location(1) q1: vec3f,
+              @location(2) qp: vec3f, @location(3) qn: vec3f, @location(4) color: vec4f,
+              @location(5) prm: vec4f) -> V {
+    var v: V;
+    let a0 = g.vp * vec4f(q0 - g.eye.xyz, 1.0);
+    let a1 = g.vp * vec4f(q1 - g.eye.xyz, 1.0);
+    let cp = g.vp * vec4f(qp - g.eye.xyz, 1.0);
+    let cn = g.vp * vec4f(qn - g.eye.xyz, 1.0);
+    v.n = vec3f(0.0);
+    if (a0.z < 0.0 && a1.z < 0.0) {
+        v.pos = vec4f(2.0, 2.0, 2.0, 1.0);
+        v.color = vec4f(0.0);
+        return v;
+    }
+    let l = wide_line(vi, a0, a1, cp, cn, color, prm, g.frame.xy, g.frame.z > 0.5);
+    v.pos = l.pos;
+    v.color = l.color;
+    v.local = l.local;
+    v.half_w = l.half_w;
+    // the place along the (cut) segment that is seen at screen fraction t
+    let c0 = line_cut(a0, a1);
+    let c1 = line_cut(a1, a0);
+    let t = clamp(l.local.x / max(l.local.z, 1e-6), 0.0, 1.0);
+    let w0 = q0 + (q1 - q0) * select(0.0, a0.z / (a0.z - a1.z), a0.z < 0.0);
+    let w1 = q1 + (q0 - q1) * select(0.0, a1.z / (a1.z - a0.z), a1.z < 0.0);
+    let sw = t * c0.w / max(t * c0.w + (1.0 - t) * c1.w, 1e-12);
+    v.world = mix(w0, w1, sw);
+    v.vd = mix(c0.w, c1.w, sw);
+    return v;
+}
+fn shade(v: V) -> vec4f {
+    var l: LineV;
+    l.color = v.color;
+    l.local = v.local;
+    l.half_w = v.half_w;
+    let c = wide_line_color(l, g.frame.z > 0.5);
+    if (c.a < 0.0) { discard; }
+    return c;
+}
+"""
+
+// meshes (a pane's own uniforms P, as `layer_shader`'s U)
+const MESH_VS: str = r"""
+@vertex fn vs(@location(0) p: vec3f, @location(1) n: vec3f) -> V {
+    var v: V;
+    let w = pu.model * vec4f(p, 1.0);
+    v.pos = pu.view_proj * w;
+    v.n = (pu.model * vec4f(n, 0.0)).xyz;
+    v.world = w.xyz + g.eye.xyz;
+    v.vd = v.pos.w;
+    v.color = pu.color;
+    v.local = vec3f(0.0);
+    v.half_w = 0.0;
+    return v;
+}
+fn shade(v: V) -> vec4f {
+    let d = abs(dot(normalize(v.n), normalize(pu.light.xyz)));
+    return vec4f(v.color.rgb * (0.4 + 0.6 * d), v.color.a);
+}
+"""
+
+fn sum_emit(k: i64) -> str = r"""
+struct O { @location(""" + str(k) + r""") sum: vec4f, @location(""" + str(k + 1) + r""") cover: f32 }
+@fragment fn fs(v: V) -> O {
+    let c = shade(v);
+    let a = c.a;
+    let z = v.vd / g.eye.w;
+    let w = a * clamp(10.0 / (1e-5 + pow(z / 5.0, 2.0) + pow(z / 200.0, 6.0)), 1e-2, 3e3);
+    var o: O;
+    o.sum = vec4f(c.rgb * a, a) * w;
+    o.cover = a;
+    return o;
+}
+"""
+
+// A layer keeps only what lies nearer than the opaque things and beyond the layer before.
+// A peeled layer is one rgba16f texel, which every backend can draw into (wgpu's GL backend
+// draws into no 32-bit float surfaces). Green, blue and alpha each hold a whole number from
+// -2048 to 2047, which an f16 keeps exactly: 12 bits each. The distance from the eye is kept
+// with 14 bits of mantissa (steps of at most a 16,384th of itself; an f32 has 23): red holds its top 10 as an
+// f16, the low 4 go with the colour. The colour is red, green and blue as 8-bit square roots
+// (even steps in brightness, as sRGB has) and alpha in 8 bits:
+//     green = r * 16 + alpha's top 4 bits, blue = g * 16 + alpha's low 4, alpha = b * 16 + low 4 of the distance
+// scene3d.volume's marcher reads them back (`layer_of`, `layer_distance`). The distance is
+// rounded here, before it is compared, so the next layer compares exactly what this one
+// stored; it is rounded with integer operations (lavapipe's compiler folds
+// unpack2x16float(pack2x16float(x)) back into x). The same rounded distance is the depth the
+// layer's nearest fragment is chosen by.
+const PEEL_EMIT: str = r"""
+// d (from 0.0001 to 60000) with 14 bits of mantissa, halves away from zero
+fn peel_round(d: f32) -> f32 { return bitcast<f32>((bitcast<u32>(clamp(d, 1.0e-4, 60000.0)) + 0x100u) & 0xfffffe00u); }
+// a peeled layer's distance (as peel_round gave it) from its texel
+fn peel_distance(l: vec4f) -> f32 { return bitcast<f32>(bitcast<u32>(l.x) | ((u32(round(l.w + 2048.0)) & 15u) << 9u)); }
+struct Peeled { @location(0) layer: vec4f, @builtin(frag_depth) depth: f32 }
+@fragment fn fs(v: V) -> Peeled {
+    let c = shade(v);
+    if (c.a < 0.5 / 255.0) { discard; }
+    let px = vec2i(v.pos.xy);
+    let d = peel_round(length(v.world - g.eye.xyz));
+    if (d >= textureLoad(opaque, px, 0).r) { discard; }
+    if (g.frame.w < 0.5 && d <= peel_distance(textureLoad(prev, px, 0))) { discard; }
+    let q = vec4u(round(vec4f(sqrt(clamp(c.rgb, vec3f(0.0), vec3f(1.0))), clamp(c.a, 0.0, 1.0)) * 255.0));
+    let bits = bitcast<u32>(d);
+    let w = vec3u(q.r, q.g, q.b) * 16u + vec3u(q.a >> 4u, q.a & 15u, (bits >> 9u) & 15u);
+    var o: Peeled;
+    o.layer = vec4f(bitcast<f32>(bits & 0xffffe000u), vec3f(w) - 2048.0);
+    // (the nearest of this layer by the same rounded distance, exactly: d / 65536 is an f32 the
+    // depth buffer keeps as it is; the projection's depth cannot tell things 0.02 apart at 100)
+    o.depth = d / 65536.0;
+    return o;
+}
+"""
+
+/// A see-through kind's shader (`kind` "mesh", "dot" or "line") for the weighted sums into
+/// outputs `k` and `k + 1` (`peel: false`) or for peeling layers (`peel: true`).
+pub fn kind_shader(kind: str, peel: bool, k: i64 = 1) -> str {
+    var head = KIND_HEAD
+    var b = 0
+    if kind == "mesh" {
+        head = head + "@group(0) @binding(0) var<uniform> pu: P;\n"
+        b = 1
+    }
+    head = head + "@group(0) @binding({b}) var<uniform> g: G;\n"
+    if peel {
+        head = head + "@group(0) @binding({b + 1}) var opaque: texture_2d<f32>;\n@group(0) @binding({b + 2}) var prev: texture_2d<f32>;\n"
+    }
+    let body = if kind == "mesh" { MESH_VS } else if kind == "dot" { DOT_VS } else { LINE_VS }
+    return head + body + if peel { PEEL_EMIT } else { sum_emit(k) }
+}
+
+/// One segment of a polyline as scene3d.lines keeps it: p0, p1, the previous and next points,
+/// colour, (width, has previous, has next, 0).
+pub fn line_segments(points: f64[][], color: f64[], width: f64, closed: bool) -> f64[] {
+    var out: f64[] = []
+    let n = points.len()
+    if n < 2 { return out }
+    let a = if color.len() > 3 { color[3] } else { 1.0 }
+    let segs = if closed { n } else { n - 1 }
+    for i in 0..segs {
+        let p0 = points[i]
+        let p1 = points[(i + 1) % n]
+        let has_prev = closed || i > 0
+        let has_next = closed || i + 2 < n
+        let pp = if has_prev { points[(i + n - 1) % n] } else { p0 }
+        let pn = if has_next { points[(i + 2) % n] } else { p1 }
+        for x in [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], pp[0], pp[1], pp[2], pn[0], pn[1], pn[2], color[0], color[1], color[2], a, width, if has_prev { 1.0 } else { 0.0 }, if has_next { 1.0 } else { 0.0 }, 0.0] {
+            out.push(x)
+        }
+    }
+    return out
+}
+
+/// The vertex buffers a kind's pipeline reads.
+pub fn kind_buffers(kind: str) -> any[] {
+    if kind == "mesh" { return [["f32x3", "f32x3"]] }
+    if kind == "dot" { return [{attrs: ["f32x4", "f32x4"], instance: true}] }
+    return [{attrs: ["f32x3", "f32x3", "f32x3", "f32x3", "f32x4", "f32x4"], instance: true}]
+}

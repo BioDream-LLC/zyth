@@ -1,0 +1,629 @@
+//! Playback of data over time (STATUS item 47): a timeline with play, pause, speed and scrub,
+//! a loop of scans (radar sweeps, model fields, volumes) on the GPU drawn with a smooth blend
+//! between the two scans around the current time, and new scans streamed in a few blocks per
+//! frame through a ring of staging buffers (`gfx.uploader`), so one arriving never stalls a
+//! frame.
+//!
+//!     use zyth.gfx
+//!     use scene3d.playback.{ScanLoop, TimelineBar}
+//!     let w = gfx.window(title: "radar loop", width: 1280, height: 720)
+//!     var scans = ScanLoop.new(w, kind: "3d", width: 256, height: 256, depth: 80, capacity: 12)
+//!     scans.stream(gfx.uploader(bytes: 2 << 20, slots: 3))
+//!     for (t, vol) in first_scans { scans.add(t, vol) }        // written at once
+//!     scans.timeline.play()
+//!     let bar = TimelineBar.new(w)
+//!     w.run { f ->
+//!         if new_scan_ready() { scans.send(time, volume) }      // streamed over the next frames
+//!         scans.update(f.dt, f.events, bar: [20.0, f.height - 40.0, f.width - 40.0, 20.0])
+//!         scans.draw(f)                                         // composite of the blended pair
+//!         bar.draw(f, scans.timeline, 20.0, f.height - 40.0, f.width - 40.0, 20.0)
+//!     }
+//!
+//! Times are numbers in any unit (seconds since some start, say); `speed` is how much data
+//! time passes per second of playback. A scan is a tensor `[H, W]` (kind "2d") or
+//! `[D, H, W]` (kind "3d") of measured values (dBZ, m/s, ...), stored as `r32f` (or `r16f`)
+//! and coloured through a palette when drawn. Missing values are NaN.
+
+use zyth.gfx
+
+// ------------------------------------------------------------------ the timeline
+
+/// The two scans around a time and how far it is from the first to the second (0 to 1).
+pub struct Pair {
+    a: i64,
+    b: i64,
+    mix: f64,
+}
+
+/// Where playback is in a list of scan times, and how it moves: `play`, `pause`, `speed`
+/// (data time per second), `scrub` (jump to a time), `step` (to the next or previous scan).
+/// At the end it stays on the last scan for `dwell` seconds, then starts again (`repeat`) or
+/// stops. `blend`: "linear" (the default), "smooth" (eased) or "nearest" (no blending).
+pub struct Timeline {
+    times: f64[] = [],
+    now: f64 = 0.0,
+    playing: bool = false,
+    speed: f64 = 1.0,
+    repeat: bool = true,
+    dwell: f64 = 0.0,
+    held: f64 = 0.0,
+    blend: str = "linear",
+    dragging: bool = false,
+}
+
+impl Timeline {
+    pub fn new(times: f64[] = [], speed: f64 = 1.0, repeat: bool = true, dwell: f64 = 0.0, blend: str = "linear") -> Timeline {
+        var tl = Timeline { times: [], speed: speed, repeat: repeat, dwell: dwell, blend: blend }
+        for t in times {
+            tl.add(t)
+        }
+        if tl.times.len() > 0 {
+            tl.now = tl.times[0]
+        }
+        return tl
+    }
+
+    pub fn len(self) -> i64 = self.times.len()
+    pub fn start(self) -> f64 = if self.times.len() == 0 { 0.0 } else { self.times[0] }
+    pub fn end(self) -> f64 = if self.times.len() == 0 { 0.0 } else { self.times[self.times.len() - 1] }
+
+    /// How far through the loop playback is (0 at the first scan, 1 at the last).
+    pub fn fraction(self) -> f64 {
+        let span = self.end() - self.start()
+        if span <= 0.0 { return 0.0 }
+        return (self.now - self.start()) / span
+    }
+
+    pub fn play(mut self) {
+        self.playing = true
+    }
+    pub fn pause(mut self) {
+        self.playing = false
+    }
+    pub fn toggle(mut self) {
+        self.playing = !self.playing
+    }
+    pub fn set_speed(mut self, speed: f64) {
+        self.speed = speed.clamp(0.0, 1000000000.0)
+    }
+
+    /// Go to data time `t` (kept between the first and last scan).
+    pub fn scrub(mut self, t: f64) {
+        self.now = t.clamp(self.start(), self.end())
+        self.held = 0.0
+    }
+
+    /// Go to fraction `x` of the loop (0 first scan, 1 last).
+    pub fn seek(mut self, x: f64) {
+        self.scrub(self.start() + x.clamp(0.0, 1.0) * (self.end() - self.start()))
+    }
+
+    /// The scan at or before the current time.
+    pub fn index(self) -> i64 {
+        var i = 0
+        for k in 0..self.times.len() {
+            if self.times[k] <= self.now {
+                i = k
+            }
+        }
+        return i
+    }
+
+    /// Jump `n` scans on (back when negative), wrapping around, and pause.
+    pub fn step(mut self, n: i64) {
+        let m = self.times.len()
+        if m == 0 { return }
+        var i = self.index()
+        // (between two scans, a step back goes to the one before)
+        if n < 0 && self.times[i] < self.now {
+            i += 1
+        }
+        i = ((i + n) % m + m) % m
+        self.now = self.times[i]
+        self.held = 0.0
+        self.playing = false
+    }
+
+    /// Move on by `dt` seconds of playback.
+    pub fn update(mut self, dt: f64) {
+        if !self.playing || self.times.len() == 0 { return }
+        if self.now >= self.end() {
+            self.held += dt
+            if self.held >= self.dwell {
+                self.held = 0.0
+                if self.repeat {
+                    self.now = self.start()
+                } else {
+                    self.playing = false
+                }
+            }
+            return
+        }
+        self.now = min(self.now + dt * self.speed, self.end())
+    }
+
+    /// The scans to draw now: `a` and `b` (indexes into `times`) and the weight of `b`.
+    pub fn pair(self) -> Pair {
+        let n = self.times.len()
+        if n == 0 { return Pair { a: -1, b: -1, mix: 0.0 } }
+        let i = self.index()
+        if i + 1 >= n {
+            return Pair { a: i, b: i, mix: 0.0 }
+        }
+        let t0 = self.times[i]
+        let t1 = self.times[i + 1]
+        var x = if t1 > t0 { ((self.now - t0) / (t1 - t0)).clamp(0.0, 1.0) } else { 0.0 }
+        if self.blend == "nearest" {
+            x = if x < 0.5 { 0.0 } else { 1.0 }
+        } else if self.blend == "smooth" {
+            x = x * x * (3.0 - 2.0 * x)
+        }
+        return Pair { a: i, b: i + 1, mix: x }
+    }
+
+    /// Add a scan time (kept in order); its index.
+    pub fn add(mut self, t: f64) -> i64 {
+        var i = self.times.len()
+        for k in 0..self.times.len() {
+            if self.times[k] > t && i == self.times.len() {
+                i = k
+            }
+        }
+        var out: f64[] = []
+        for k in 0..self.times.len() {
+            if k == i { out.push(t) }
+            out.push(self.times[k])
+        }
+        if i == self.times.len() { out.push(t) }
+        let first = self.times.len() == 0
+        self.times = out
+        if first { self.now = t }
+        return i
+    }
+
+    /// Take scan `i` out; the current time stays inside the loop.
+    pub fn remove(mut self, i: i64) {
+        var out: f64[] = []
+        for k in 0..self.times.len() {
+            if k != i { out.push(self.times[k]) }
+        }
+        self.times = out
+        self.now = self.now.clamp(self.start(), self.end())
+    }
+
+    /// Keys and the mouse: space plays or pauses, left and right step, + and - double or halve
+    /// the speed, Home and End go to the first and last scan; pressing or dragging on `bar`
+    /// ([x, y, width, height] in pixels, as `TimelineBar.draw` is given) scrubs.
+    pub fn handle(mut self, events: any[], bar: f64[] = []) {
+        for e in events {
+            let k = e["kind"]
+            if k == "key_down" {
+                let key = e["key"]
+                if key == " " || key == "Space" {
+                    self.toggle()
+                } else if key == "ArrowRight" {
+                    self.step(1)
+                } else if key == "ArrowLeft" {
+                    self.step(-1)
+                } else if key == "+" || key == "=" {
+                    self.set_speed(self.speed * 2.0)
+                } else if key == "-" {
+                    self.set_speed(self.speed / 2.0)
+                } else if key == "Home" {
+                    self.scrub(self.start())
+                } else if key == "End" {
+                    self.scrub(self.end())
+                }
+            } else if bar.len() == 4 && (k == "mouse_down" || k == "mouse_move" || k == "mouse_up") {
+                let inside = e["x"] >= bar[0] && e["x"] <= bar[0] + bar[2] && e["y"] >= bar[1] && e["y"] <= bar[1] + bar[3]
+                if k == "mouse_down" && inside {
+                    self.dragging = true
+                } else if k == "mouse_up" {
+                    self.dragging = false
+                }
+                if self.dragging && k != "mouse_up" {
+                    self.seek((e["x"] - bar[0]) / max(bar[2], 1.0))
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ palettes
+
+/// The US National Weather Service's reflectivity colours, a step every 5 dBZ from 5 to 75:
+/// [value, r, g, b] with codes 0 to 255.
+pub fn reflectivity_stops() -> f64[][] = [
+    [5.0, 4.0, 233.0, 231.0], [10.0, 1.0, 159.0, 244.0], [15.0, 3.0, 0.0, 244.0], [20.0, 2.0, 253.0, 2.0],
+    [25.0, 1.0, 197.0, 1.0], [30.0, 0.0, 142.0, 0.0], [35.0, 253.0, 248.0, 2.0], [40.0, 229.0, 188.0, 0.0],
+    [45.0, 253.0, 149.0, 0.0], [50.0, 253.0, 0.0, 0.0], [55.0, 212.0, 0.0, 0.0], [60.0, 188.0, 0.0, 0.0],
+    [65.0, 248.0, 0.0, 253.0], [70.0, 152.0, 84.0, 198.0], [75.0, 253.0, 253.0, 253.0],
+]
+
+/// A palette of 256 colours from `vmin` to `vmax` as a tensor [1, 256, 4] (codes 0 to 255):
+/// entry k covers values from vmin + k (vmax - vmin) / 256. `stops` are [value, r, g, b] or
+/// [value, r, g, b, a]; `steps: true` keeps each stop's colour up to the next (radar style),
+/// false blends between them.
+pub fn palette(stops: f64[][], vmin: f64, vmax: f64, steps: bool = true) -> any {
+    var px: f64[] = []
+    for k in 0..256 {
+        let v = vmin + ((k as f64) + 0.5) * (vmax - vmin) / 256.0
+        var c = [0.0, 0.0, 0.0, 0.0]
+        if v >= stops[0][0] {
+            var i = 0
+            for j in 0..stops.len() {
+                if stops[j][0] <= v { i = j }
+            }
+            let s = stops[i]
+            let a = if s.len() > 4 { s[4] } else { 255.0 }
+            c = [s[1], s[2], s[3], a]
+            if !steps && i + 1 < stops.len() {
+                let t = stops[i + 1]
+                let x = (v - s[0]) / (t[0] - s[0])
+                let ta = if t.len() > 4 { t[4] } else { 255.0 }
+                c = [s[1] + (t[1] - s[1]) * x, s[2] + (t[2] - s[2]) * x, s[3] + (t[3] - s[3]) * x, a + (ta - a) * x]
+            }
+        }
+        px = px + [round(c[0]), round(c[1]), round(c[2]), round(c[3])]
+    }
+    return tensor.from(px).reshape(1, 256, 4).to(i32)
+}
+
+/// Which of the 256 palette entries value `v` falls in (-1: below `vmin`, drawn clear); the
+/// same as the shader's choice, for tests.
+pub fn palette_index(v: f64, vmin: f64, vmax: f64) -> i64 {
+    if !(v >= vmin) { return -1 }
+    return (floor((v - vmin) / (vmax - vmin) * 256.0) as i64).clamp(0, 255)
+}
+
+// ------------------------------------------------------------------ drawing scans
+
+/// WGSL that reads a scan with bilinear filtering done by hand (`r32f` cannot be filtered on
+/// every device), with NaN (missing) read as `floor`. For your own shaders: bind two scans and
+/// mix them with `Pair.mix`.
+pub const SCAN_WGSL: str = r"""
+fn scan_at(t: texture_2d<f32>, x: i32, y: i32, floor_v: f32) -> f32 {
+    let v = textureLoad(t, vec2i(x, y), 0).r;
+    return select(floor_v, v, v == v);
+}
+fn scan2(t: texture_2d<f32>, uv: vec2f, floor_v: f32) -> f32 {
+    let d = vec2i(textureDimensions(t));
+    let p = uv * vec2f(d) - 0.5;
+    let i = vec2i(floor(p));
+    let f = p - floor(p);
+    let i0 = clamp(i, vec2i(0), d - 1);
+    let i1 = clamp(i + 1, vec2i(0), d - 1);
+    let a = mix(scan_at(t, i0.x, i0.y, floor_v), scan_at(t, i1.x, i0.y, floor_v), f.x);
+    let b = mix(scan_at(t, i0.x, i1.y, floor_v), scan_at(t, i1.x, i1.y, floor_v), f.x);
+    return mix(a, b, f.y);
+}
+fn vol_at(t: texture_3d<f32>, x: i32, y: i32, z: i32, floor_v: f32) -> f32 {
+    let v = textureLoad(t, vec3i(x, y, z), 0).r;
+    return select(floor_v, v, v == v);
+}
+fn vol2(t: texture_3d<f32>, uv: vec2f, z: i32, floor_v: f32) -> f32 {
+    let d = vec3i(textureDimensions(t));
+    let p = uv * vec2f(d.xy) - 0.5;
+    let i = vec2i(floor(p));
+    let f = p - floor(p);
+    let i0 = clamp(i, vec2i(0), d.xy - 1);
+    let i1 = clamp(i + 1, vec2i(0), d.xy - 1);
+    let a = mix(vol_at(t, i0.x, i0.y, z, floor_v), vol_at(t, i1.x, i0.y, z, floor_v), f.x);
+    let b = mix(vol_at(t, i0.x, i1.y, z, floor_v), vol_at(t, i1.x, i1.y, z, floor_v), f.x);
+    return mix(a, b, f.y);
+}
+"""
+
+// rect (clip x0 y0 x1 y1), range (vmin, vmax, mix, opacity), extra (z or -1, floor)
+const SCAN_COMMON: str = r"""
+struct U { rect: vec4f, range: vec4f, extra: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(3) var pal: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let c = array(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0), vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
+    let q = c[i];
+    var v: V;
+    v.pos = vec4f(mix(u.rect.xy, u.rect.zw, q), 0.0, 1.0);
+    v.uv = vec2f(q.x, 1.0 - q.y);
+    return v;
+}
+fn colour(v: f32) -> vec4f {
+    if (!(v >= u.range.x)) { return vec4f(0.0); }
+    let k = clamp(i32(floor((v - u.range.x) / (u.range.y - u.range.x) * 256.0)), 0, 255);
+    let c = textureLoad(pal, vec2i(k, 0), 0);
+    return vec4f(c.rgb, c.a * u.range.w);
+}
+"""
+
+const SCAN_2D: str = r"""
+@group(0) @binding(1) var a: texture_2d<f32>;
+@group(0) @binding(2) var b: texture_2d<f32>;
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let x = mix(scan2(a, v.uv, u.extra.y), scan2(b, v.uv, u.extra.y), u.range.z);
+    return colour(x);
+}
+"""
+
+// a slice at z (between slices: blended), or the highest value of each column (z < 0: the
+// "composite" of a radar volume); the two volumes are blended before the highest is taken
+const SCAN_3D: str = r"""
+@group(0) @binding(1) var a: texture_3d<f32>;
+@group(0) @binding(2) var b: texture_3d<f32>;
+fn at(z: i32, uv: vec2f) -> f32 {
+    return mix(vol2(a, uv, z, u.extra.y), vol2(b, uv, z, u.extra.y), u.range.z);
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let n = i32(textureDimensions(a).z);
+    if (u.extra.x >= 0.0) {
+        let z = clamp(u.extra.x, 0.0, f32(n - 1));
+        let z0 = i32(floor(z));
+        let z1 = min(z0 + 1, n - 1);
+        return colour(mix(at(z0, v.uv), at(z1, v.uv), z - f32(z0)));
+    }
+    var m = u.extra.y;
+    for (var z = 0; z < n; z++) { m = max(m, at(z, v.uv)); }
+    return colour(m);
+}
+"""
+
+/// A streamed scan on its way to the GPU: which texture, its time, its data, the next slice
+/// (3D) or row (2D) to send.
+struct Job {
+    slot: i64,
+    time: f64,
+    data: any,
+    next: i64,
+}
+
+/// A loop of scans on the GPU, drawn coloured through a palette with the two scans around
+/// the timeline's time blended. Holds up to `capacity` scans; adding one more replaces the
+/// oldest. `kind` "2d" (scans [H, W]) or "3d" (volumes [D, H, W]).
+pub struct ScanLoop {
+    kind: str,
+    width: i64,
+    height: i64,
+    depth: i64,
+    format: str,
+    capacity: i64,
+    textures: any[] = [],
+    /// the data time each texture holds (NaN: none yet)
+    held: f64[] = [],
+    /// the texture of each scan in the timeline (same order as `timeline.times`)
+    order: i64[] = [],
+    timeline: Timeline,
+    pipe: any,
+    palette: any,
+    vmin: f64 = 0.0,
+    vmax: f64 = 80.0,
+    opacity: f64 = 1.0,
+    /// streaming: the uploader, the scans still being sent, bytes per frame at most
+    uploader: any = None,
+    jobs: Job[] = [],
+    budget: i64 = 0,
+    /// what streaming did: blocks sent, frames in which the ring was full, scans finished
+    sent: i64 = 0,
+    full: i64 = 0,
+    arrived: i64 = 0,
+}
+
+impl ScanLoop {
+    /// `vmin`/`vmax`: the palette's range (values below `vmin` are not drawn); `stops`: the
+    /// palette (default: NWS reflectivity); `blend: "alpha"` draws over what is below.
+    pub fn new(surface: any, kind: str = "2d", width: i64 = 256, height: i64 = 256, depth: i64 = 1, capacity: i64 = 8, format: str = "r32f", vmin: f64 = 0.0, vmax: f64 = 80.0, stops: f64[][] = [], steps: bool = true, speed: f64 = 1.0, dwell: f64 = 0.0, blend: str = "linear") -> ScanLoop {
+        let src = SCAN_WGSL + SCAN_COMMON + (if kind == "3d" { SCAN_3D } else { SCAN_2D })
+        let pipe = surface.pipeline(gfx.shader(src), blend: "alpha")
+        var texs: any[] = []
+        var held: f64[] = []
+        for _ in 0..capacity {
+            texs.push(if kind == "3d" { gfx.texture3d(width, height, depth, format: format) } else { gfx.texture(width: width, height: height, format: format) })
+            held.push(0.0 / 0.0)
+        }
+        let st = if stops.len() == 0 { reflectivity_stops() } else { stops }
+        let pal = gfx.texture(palette(st, vmin, vmax, steps: steps), format: "rgba8srgb")
+        return ScanLoop { kind: kind, width: width, height: height, depth: if kind == "3d" { depth } else { 1 }, format: format, capacity: capacity, textures: texs, held: held, timeline: Timeline.new(speed: speed, dwell: dwell, blend: blend), pipe: pipe, palette: pal, vmin: vmin, vmax: vmax }
+    }
+
+    /// The texture a new scan goes into: an unused one, else the one with the oldest scan,
+    /// which leaves the timeline now (so it is never drawn half written).
+    fn take_slot(mut self) -> i64 {
+        var busy: i64[] = []
+        for j in self.jobs {
+            busy.push(j.slot)
+        }
+        for k in 0..self.capacity {
+            if self.held[k] != self.held[k] && !busy.contains(k) {
+                return k
+            }
+        }
+        if self.order.len() == 0 {
+            return -1
+        }
+        let k = self.order[0]
+        self.timeline.remove(0)
+        self.order = self.order[1..]
+        self.held[k] = 0.0 / 0.0
+        return k
+    }
+
+    fn put(mut self, k: i64, time: f64) {
+        self.held[k] = time
+        let i = self.timeline.add(time)
+        var out: i64[] = []
+        for j in 0..self.order.len() {
+            if j == i { out.push(k) }
+            out.push(self.order[j])
+        }
+        if i == self.order.len() { out.push(k) }
+        self.order = out
+    }
+
+    fn check(self, data: any) -> Result<(), str> {
+        let want = if self.kind == "3d" { [self.depth, self.height, self.width] } else { [self.height, self.width] }
+        let s = data.shape
+        if s.len() < want.len() || s[0..want.len()] != want {
+            return Err("a scan of this loop is a tensor {want}, found {s}")
+        }
+        return Ok(())
+    }
+
+    /// Add a scan at data time `time` now (written in one go; see `send` to stream it).
+    pub fn add(mut self, time: f64, data: any) -> Result<(), str> {
+        self.check(data)?
+        let k = self.take_slot()
+        if k < 0 { return Err("every texture of the loop is being streamed into") }
+        self.textures[k].write(data)
+        self.put(k, time)
+        return Ok(())
+    }
+
+    /// Stream scans given to `send` through `uploader` (`gfx.uploader(bytes:, slots:)`),
+    /// at most `budget` bytes per frame (0: one slot's worth).
+    pub fn stream(mut self, uploader: any, budget: i64 = 0) {
+        self.uploader = uploader
+        self.budget = budget
+    }
+
+    /// Queue a scan to be streamed in by `pump` (called by `update`) over the next frames; it
+    /// joins the loop when its last block has been sent.
+    pub fn send(mut self, time: f64, data: any) -> Result<(), str> {
+        if self.uploader == None { return Err("call `scans.stream(gfx.uploader(...))` before `send`") }
+        self.check(data)?
+        let k = self.take_slot()
+        if k < 0 { return Err("every texture of the loop is being streamed into") }
+        self.jobs.push(Job { slot: k, time: time, data: data, next: 0 })
+        return Ok(())
+    }
+
+    /// Scans still on their way.
+    pub fn pending(self) -> i64 = self.jobs.len()
+
+    /// Slices (3D) or rows (2D) that fit one slot of the uploader.
+    pub fn block(self) -> i64 {
+        let bytes = gfx.format(self.format).bytes
+        let row = (self.width * bytes + 255) / 256 * 256
+        let per = if self.kind == "3d" { row * self.height } else { row }
+        let n = self.uploader.slot_bytes / per
+        return max(n, 1)
+    }
+
+    /// Send the next blocks of the queued scans, up to the budget, stopping when the ring is
+    /// full (the rest goes next frame). Gives the number of scans that arrived.
+    pub fn pump(mut self) -> i64 {
+        if self.jobs.len() == 0 { return 0 }
+        let bytes = gfx.format(self.format).bytes
+        let total = if self.kind == "3d" { self.depth } else { self.height }
+        // (what a block takes in a slot: rows padded to 256 bytes)
+        let row = (self.width * bytes + 255) / 256 * 256
+        let per = if self.kind == "3d" { row * self.height } else { row }
+        let blk = self.block()
+        let budget = if self.budget > 0 { self.budget } else { self.uploader.slot_bytes }
+        var spent = 0
+        var done = 0
+        while self.jobs.len() > 0 && spent < budget {
+            let j = self.jobs[0]
+            let n = min(blk, total - j.next)
+            let part = j.data[j.next..j.next + n]
+            let ok = if self.kind == "3d" { self.uploader.write(self.textures[j.slot], part, z: j.next) } else { self.uploader.write(self.textures[j.slot], part, y: j.next) }
+            if !ok {
+                self.full += 1
+                break
+            }
+            self.sent += 1
+            spent += n * per
+            if j.next + n >= total {
+                self.jobs = self.jobs[1..]
+                self.put(j.slot, j.time)
+                self.arrived += 1
+                done += 1
+            } else {
+                self.jobs[0].next = j.next + n
+            }
+        }
+        return done
+    }
+
+    /// Once per frame: stream (if scans are queued), move the timeline on by `dt` seconds and
+    /// let it take keys and mouse `events` (`bar`: where the timeline bar is drawn).
+    /// Gives the number of scans that arrived.
+    pub fn update(mut self, dt: f64, events: any[] = [], bar: f64[] = []) -> i64 {
+        let n = self.pump()
+        self.timeline.handle(events, bar: bar)
+        self.timeline.update(dt)
+        return n
+    }
+
+    /// The textures of the pair to draw now and its weight: `[a, b, mix]` (None: no scans).
+    pub fn pair_textures(self) -> any {
+        let p = self.timeline.pair()
+        if p.a < 0 { return None }
+        return [self.textures[self.order[p.a]], self.textures[self.order[p.b]], p.mix]
+    }
+
+    /// Draw the blended pair in `rect` ([x0, y0, x1, y1] in clip space, -1 to 1): a 2D scan,
+    /// a slice `z` of a volume (between slices: blended), or the highest value of each column
+    /// (`z: -1`, a radar composite).
+    pub fn draw(self, f: any, rect: f64[] = [-1.0, -1.0, 1.0, 1.0], z: f64 = -1.0) {
+        let p = self.timeline.pair()
+        if p.a < 0 { return }
+        let u = rect + [self.vmin, self.vmax, p.mix, self.opacity] + [z, self.vmin - 1.0, 0.0, 0.0]
+        f.draw(self.pipe, count: 6, bind: [u, self.textures[self.order[p.a]], self.textures[self.order[p.b]], self.palette])
+    }
+}
+
+// ------------------------------------------------------------------ the timeline bar
+
+const BAR_SHADER: str = r"""
+struct R { rect: vec4f, colour: vec4f }
+@group(0) @binding(0) var<storage, read> rs: array<R>;
+@group(0) @binding(1) var<uniform> size: vec4f;
+struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let r = rs[i / 6u];
+    let c = array(vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0), vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
+    let p = mix(r.rect.xy, r.rect.zw, c[i % 6u]);
+    var v: V;
+    v.pos = vec4f(p.x / size.x * 2.0 - 1.0, 1.0 - p.y / size.y * 2.0, 0.0, 1.0);
+    v.c = r.colour;
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return v.c; }
+"""
+
+/// Draws a timeline as a bar: the loop's span, the part played, a tick per scan, the current
+/// time as a handle, and a label.
+pub struct TimelineBar {
+    pipe: any,
+    track: f64[] = [0.15, 0.15, 0.18, 0.85],
+    played: f64[] = [0.25, 0.5, 0.9, 0.9],
+    tick: f64[] = [0.8, 0.8, 0.85, 1.0],
+    handle: f64[] = [1.0, 1.0, 1.0, 1.0],
+}
+
+impl TimelineBar {
+    pub fn new(surface: any) -> TimelineBar = TimelineBar { pipe: surface.pipeline(gfx.shader(BAR_SHADER), blend: "alpha") }
+
+    /// The rectangles (pixels: x0 y0 x1 y1, colour) the bar is made of, for `draw` and tests.
+    pub fn rects(self, tl: Timeline, x: f64, y: f64, w: f64, h: f64) -> f64[] {
+        var r: f64[] = [x, y, x + w, y + h] + self.track
+        let px = x + w * tl.fraction()
+        if tl.len() > 1 {
+            r = r + [x, y + h * 0.3, px, y + h * 0.7] + self.played
+            for t in tl.times {
+                let tx = x + w * (t - tl.start()) / (tl.end() - tl.start())
+                r = r + [tx - 1.0, y + h * 0.15, tx + 1.0, y + h * 0.85] + self.tick
+            }
+        }
+        r = r + [px - 3.0, y, px + 3.0, y + h] + self.handle
+        return r
+    }
+
+    /// Draw `tl` at (x, y), `w` x `h` pixels, with `label` (e.g. the scan's time) beside it.
+    pub fn draw(self, f: any, tl: Timeline, x: f64, y: f64, w: f64, h: f64, label: str = "") {
+        let r = self.rects(tl, x, y, w, h)
+        f.draw(self.pipe, count: 6 * r.len() / 8, bind: [r, [f.width as f64, f.height as f64, 0.0, 0.0]])
+        if label != "" {
+            f.text(label, x: x, y: y - 18.0, size: 14)
+        }
+    }
+}

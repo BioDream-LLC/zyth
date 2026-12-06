@@ -1,0 +1,48 @@
+// A small web app: SQLite with migrations, signed sessions, HTML templates escaped by
+// default, and JSON. Run it from this folder: `zyth run blog.zyth SECRET` with a long random
+// SECRET (or `zyth build --release blog.zyth` for one file that runs it), then open
+// http://127.0.0.1:8080.
+use zyth.net
+use zyth.net.{server}
+use zyth.db.{sqlite}
+use zyth.template
+
+let db = sqlite.open("notes.db")
+print("migrations applied:", db.migrate("migrations"))
+
+fn home(req: any) -> any {
+    let user = req.session.get("user")
+    let posts = db.query("select title, author from posts order by id desc limit 50")
+    return net.response(html: template.file("views/home.html", { user: user, posts: posts }))
+}
+
+fn login(req: any) -> any {
+    let name = req.form().get("name") ?? ""
+    if name.trim().is_empty() {
+        return net.response(status: 303, headers: { "Location": "/" })
+    }
+    return net.response(status: 303, headers: { "Location": "/" }, session: { user: name.trim() })
+}
+
+fn add_post(req: any) -> any {
+    let user = req.session.get("user")
+    if let Some(u) = user {
+        db.exec("insert into posts (author, title) values (?, ?)", u, req.form().get("title") ?? "")
+    }
+    return net.response(status: 303, headers: { "Location": "/" })
+}
+
+fn posts_json(req: any) -> any {
+    return db.query("select id, title, author, created from posts order by id")
+}
+
+let a = args()
+let secret = if a.len() > 0 { a[0] } else { "change me: a long random secret of 32 characters or more" }
+server(port: 8080) { app ->
+    app.use(net.sessions(secret: secret))
+    app.get("/", home)
+    app.post("/login", login)
+    app.post("/logout") { _ -> net.response(status: 303, headers: { "Location": "/" }, session: {}) }
+    app.post("/posts", add_post)
+    app.get("/api/posts", posts_json)
+}

@@ -1,0 +1,679 @@
+/// The browser's own APIs from Zyth (module `zyth.web.browser`), for pages written with
+/// `zyth.web.ui` or `zyth.react` and built with `zyth build --target npm-jsx` (or `--target
+/// page`). Every function and method is typed here, so `zyth check` checks the calls; the
+/// build turns each into the browser call it names. They run only in a page (or, where the
+/// browser API exists there too, in Node.js); `zyth run` refuses them.
+///
+///     use zyth.web.browser.{local_storage, open_db, connect}
+///
+/// Calls marked "waits" take time (the browser answers later, as with IndexedDB, the
+/// clipboard, a position, a file picker): they are called where a page may wait, as calls into
+/// a package's WebAssembly half are: in an event handler, `resource(|| ...)`, `effect`,
+/// `use_async`, or a plain function (which then waits too, and is called the same way).
+///
+/// - Storage: `local_storage()` and `session_storage()` give a `Storage` (`get`, `set`,
+///   `remove`, `keys`, `clear`, `len`), text under text keys.
+/// - IndexedDB: `open_db(name, stores: ["notes"])` (waits) gives a `Db` whose `put`, `get`,
+///   `delete`, `keys`, `all`, `count` and `clear` (all wait) keep any Zyth value (structs,
+///   lists, maps, text, numbers) under a text key in one of its stores.
+/// - Tasks: `go { ... }` in an event handler (or anywhere a page may wait) runs its block on a
+///   Web Worker, with the values it uses copied in; `t.join()` waits for its value.
+///   `in_worker()` says whether the code runs on one.
+/// - `connect(url)` opens a WebSocket (`Socket`: `send`, `send_bytes`, `on_open`,
+///   `on_message`, `on_bytes`, `on_close`, `on_error`, `close`, `state`); `listen(url)` opens
+///   an EventSource (`EventStream`: `on_message`, `on`, `on_open`, `on_error`, `close`).
+/// - Clipboard: `copy_text(text)`, `paste_text()` (both wait).
+/// - Notifications: `ask_notifications()` (waits; "granted", "denied" or "default"),
+///   `notify(title, body:, tag:, icon:)` gives a `Notice` (`on_click`, `close`).
+/// - Position: `position()` (waits) gives a `Position`; `watch_position(f)` gives a `Watch`.
+/// - Files: `pick_files(accept:, multiple:)` (waits) gives `File`s (`name`, `size`, `kind`,
+///   `modified`; `text()` and `bytes()` wait); `on_drop_files(id, f)` gets the files dropped on
+///   the element with that id; `save_file(name, text)` downloads text as a file.
+/// - Canvas 2D: `canvas(id)` gives a `Canvas` for the `<canvas>` with that id (rectangles,
+///   paths, arcs, text, images, transforms, pixels).
+/// - Web Audio: `audio()` gives an `Audio` (oscillators, gain, buffers of samples, an analyser);
+///   `offline_audio(seconds, rate:)` renders into samples instead of the speakers.
+/// - WebRTC: `peer(ice: [...])` gives a `Peer` (`channel`, `offer`, `answer`, `accept`,
+///   `on_channel`, `add_camera`, `on_track`); a `Channel` sends text both ways.
+
+/// Marks the calls that take time (the build awaits them; they are called where a page may wait).
+pub annotation waits on fn, method
+
+// ---------------------------------------------------------------- part: fetch (fetch)
+
+/// An answer from `fetch`.
+pub struct Answer {
+    status: i64
+    ok: bool
+    /// the body as text (UTF-8)
+    text: str
+    /// the response's headers, names in lower case
+    headers: map<str, str>
+    /// the address that answered (after redirects)
+    url: str
+}
+
+/// Ask the server (or the service worker) for `url` (waits). A path such as `/api/notes` is
+/// on this site. A network failure is an error; any HTTP status is an `Answer`.
+@waits
+pub fn fetch(url: str, method: str = "GET", body: str = "", headers: map<str, str> = {}) -> Answer uses net {
+    return Answer { status: 0, ok: false, text: "", headers: {}, url: url }
+}
+
+// ---------------------------------------------------------------- part: storage (storage)
+
+/// `localStorage` (kept across visits) or `sessionStorage` (kept for this tab), text under
+/// text keys.
+pub struct Storage {
+    kind: str
+}
+
+impl Storage {
+    /// The text kept under `key`, or `None`.
+    fn get(self, key: str) -> ?str uses files {
+        return None
+    }
+    /// Keep `value` under `key`.
+    fn set(self, key: str, value: str) uses files {}
+    /// Forget `key`.
+    fn remove(self, key: str) uses files {}
+    /// Every key, in the browser's order.
+    fn keys(self) -> str[] uses files {
+        return []
+    }
+    /// Forget every key.
+    fn clear(self) uses files {}
+    /// How many keys there are.
+    fn len(self) -> i64 uses files {
+        return 0
+    }
+}
+
+/// `localStorage`: kept across visits, for this site only.
+pub fn local_storage() -> Storage {
+    return Storage { kind: "local" }
+}
+
+/// `sessionStorage`: kept while this tab is open.
+pub fn session_storage() -> Storage {
+    return Storage { kind: "session" }
+}
+
+// ---------------------------------------------------------------- part: idb (IndexedDB)
+
+/// An IndexedDB database opened with `open_db`: Zyth values under text keys, in named stores.
+pub struct Db {
+    name: str
+}
+
+impl Db {
+    /// Keep `value` under `key` in `store` (waits).
+    @waits
+    fn put(self, store: str, key: str, value: any) uses files {}
+    /// The value under `key` in `store`, or `None` (waits).
+    @waits
+    fn get(self, store: str, key: str) -> ?any uses files {
+        return None
+    }
+    /// Forget `key` in `store` (waits).
+    @waits
+    fn delete(self, store: str, key: str) uses files {}
+    /// The keys of `store`, sorted (waits).
+    @waits
+    fn keys(self, store: str) -> str[] uses files {
+        return []
+    }
+    /// Every value of `store`, in the order of their keys (waits).
+    @waits
+    fn all(self, store: str) -> any[] uses files {
+        return []
+    }
+    /// How many values `store` holds (waits).
+    @waits
+    fn count(self, store: str) -> i64 uses files {
+        return 0
+    }
+    /// Empty `store` (waits).
+    @waits
+    fn clear(self, store: str) uses files {}
+    /// Close the database.
+    fn close(self) {}
+}
+
+/// Open (or make) the database `name` with the object stores `stores` (waits). A higher
+/// `version` than the one kept adds the stores that are new.
+@waits
+pub fn open_db(name: str, stores: str[], version: i64 = 1) -> Db uses files {
+    return Db { name: name }
+}
+
+/// Delete the database `name` and everything in it (waits).
+@waits
+pub fn delete_db(name: str) uses files {}
+
+// ---------------------------------------------------------------- part: workers (workers)
+
+/// Whether this code runs on a Web Worker (a task started with `go` in a page).
+pub fn in_worker() -> bool {
+    return false
+}
+
+/// How many tasks the page runs at the same time (`navigator.hardwareConcurrency`).
+pub fn workers() -> i64 {
+    return 1
+}
+
+// ---------------------------------------------------------------- part: socket (WebSocket)
+
+/// A WebSocket connection made by `connect`.
+pub struct Socket {
+    url: str
+}
+
+impl Socket {
+    /// Send text (kept until the connection is open).
+    fn send(self, text: str) uses net {}
+    /// Send bytes (a binary message).
+    fn send_bytes(self, data: u8[]) uses net {}
+    /// Call `f` once the connection is open.
+    fn on_open(self, f: fn()) {}
+    /// Call `f` with each text message.
+    fn on_message(self, f: fn(str)) {}
+    /// Call `f` with each binary message.
+    fn on_bytes(self, f: fn(u8[])) {}
+    /// Call `f` with the close code and reason when the connection ends.
+    fn on_close(self, f: fn(i64, str)) {}
+    /// Call `f` when the connection fails.
+    fn on_error(self, f: fn(str)) {}
+    /// Close the connection (code 1000 unless given).
+    fn close(self, code: i64 = 1000, reason: str = "") {}
+    /// "connecting", "open", "closing" or "closed".
+    fn state(self) -> str {
+        return "closed"
+    }
+}
+
+/// Open a WebSocket to `url` (`ws://` or `wss://`; a path such as `/chat` is on this site).
+/// `protocols` are the subprotocols offered.
+pub fn connect(url: str, protocols: str[] = []) -> Socket uses net {
+    return Socket { url: url }
+}
+
+// ---------------------------------------------------------------- part: events (EventSource)
+
+/// A stream of server-sent events opened by `listen`; it reconnects by itself.
+pub struct EventStream {
+    url: str
+}
+
+impl EventStream {
+    /// Call `f` with the data of each message without an event name.
+    fn on_message(self, f: fn(str)) {}
+    /// Call `f` with the data of each event named `event`.
+    fn on(self, event: str, f: fn(str)) {}
+    /// Call `f` each time the stream (re)connects.
+    fn on_open(self, f: fn()) {}
+    /// Call `f` when the stream fails (it then reconnects, unless closed).
+    fn on_error(self, f: fn(str)) {}
+    /// The id of the last event (sent again as Last-Event-ID when reconnecting).
+    fn last_id(self) -> str {
+        return ""
+    }
+    /// Stop listening.
+    fn close(self) {}
+}
+
+/// Listen to the server-sent events at `url` (`text/event-stream`).
+pub fn listen(url: str, with_credentials: bool = false) -> EventStream uses net {
+    return EventStream { url: url }
+}
+
+// ---------------------------------------------------------------- part: clipboard (clipboard)
+
+/// Put `text` on the clipboard (waits; the page must have focus).
+@waits
+pub fn copy_text(text: str) {}
+
+/// The text on the clipboard (waits; the browser may ask the user first).
+@waits
+pub fn paste_text() -> str {
+    return ""
+}
+
+// ---------------------------------------------------------------- part: notify (notifications)
+
+/// A notification shown by `notify`.
+pub struct Notice {
+    title: str
+}
+
+impl Notice {
+    /// Call `f` when the user clicks the notification.
+    fn on_click(self, f: fn()) {}
+    /// Take the notification away.
+    fn close(self) {}
+}
+
+/// Ask the user to allow notifications (waits): "granted", "denied" or "default".
+@waits
+pub fn ask_notifications() -> str {
+    return "default"
+}
+
+/// What the user allowed so far: "granted", "denied" or "default".
+pub fn notifications_allowed() -> str {
+    return "default"
+}
+
+/// Show a notification (needs "granted"). A `tag` replaces an earlier notification with the
+/// same tag.
+pub fn notify(title: str, body: str = "", tag: str = "", icon: str = "") -> Notice {
+    return Notice { title: title }
+}
+
+// ---------------------------------------------------------------- part: geo (geolocation)
+
+/// Where the device is: degrees, metres, metres a second, and the time in ms since 1970.
+pub struct Position {
+    latitude: f64
+    longitude: f64
+    accuracy: f64
+    altitude: ?f64
+    heading: ?f64
+    speed: ?f64
+    time: f64
+}
+
+/// A position watch made by `watch_position`.
+pub struct Watch {
+    id: i64
+}
+
+impl Watch {
+    /// Stop watching.
+    fn stop(self) {}
+}
+
+/// The device's position (waits; the user is asked first). Fails after `timeout` seconds.
+@waits
+pub fn position(high_accuracy: bool = false, timeout: f64 = 30.0, max_age: f64 = 0.0) -> Position uses fails {
+    return Position { latitude: 0.0, longitude: 0.0, accuracy: 0.0, altitude: None, heading: None, speed: None, time: 0.0 }
+}
+
+/// Call `f` with each new position until the watch is stopped.
+pub fn watch_position(f: fn(Position), high_accuracy: bool = false) -> Watch {
+    return Watch { id: 0 }
+}
+
+// ---------------------------------------------------------------- part: files (files)
+
+/// A file the user picked or dropped.
+pub struct File {
+    name: str
+    size: i64
+    /// its media type (`text/plain`), "" when the browser does not know it
+    kind: str
+    /// when it was last changed, ms since 1970
+    modified: f64
+}
+
+impl File {
+    /// The file's content as text, UTF-8 (waits).
+    @waits
+    fn text(self) -> str uses files {
+        return ""
+    }
+    /// The file's bytes (waits).
+    @waits
+    fn bytes(self) -> u8[] uses files {
+        return []
+    }
+}
+
+/// Let the user pick files (waits; called from a click). `accept` is the input's accept list
+/// (`".txt,.md"`, `"image/*"`); an empty list when the user cancels.
+@waits
+pub fn pick_files(accept: str = "", multiple: bool = false) -> File[] uses files {
+    return []
+}
+
+/// Call `f` with the files dropped on the element with id `id` (it also lets them be dropped
+/// there, and gets the class `drop-over` while files are dragged over it).
+pub fn on_drop_files(id: str, f: fn(File[])) {}
+
+/// Download `text` as a file named `name`.
+pub fn save_file(name: str, text: str, kind: str = "text/plain") uses files {}
+
+// ---------------------------------------------------------------- part: canvas (canvas 2D)
+
+/// Text measured by `Canvas.measure`.
+pub struct TextSize {
+    width: f64
+    ascent: f64
+    descent: f64
+}
+
+/// The 2D drawing context of a `<canvas>` (see the Canvas API: the same calls in snake_case).
+pub struct Canvas {
+    id: str
+}
+
+impl Canvas {
+    fn width(self) -> i64 {
+        return 0
+    }
+    fn height(self) -> i64 {
+        return 0
+    }
+    /// Change the canvas's size in pixels (this clears it).
+    fn resize(self, width: i64, height: i64) {}
+    /// CSS colours, gradients by name are not kept: `"#0af"`, `"rgb(0 0 0 / 50%)"`.
+    fn fill_style(self, color: str) {}
+    fn stroke_style(self, color: str) {}
+    fn line_width(self, w: f64) {}
+    fn line_cap(self, cap: str) {}
+    fn line_join(self, join: str) {}
+    fn line_dash(self, segments: f64[]) {}
+    fn font(self, font: str) {}
+    fn text_align(self, align: str) {}
+    fn text_baseline(self, baseline: str) {}
+    fn global_alpha(self, a: f64) {}
+    fn composite(self, op: str) {}
+    fn shadow(self, color: str, blur: f64, dx: f64 = 0.0, dy: f64 = 0.0) {}
+    fn fill_rect(self, x: f64, y: f64, w: f64, h: f64) {}
+    fn stroke_rect(self, x: f64, y: f64, w: f64, h: f64) {}
+    fn clear_rect(self, x: f64, y: f64, w: f64, h: f64) {}
+    fn clear(self) {}
+    fn begin_path(self) {}
+    fn close_path(self) {}
+    fn move_to(self, x: f64, y: f64) {}
+    fn line_to(self, x: f64, y: f64) {}
+    fn rect(self, x: f64, y: f64, w: f64, h: f64) {}
+    fn round_rect(self, x: f64, y: f64, w: f64, h: f64, r: f64) {}
+    /// An arc around (x, y), angles in radians.
+    fn arc(self, x: f64, y: f64, r: f64, start: f64, end: f64, counter_clockwise: bool = false) {}
+    fn ellipse(self, x: f64, y: f64, rx: f64, ry: f64, rotation: f64, start: f64, end: f64) {}
+    fn quadratic_to(self, cx: f64, cy: f64, x: f64, y: f64) {}
+    fn bezier_to(self, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {}
+    fn fill(self) {}
+    fn stroke(self) {}
+    fn clip(self) {}
+    fn fill_text(self, text: str, x: f64, y: f64) {}
+    fn stroke_text(self, text: str, x: f64, y: f64) {}
+    fn measure(self, text: str) -> TextSize {
+        return TextSize { width: 0.0, ascent: 0.0, descent: 0.0 }
+    }
+    fn save(self) {}
+    fn restore(self) {}
+    fn translate(self, x: f64, y: f64) {}
+    fn rotate(self, angle: f64) {}
+    fn scale(self, x: f64, y: f64) {}
+    fn set_transform(self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {}
+    fn reset_transform(self) {}
+    /// Draw the image at `url` at (x, y), scaled to w x h when given (waits for it to load).
+    @waits
+    fn draw_image(self, url: str, x: f64, y: f64, w: f64 = -1.0, h: f64 = -1.0) {}
+    /// Draw another canvas (by its element id) at (x, y).
+    fn draw_canvas(self, id: str, x: f64, y: f64) {}
+    /// The pixels of a w x h area as RGBA bytes, row by row.
+    fn pixels(self, x: i64, y: i64, w: i64, h: i64) -> u8[] {
+        return []
+    }
+    /// Put RGBA bytes (w x h pixels) at (x, y).
+    fn put_pixels(self, data: u8[], x: i64, y: i64, w: i64, h: i64) {}
+    /// The canvas as a `data:` URL (`image/png` unless given).
+    fn to_data_url(self, kind: str = "image/png") -> str {
+        return ""
+    }
+}
+
+/// The 2D context of the `<canvas>` element with id `id`.
+pub fn canvas(id: str) -> Canvas {
+    return Canvas { id: id }
+}
+
+// ---------------------------------------------------------------- part: audio (Web Audio)
+
+/// A node of an audio graph (an oscillator, a gain, a buffer source, an analyser, the output).
+pub struct Sound {
+    kind: str
+}
+
+impl Sound {
+    /// Send this node's output into `to`; gives `to`, so calls chain.
+    fn connect(self, to: Sound) -> Sound {
+        return to
+    }
+    fn disconnect(self) {}
+    /// Start (oscillators and buffers) at `at` seconds of the context's clock (0: now).
+    fn start(self, at: f64 = 0.0) {}
+    fn stop(self, at: f64 = 0.0) {}
+    /// Set a parameter (`frequency`, `gain`, `detune`, `playback_rate`) now or at `at`.
+    fn set(self, param: str, value: f64, at: f64 = -1.0) {}
+    /// Change a parameter in a straight line to `value`, reached at `at`.
+    fn ramp(self, param: str, value: f64, at: f64) {}
+    /// An analyser's current spectrum in decibels, or its waveform (-1 to 1).
+    fn frequencies(self) -> f64[] {
+        return []
+    }
+    fn waveform(self) -> f64[] {
+        return []
+    }
+}
+
+/// An audio context (`AudioContext`, or `OfflineAudioContext` from `offline_audio`).
+pub struct Audio {
+    rate: f64
+}
+
+impl Audio {
+    /// The speakers (or the offline context's recording).
+    fn output(self) -> Sound {
+        return Sound { kind: "output" }
+    }
+    /// A "sine", "square", "sawtooth" or "triangle" oscillator at `frequency` Hz.
+    fn oscillator(self, kind: str = "sine", frequency: f64 = 440.0) -> Sound {
+        return Sound { kind: "oscillator" }
+    }
+    fn gain(self, value: f64 = 1.0) -> Sound {
+        return Sound { kind: "gain" }
+    }
+    /// A source playing `samples` (-1 to 1, one channel) at `rate` samples a second.
+    fn samples(self, samples: f64[], rate: f64 = 0.0, looping: bool = false) -> Sound {
+        return Sound { kind: "buffer" }
+    }
+    /// A source playing the encoded sound at `url` (waits for it to load and decode).
+    @waits
+    fn load(self, url: str) -> Sound uses net {
+        return Sound { kind: "buffer" }
+    }
+    /// An analyser (its `frequencies` and `waveform` have `size / 2` and `size` values).
+    fn analyser(self, size: i64 = 2048) -> Sound {
+        return Sound { kind: "analyser" }
+    }
+    /// A biquad filter: "lowpass", "highpass", "bandpass", ... at `frequency` Hz.
+    fn filter(self, kind: str = "lowpass", frequency: f64 = 1000.0, q: f64 = 1.0) -> Sound {
+        return Sound { kind: "filter" }
+    }
+    /// The context's clock in seconds.
+    fn time(self) -> f64 {
+        return 0.0
+    }
+    /// Samples a second.
+    fn sample_rate(self) -> f64 {
+        return self.rate
+    }
+    /// Let sound play (browsers start contexts paused until the user clicks) (waits).
+    @waits
+    fn resume(self) {}
+    @waits
+    fn close(self) {}
+    /// An offline context's recording, first channel (waits until it is rendered).
+    @waits
+    fn render(self) -> f64[] {
+        return []
+    }
+}
+
+/// An audio context that plays through the speakers.
+pub fn audio() -> Audio {
+    return Audio { rate: 0.0 }
+}
+
+/// An audio context that records `seconds` of sound at `rate` instead of playing it; get the
+/// samples with `render()`.
+pub fn offline_audio(seconds: f64, rate: f64 = 44100.0, channels: i64 = 1) -> Audio {
+    return Audio { rate: rate }
+}
+
+// ---------------------------------------------------------------- part: rtc (WebRTC)
+
+/// A WebRTC data channel: text (and bytes) between two browsers.
+pub struct Channel {
+    label: str
+}
+
+impl Channel {
+    fn send(self, text: str) uses net {}
+    fn send_bytes(self, data: u8[]) uses net {}
+    fn on_open(self, f: fn()) {}
+    fn on_message(self, f: fn(str)) {}
+    fn on_bytes(self, f: fn(u8[])) {}
+    fn on_close(self, f: fn()) {}
+    fn close(self) {}
+    /// "connecting", "open", "closing" or "closed".
+    fn state(self) -> str {
+        return "closed"
+    }
+}
+
+/// A media track received from the other side.
+pub struct Track {
+    kind: str
+    id: str
+}
+
+impl Track {
+    /// Show the track's stream in the `<video>` or `<audio>` element with id `id`.
+    fn show_in(self, id: str) {}
+}
+
+/// A WebRTC connection to another browser. The two sides swap an offer and an answer (text,
+/// sent by any means: a WebSocket, a server); ICE candidates are gathered into them, so no
+/// further messages are needed.
+pub struct Peer {
+    id: i64
+}
+
+impl Peer {
+    /// A data channel named `label` (make it before the offer).
+    fn channel(self, label: str, ordered: bool = true) -> Channel {
+        return Channel { label: label }
+    }
+    /// Call `f` with each channel the other side makes.
+    fn on_channel(self, f: fn(Channel)) {}
+    /// Send the camera and/or microphone to the other side (waits; the user is asked first).
+    @waits
+    fn add_camera(self, video: bool = true, audio: bool = true, show_in: str = "") uses net {}
+    /// Call `f` with each track the other side sends.
+    fn on_track(self, f: fn(Track)) {}
+    /// Call `f` with "new", "connecting", "connected", "disconnected", "failed" or "closed".
+    fn on_state(self, f: fn(str)) {}
+    /// The offer to give the other side (waits until ICE gathering ends).
+    @waits
+    fn offer(self) -> str uses net {
+        return ""
+    }
+    /// Take the other side's offer and give the answer to send back (waits).
+    @waits
+    fn answer(self, offer: str) -> str uses net {
+        return ""
+    }
+    /// Take the other side's answer to this side's offer (waits).
+    @waits
+    fn accept(self, answer: str) uses net {}
+    /// "new", "connecting", "connected", "disconnected", "failed" or "closed".
+    fn state(self) -> str {
+        return "new"
+    }
+    fn close(self) {}
+}
+
+/// A WebRTC connection; `ice` lists STUN/TURN server URLs (`"stun:stun.example.org"`), none
+/// needed on one network.
+pub fn peer(ice: str[] = []) -> Peer {
+    return Peer { id: 0 }
+}
+
+// ---------------------------------------------------------------- part: app (installable pages)
+
+/// Make the page installable and let it work offline. Written once at the top of the file,
+/// with plain values (`zyth build --target page` reads them): the build writes the web
+/// manifest (`manifest.webmanifest`) and a service worker (`sw.js`) that keeps the page's own
+/// files (and `offline`'s) for use without a network; in the page it registers the worker.
+/// `icons` are image files next to the source (their sizes are read from them).
+pub fn installable(name: str, short_name: str = "", description: str = "", start_url: str = "/", display: str = "standalone", theme_color: str = "#ffffff", background_color: str = "#ffffff", icons: str[] = [], offline: str[] = []) {}
+
+/// How the service worker answers requests whose path matches `pattern` (`/api/*`, `*.png`,
+/// `/news/:id`; the first rule that matches wins): "network-first" (the network, else the
+/// copy kept last time, after `timeout` seconds), "cache-first" (the kept copy, else the
+/// network; kept copies older than `max_age` seconds are fetched again), "stale-while-
+/// revalidate" (the kept copy now, a fresh one kept for next time), "network-only",
+/// "cache-only". Without a rule, the page's own files are cache-first and the rest goes to the
+/// network.
+pub fn cache_route(pattern: str, strategy: str, max_age: i64 = 0, timeout: f64 = 3.0) {}
+
+/// Send a request now, or, when the network is not there, keep it (in IndexedDB) and let the
+/// service worker send it when it is back (Background Sync where the browser has it, else
+/// when the page sees the network come back). Gives true when it was sent now (waits).
+@waits
+pub fn send_later(url: str, body: str = "", method: str = "POST", content_type: str = "application/json") -> bool uses net {
+    return true
+}
+
+/// How many requests `send_later` keeps for later (waits).
+@waits
+pub fn queued() -> i64 {
+    return 0
+}
+
+/// Whether the browser thinks it is online.
+pub fn online() -> bool {
+    return true
+}
+
+/// Call `f` with true or false when the network comes or goes.
+pub fn on_online(f: fn(bool)) {}
+
+/// Whether the service worker is installed and controls this page (it then works offline)
+/// (waits until the worker is ready).
+@waits
+pub fn offline_ready() -> bool {
+    return false
+}
+
+/// Subscribe to web push with the server's VAPID public key (from `zyth.web.push`'s
+/// `push.keys()`): gives the subscription as JSON text, for the server's `push.send` (waits;
+/// asks for notifications first).
+@waits
+pub fn push_subscribe(vapid_public: str) -> str uses net {
+    return ""
+}
+
+/// Stop web push for this page; true when there was a subscription (waits).
+@waits
+pub fn push_unsubscribe() -> bool {
+    return false
+}
+
+/// Call `f` with each push message's text while the page is open. The service worker also
+/// shows it as a notification: a JSON message `{"title": ..., "body": ..., "url": ...}` gives
+/// the notification's title, text and the address a click opens; other text is the body.
+pub fn on_push(f: fn(str)) {}
+
+/// Offer to install the page (the browser's own prompt, when it has offered one): "accepted",
+/// "dismissed" or "unavailable" (waits).
+@waits
+pub fn install() -> str {
+    return "unavailable"
+}

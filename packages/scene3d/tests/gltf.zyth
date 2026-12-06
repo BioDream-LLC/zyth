@@ -1,0 +1,197 @@
+// glTF models (item 44): files read (.gltf with data: URIs or separate files, .glb), the
+// animation keys and the skinned vertices against three.js's GLTFLoader, a made file with a
+// triangle strip, a sparse accessor, quantized texture coordinates, a matrix node and a
+// texture, and models drawn: the texture where it belongs, the skin bent by its animation on
+// the GPU as on the CPU, vertex colours, a texture inside a .glb.
+// Khronos glTF-Sample-Assets models, all CC0-1.0 (tests/assets/khronos/README.md).
+use zyth.gfx
+use scene3d.gltf
+use scene3d.model.{Model}
+use scene3d.pbr.{Renderer, Camera, Environment}
+use scene3d.mat.{transform_point, project}
+
+fn load(p: str) -> Result<any, str> {
+    let r = gltf.load(p)
+    if r.is_ok() { return r }
+    return gltf.load("tests/" + p)
+}
+
+// (paths written out in full, relative to this file: a web build preloads the files its string
+// literals name, so the separate buffers of SimpleSkin/glTF are named here too; run natively
+// from the package's folder, the files are under tests/)
+let _preloaded = ["assets/khronos/SimpleSkin/glTF/SimpleSkin_geometry.bin", "assets/khronos/SimpleSkin/glTF/SimpleSkin_skinningData.bin", "assets/khronos/SimpleSkin/glTF/SimpleSkin_inverseBindMatrices.bin", "assets/khronos/SimpleSkin/glTF/SimpleSkin_animation.bin"]
+let files = [
+    "assets/khronos/SimpleSkin/glTF-Embedded/SimpleSkin.gltf",
+    "assets/khronos/SimpleSkin/glTF/SimpleSkin.gltf",
+    "assets/khronos/InterpolationTest/glTF-Binary/InterpolationTest.glb",
+    "assets/khronos/TextureCoordinateTest/glTF-Binary/TextureCoordinateTest.glb",
+    "assets/khronos/BoxVertexColors/glTF-Binary/BoxVertexColors.glb",
+    "assets/khronos/TriangleWithoutIndices/glTF-Embedded/TriangleWithoutIndices.gltf",
+    "assets/khronos/AnimatedTriangle/glTF-Embedded/AnimatedTriangle.gltf",
+]
+for p in files {
+    let g = load(p).unwrap()
+    var tris = 0
+    for m in g.meshes {
+        for q in m.primitives { tris += q.indices.len() / 3 }
+    }
+    print("{p.split("/")[2]}: {g.meshes.len()} meshes, {tris} triangles, {g.nodes.len()} nodes, {g.materials.len()} materials, {g.images.len()} images, {g.skins.len()} skins, {g.animations.len()} animations")
+}
+print("not glTF: {gltf.parse_glb([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]).is_err()}, a missing file: {load("assets/khronos/nothing.glb").is_err()}")
+
+// three.js r187's GLTFLoader and AnimationMixer (tests/ref/gltf_three.mjs): InterpolationTest's
+// animated node at 3 times per animation, then SimpleSkin's skinned vertices 0, 5 and 9
+let three = [
+    [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0],
+    [0.2, 0.2, 0.2], [0.4, 0.4, 0.4], [0.7, 0.7, 0.7],
+    [0.104, 0.104, 0.104], [0.352, 0.352, 0.352], [0.784, 0.784, 0.784],
+    [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, -0.7071, 0.7071], [0.0, 0.0, -0.9239, 0.3827],
+    [0.0, 0.0, -0.3617, 0.9323], [0.0, 0.0, -0.8733, 0.4872], [0.0, 0.0, -0.9991, 0.0413],
+    [0.0, 0.0, -0.3090, 0.9511], [0.0, 0.0, -0.8526, 0.5225], [0.0, 0.0, -0.9931, 0.1175],
+    [0.0, 6.8, 0.0], [0.0, 6.8, 0.0], [0.0, 10.8, 0.0],
+    [3.4, 10.384, 0.0], [3.4, 9.392, 0.0], [3.4, 7.664, 0.0],
+    [-3.4, 10.0, 0.0], [-3.4, 9.2, 0.0], [-3.4, 8.0, 0.0],
+]
+let skin_three = [
+    [[-0.5, 0.0, 0.0], [0.5, 1.0, 0.0], [0.5, 2.0, 0.0]],
+    [[-0.5, 0.0, 0.0], [0.2501, 1.2499, 0.0], [-0.9995, 1.5002, 0.0]],
+    [[-0.5, 0.0, 0.0], [0.3968, 0.7976, 0.0], [1.1031, 1.1827, 0.0]],
+]
+let it = load("assets/khronos/InterpolationTest/glTF-Binary/InterpolationTest.glb").unwrap()
+var worst = 0.0
+var k = 0
+for (i, a) in it.animations.enumerate() {
+    for t in [0.4, 1.3, 1.85] {
+        let c = a.channels[0]
+        let n = c.node
+        // the node's own TRS in the pose, as three.js shows it
+        let local = it.locals(i, t)[n]
+        let v = a.samplers[c.sampler].at(t, rotation: c.path == "rotation")
+        // (the matrix agrees with the TRS: translation is its last column)
+        if c.path == "translation" { worst = max(worst, abs(local[13] - v[1])) }
+        for j in 0..v.len() { worst = max(worst, abs(v[j] - three[k][j])) }
+        k += 1
+    }
+}
+print("InterpolationTest, 9 animations (step, linear, cubic-spline) at 3 times: largest difference from three.js below 0.001: {worst < 0.001}")
+let sk = load("assets/khronos/SimpleSkin/glTF/SimpleSkin.gltf").unwrap()
+let sp = sk.meshes[0].primitives[0]
+fn skinned(g: any, p: any, pose: f64[][], i: i64) -> f64[] {
+    let jm = g.joint_matrices(0, 0, pose)
+    var acc = [0.0, 0.0, 0.0]
+    let q = [p.positions[i * 3], p.positions[i * 3 + 1], p.positions[i * 3 + 2]]
+    for c in 0..4 {
+        let w = p.weights[i * 4 + c]
+        if w == 0.0 { continue }
+        let m = transform_point(jm[p.joints[i * 4 + c] as i64], q)
+        acc = [acc[0] + w * m[0], acc[1] + w * m[1], acc[2] + w * m[2]]
+    }
+    return transform_point(pose[0], acc)
+}
+var skin_worst = 0.0
+for (ti, t) in [0.0, 1.25, 3.6].enumerate() {
+    let pose = sk.pose(0, t)
+    for (vi, orig) in [0, 5, 9].enumerate() {
+        // (the mesh has no normals, so it is split into flat triangles: find the vertex)
+        var i = 0
+        while sp.source[i] != orig { i += 1 }
+        let w = skinned(sk, sp, pose, i)
+        for c in 0..3 { skin_worst = max(skin_worst, abs(w[c] - skin_three[ti][vi][c])) }
+    }
+}
+// (three.js leaves SimpleSkin's keys as stored, 0.707 + 0.707i of length 0.99985; scene3d
+// normalizes rotations, so vertices differ by up to 0.0005)
+print("SimpleSkin, 3 vertices at 3 times: largest difference from three.js below 0.001: {skin_worst < 0.001}")
+
+// the made file (tests/ref/make_gltf.py)
+let ck = load("assets/made/checker.gltf").unwrap()
+let cp = ck.meshes[0].primitives[0]
+print("made file: strip as triangles {cp.indices}, sparse positions {cp.positions.map(|x| x as i64)}, u8 uvs {cp.uvs}, unlit {ck.materials[0].unlit}, node 1's world x of (1, 1, 0) {transform_point(ck.pose()[1], [1.0, 1.0, 0.0])[0]}")
+
+// drawn: the checker's four colours in their corners (unlit, nearest), through a Model
+let W = 64
+let s = gfx.surface(width: W, height: W, format: "rgba16f")
+let cam = Camera { eye: [0.0, 0.0, 3.0], target: [0.0, 0.0, 0.0], fov: 0.9 }
+var r = Renderer.new(s, cascades: 0)
+// (a `var` renderer is lent to `Model.new` without writing `mut`)
+var m = Model.new(r, ck)
+r.prepare(cam)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+let px = s.read()
+let vp = cam.view_proj()
+fn color_at(px: any, vp: f64[], p: f64[]) -> f64[] {
+    let (xy, _, _) = project(vp, p, 64.0, 64.0)
+    return px[xy[1] as i64, xy[0] as i64].tolist()
+}
+// the square spans x from -0.5 to 1.5 and y from -1 to 1 at z = -1 (its nodes' matrices)
+var corners: str[] = []
+for (p, name) in [([0.0, 0.5, -1.0], "red"), ([1.0, 0.5, -1.0], "green"), ([0.0, -0.5, -1.0], "blue"), ([1.0, -0.5, -1.0], "white"), ([-0.8, 0.0, -1.0], "none")] {
+    let c = color_at(px, vp, p)
+    corners.push("{name} {c[0].round()} {c[1].round()} {c[2].round()}")
+}
+print("checker drawn: {corners.join(", ")}")
+
+// SimpleSkin bent on the GPU: the centre of each of its triangles, skinned on the CPU, lands
+// on a drawn pixel, at rest and 1.25 s in (the top half turned 90 degrees)
+var rs = Renderer.new(s, cascades: 0)
+rs.sun([0.0, 0.0, 1.0], intensity: 3.0)
+var skm = Model.new(mut rs, sk)
+let cam2 = Camera { eye: [0.0, 1.0, 5.0], target: [0.0, 1.0, 0.0], fov: 0.9 }
+let vp2 = cam2.view_proj()
+for t in [0.0, 1.25] {
+    skm.animate(mut rs, 0, t)
+    rs.prepare(cam2)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rs.draw(f) }
+    let q = s.read()
+    let pose = sk.pose(0, t)
+    var hit = 0
+    var n = 0
+    var tri = 0
+    while tri + 2 < sp.indices.len() {
+        var c = [0.0, 0.0, 0.0]
+        for j in 0..3 {
+            let w = skinned(sk, sp, pose, sp.indices[tri + j])
+            c = [c[0] + w[0] / 3.0, c[1] + w[1] / 3.0, c[2] + w[2] / 3.0]
+        }
+        let (xy, _, _) = project(vp2, c, 64.0, 64.0)
+        if (q[xy[1] as i64, xy[0] as i64, 0].item() as f64) > 0.0 { hit += 1 }
+        n += 1
+        tri += 3
+    }
+    // and a point the bent top reaches only when bent
+    let (lx, _, _) = project(vp2, [-0.75, 1.45, 0.0], 64.0, 64.0)
+    print("SimpleSkin at {t} s: {hit} of {n} triangle centres drawn; (-0.75, 1.45) covered {(q[lx[1] as i64, lx[0] as i64, 0].item() as f64) > 0.0}")
+}
+
+// vertex colours, and a file of 98 materials
+var rv = Renderer.new(s, cascades: 0)
+rv.sun([0.3, 0.5, 1.0], intensity: 3.0)
+rv.environment(Environment.uniform([0.3, 0.3, 0.3]))
+var bx = Model.new(mut rv, load("assets/khronos/BoxVertexColors/glTF-Binary/BoxVertexColors.glb").unwrap())
+rv.prepare(Camera { eye: [1.5, 1.2, 2.0], target: [0.0, 0.0, 0.0], fov: 0.9 })
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rv.draw(f) }
+let bv = s.read()
+var hues = 0
+for (x, y) in [(20, 32), (44, 32), (32, 18), (32, 46)] {
+    let c = bv[y, x].tolist()
+    if max(c[0], max(c[1], c[2])) > 1.5 * min(c[0], min(c[1], c[2])) + 0.01 { hues += 1 }
+}
+print("BoxVertexColors: {hues} of 4 sample pixels coloured (not grey)")
+// a .glb with its texture inside (an image in a buffer view), drawn
+var rt = Renderer.new(s, cascades: 0)
+rt.environment(Environment.uniform([1.0, 1.0, 1.0]))
+let tc = load("assets/khronos/TextureCoordinateTest/glTF-Binary/TextureCoordinateTest.glb").unwrap()
+var tm = Model.new(mut rt, tc)
+let (lo, hi) = tc.bounds(tc.pose())
+let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]
+rt.prepare(Camera { eye: [mid[0], mid[1], mid[2] + (hi[0] - lo[0]) * 1.2], target: mid, fov: 0.9, near: 0.01, far: 1000.0 })
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rt.draw(f) }
+let tp = s.read()
+var seen: map<str, bool> = {}
+for y in 0..64 {
+    for x in 0..64 {
+        let c = tp[y, x].tolist()
+        seen["{round(c[0], 1)} {round(c[1], 1)} {round(c[2], 1)}"] = true
+    }
+}
+print("TextureCoordinateTest: {rt.objects.len()} primitives drawn, {tc.images[0].bytes.len()} bytes of PNG made a texture, more than 8 colours on screen {seen.len() > 8}")

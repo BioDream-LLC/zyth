@@ -1,0 +1,12 @@
+<!doctype html>
+<title>Notes</title>
+{% if user %}
+<p>Signed in as {{ user }}. <form method="post" action="/logout"><button>Sign out</button></form></p>
+<form method="post" action="/posts"><input name="title"><button>Add</button></form>
+{% else %}
+<form method="post" action="/login"><input name="name" placeholder="your name"><button>Sign in</button></form>
+{% end %}
+<ul>
+{% for p in posts %}  <li>{{ p.title }} <small>by {{ p.author }}</small></li>
+{% end %}</ul>
+{% include "footer.html" %}

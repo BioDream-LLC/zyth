@@ -1,0 +1,958 @@
+//! grib: read GRIB files (weather model output, editions 1 and 2) into tensors (STATUS item 56).
+//!
+//!     use grib.{read, find}
+//!     let msgs = read("gfs.grib2")?
+//!     let u = find(msgs, "UGRD", level: 85000.0)?      // 850 hPa (isobaric levels in Pa)
+//!     print(u.name, u.level_name(), u.ni, u.nj, u.values.shape)  // values: f64 [Nj, Ni], NaN missing
+//!     let ll = u.latlons()?                             // [lats, lons], shaped like values
+//!
+//! What it reads: GRIB edition 2 messages (several per file, and several fields per message)
+//! and edition 1 messages; grids of template 3.0 (regular latitude/longitude), 3.10 (Mercator),
+//! 3.20 (polar stereographic), 3.30 (Lambert conformal) and 3.40 (Gaussian, regular or reduced),
+//! with the coordinates of every point (`latlons()`, through the `geo` package's projections on
+//! the grid's own Earth); products of templates 4.0 to 4.15 (parameter, level, forecast time);
+//! data of templates 5.0 (simple packing), 5.2 (complex packing), 5.3 (complex packing with
+//! spatial differencing), 5.4 (IEEE floats), 5.40 (JPEG 2000), 5.41 (PNG) and 5.42 (CCSDS), with
+//! or without a bitmap (section 6). Edition 1: grid-point simple packing, bitmaps, the same
+//! grids. JPEG 2000, PNG and CCSDS are decoded in Rust (`zyth.media`'s raw-sample decoders).
+//! Checked against ecCodes (tests/make_reference.py, tests/grib_test.zyth). Needs the `geo`
+//! package installed beside it (`.zyth/pkg/geo`).
+//!
+//! The bits are unpacked with tensor operations (no loop over values), so a field of a
+//! million points takes a fraction of a second.
+
+use zyth.media
+use geo.{Ellipsoid}
+use geo.proj.{Projection, mercator, polar_stereographic, lambert_conformal}
+
+// ------------------------------------------------------------------ bytes
+
+/// 2^k for k = 0 to 40, as integers (shifts are done by division).
+fn pow2_table() -> any {
+    var xs: i64[] = []
+    var x = 1
+    for _ in 0..41 {
+        xs.push(x)
+        x = x * 2
+    }
+    return tensor.from(xs).to(i64)
+}
+
+/// An unsigned big-endian integer of `n` bytes at `at`.
+fn uint(b: any, at: i64, n: i64) -> i64 {
+    var x = 0
+    for v in b[at..at + n].tolist() {
+        x = x * 256 + v
+    }
+    return x
+}
+
+/// A signed (sign and magnitude, as GRIB2 writes them) integer of `n` bytes at `at`.
+fn sint(b: any, at: i64, n: i64) -> i64 {
+    let x = uint(b, at, n)
+    let top = pow(2.0, (8 * n - 1) as f64) as i64
+    if x >= top { return -(x - top) }
+    return x
+}
+
+/// An IEEE 754 single (big-endian) at `at`.
+fn ieee32(b: any, at: i64) -> f64 {
+    let u = uint(b, at, 4)
+    let s = if u >= 2147483648 { -1.0 } else { 1.0 }
+    let e = (u / 8388608) % 256
+    let m = u % 8388608
+    if e == 0 { return s * (m as f64) * pow(2.0, -149.0) }
+    if e == 255 { return if m == 0 { s / 0.0 } else { 0.0 / 0.0 } }
+    return s * (1.0 + (m as f64) / 8388608.0) * pow(2.0, (e - 127) as f64)
+}
+
+/// `count` unsigned integers of `width` bits each (a tensor of widths, or one width), packed
+/// one after another from bit `start` of `data` (u8 tensor); i64 tensor. Widths up to 32.
+fn unpack_at(data: any, bitpos: any, width: any, p2: any) -> any {
+    // each value lies in the 5 bytes from its first byte (7 + 32 bits at most)
+    let d = tensor.concat([data.to(i64), tensor.zeros(8).to(i64)])
+    let by = bitpos / 8
+    let o = bitpos - by * 8
+    var w = d.index_select(by)
+    for j in 1..5 {
+        w = w * 256 + d.index_select(by + j)
+    }
+    return (w / p2.index_select(40 - o - width)) % p2.index_select(width)
+}
+
+fn unpack(data: any, count: i64, width: i64, start: i64, p2: any) -> any {
+    if count == 0 { return tensor.zeros(0).to(i64) }
+    if width == 0 { return tensor.zeros(count).to(i64) }
+    let k = tensor.arange(count).to(i64)
+    return unpack_at(data, k * width + start, tensor.zeros(count).to(i64) + width, p2)
+}
+
+// ------------------------------------------------------------------ names
+
+/// (discipline/category/number) -> [abbreviation, description, unit]: the WMO table 4.2 names
+/// most often met, abbreviated as NCEP does (`UGRD`, `TMP`, ...).
+fn param_table() -> any = {
+    "0/0/0": ["TMP", "temperature", "K"],
+    "0/0/2": ["POT", "potential temperature", "K"],
+    "0/0/6": ["DPT", "dew point temperature", "K"],
+    "0/1/0": ["SPFH", "specific humidity", "kg kg-1"],
+    "0/1/1": ["RH", "relative humidity", "%"],
+    "0/1/3": ["PWAT", "precipitable water", "kg m-2"],
+    "0/1/8": ["APCP", "total precipitation", "kg m-2"],
+    "0/1/52": ["PRATE", "total precipitation rate", "kg m-2 s-1"],
+    "0/2/0": ["WDIR", "wind direction (from which blowing)", "degree true"],
+    "0/2/1": ["WIND", "wind speed", "m s-1"],
+    "0/2/2": ["UGRD", "u-component of wind", "m s-1"],
+    "0/2/3": ["VGRD", "v-component of wind", "m s-1"],
+    "0/2/8": ["VVEL", "vertical velocity (pressure)", "Pa s-1"],
+    "0/2/9": ["DZDT", "vertical velocity (geometric)", "m s-1"],
+    "0/2/10": ["ABSV", "absolute vorticity", "s-1"],
+    "0/2/22": ["GUST", "wind speed (gust)", "m s-1"],
+    "0/3/0": ["PRES", "pressure", "Pa"],
+    "0/3/1": ["PRMSL", "pressure reduced to MSL", "Pa"],
+    "0/3/5": ["HGT", "geopotential height", "gpm"],
+    "0/6/1": ["TCDC", "total cloud cover", "%"],
+    "0/7/6": ["CAPE", "convective available potential energy", "J kg-1"],
+    "0/16/195": ["REFD", "reflectivity", "dB"],
+    "0/16/196": ["REFC", "composite reflectivity", "dB"],
+    "0/19/0": ["VIS", "visibility", "m"],
+    "10/0/3": ["HTSGW", "significant height of combined wind waves and swell", "m"],
+}
+
+/// WMO code table 4.5 (fixed surfaces) for the ones met most.
+pub fn surface_name(t: i64) -> str {
+    if t == 1 { return "surface" }
+    if t == 100 { return "isobaric (Pa)" }
+    if t == 101 { return "mean sea level" }
+    if t == 102 { return "altitude above MSL (m)" }
+    if t == 103 { return "height above ground (m)" }
+    if t == 104 { return "sigma" }
+    if t == 105 { return "hybrid" }
+    if t == 106 { return "depth below land surface (m)" }
+    if t == 200 { return "entire atmosphere" }
+    return "surface type {t}"
+}
+
+// ------------------------------------------------------------------ messages
+
+/// One field of a GRIB2 message: where it is from, what it is, its grid and its values.
+pub struct Message {
+    /// place in the file (bytes) and which field of the message (0 for the first)
+    offset: i64,
+    field: i64,
+    discipline: i64,
+    centre: i64,
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    grid_template: i64,
+    points: i64,
+    ni: i64,
+    nj: i64,
+    lat1: f64,
+    lon1: f64,
+    lat2: f64,
+    lon2: f64,
+    di: f64,
+    dj: f64,
+    scan: i64,
+    product_template: i64,
+    category: i64,
+    number: i64,
+    name: str,
+    description: str,
+    unit: str,
+    level_type: i64,
+    level: f64,
+    forecast_unit: i64,
+    forecast_time: i64,
+    packing_template: i64,
+    bits: i64,
+    /// values of the points that have one (all but the missing ones)
+    count: i64,
+    missing: i64,
+    /// [Nj, Ni] in the order the file scans them (rows as written), f64, NaN where missing
+    /// ([1, points] for reduced Gaussian grids, row after row; their `ni` is 0 and `pl` gives
+    /// the points on each of the `nj` rows)
+    values: any,
+    /// the Earth the grid is on (code table 3.2): its semi-major axis and flattening in metres
+    earth_a: f64 = 6367470.0,
+    earth_f: f64 = 0.0,
+    /// projected grids (3.10, 3.20, 3.30): the latitude where `dx`/`dy` are true (LaD),
+    /// the orientation (LoV), Lambert's standard parallels, grid lengths in metres, the pole
+    lad: f64 = 0.0,
+    lov: f64 = 0.0,
+    latin1: f64 = 0.0,
+    latin2: f64 = 0.0,
+    dx: f64 = 0.0,
+    dy: f64 = 0.0,
+    south_pole: bool = false,
+    /// u and v along the grid's x and y (resolution flag bit 5) rather than east and north
+    grid_relative: bool = false,
+    /// Gaussian grids (3.40): parallels between a pole and the equator, points on each row
+    /// (reduced grids; empty for regular ones)
+    gaussian_n: i64 = 0,
+    pl: i64[] = [],
+    /// GRIB edition (1 or 2); for edition 1 also its own parameter (table 2) and level type
+    /// numbers (`level_type` then holds the matching GRIB2 surface type, and isobaric levels
+    /// are in Pa as in GRIB2)
+    edition: i64 = 2,
+    parameter1: i64 = 0,
+    level_type1: i64 = 0,
+}
+
+impl Message {
+    /// What the level is, in words: "850 hPa", "10 m above ground", "surface".
+    pub fn level_name(self) -> str {
+        if self.level_type == 100 { return "{self.level / 100.0} hPa" }
+        if self.level_type == 103 { return "{self.level} m above ground" }
+        return surface_name(self.level_type)
+    }
+
+    /// The latitude of each row of `values` (template 3.0 grids; for regular Gaussian grids,
+    /// 3.40, the Gaussian latitudes from `lat1` to `lat2`).
+    pub fn lats(self) -> f64[] {
+        if self.grid_template == 40 && self.pl.len() == 0 {
+            return gaussian_rows(self)
+        }
+        var out: f64[] = []
+        for j in 0..self.nj {
+            out.push(self.lat1 + (self.lat2 - self.lat1) * (j as f64) / (max(self.nj - 1, 1) as f64))
+        }
+        return out
+    }
+
+    /// The longitude of each column of `values` (template 3.0 grids), from `lon1` on in the
+    /// file's direction (east, or west with scanning mode bit 1), wrapping past 360.
+    pub fn lons(self) -> f64[] {
+        let east = self.scan % 256 < 128
+        var span = self.lon2 - self.lon1
+        if east && span < 0.0 { span += 360.0 }
+        if !east && span > 0.0 { span -= 360.0 }
+        var out: f64[] = []
+        for i in 0..self.ni {
+            out.push(self.lon1 + span * (i as f64) / (max(self.ni - 1, 1) as f64))
+        }
+        return out
+    }
+
+    /// The values as one list in the file's order (as ecCodes' `values`).
+    pub fn data(self) -> any = self.values.reshape(self.values.numel())
+
+    /// The Earth of the grid, as a `geo` ellipsoid (a sphere when `earth_f` is 0).
+    pub fn ellipsoid(self) -> Ellipsoid = Ellipsoid { a: self.earth_a, f: self.earth_f }
+
+    /// The map projection of a projected grid (3.10 Mercator, 3.20 polar stereographic, 3.30
+    /// Lambert conformal) on the grid's Earth, as `geo.proj` gives it.
+    pub fn projection(self) -> Result<Projection, str> {
+        let e = self.ellipsoid()
+        if self.grid_template == 10 { return Ok(mercator(lat_ts: self.lad, lon0: 0.0, e: e)) }
+        if self.grid_template == 20 { return Ok(polar_stereographic(north: !self.south_pole, lon0: self.lov, lat_ts: Some(self.lad), e: e)) }
+        if self.grid_template == 30 { return Ok(lambert_conformal(self.latin1, self.latin2, self.latin1, self.lov, e: e)) }
+        return Err("grid template 3.{self.grid_template} is not a projected grid")
+    }
+
+    /// Where every point is: `[lats, lons]`, two f64 tensors shaped like `values` (degrees;
+    /// longitudes from 0 to 360 as ecCodes gives them). For grids 3.0, 3.10, 3.20, 3.30 and 3.40
+    /// (regular, and reduced over the whole Earth).
+    pub fn latlons(self) -> Result<any[], str> {
+        let tpl = self.grid_template
+        let east = self.scan % 256 < 128
+        let north_up = self.scan % 128 >= 64
+        var la: f64[] = []
+        var lo: f64[] = []
+        if tpl == 0 || (tpl == 40 && self.pl.len() == 0) {
+            let rows = self.lats()
+            let cols = self.lons()
+            for r in rows {
+                for c in cols {
+                    la.push(r)
+                    lo.push(lon360(c))
+                }
+            }
+        } else if tpl == 40 {
+            let rows = gaussian_rows(self)
+            for r in 0..self.pl.len() {
+                let n = self.pl[r]
+                for k in 0..n {
+                    la.push(rows[r])
+                    lo.push(lon360(self.lon1 + 360.0 * (k as f64) / (n as f64)))
+                }
+            }
+        } else if tpl == 10 || tpl == 20 || tpl == 30 {
+            let p = self.projection()?
+            let o = p.forward(self.lat1, self.lon1)
+            let sx = if east { self.dx } else { -self.dx }
+            let sy = if north_up { self.dy } else { -self.dy }
+            for j in 0..self.nj {
+                for i in 0..self.ni {
+                    let q = p.inverse(o[0] + sx * (i as f64), o[1] + sy * (j as f64))
+                    la.push(q[0])
+                    lo.push(lon360(q[1]))
+                }
+            }
+        } else {
+            return Err("no coordinates for grid template 3.{tpl} (3.0, 3.10, 3.20, 3.30 and 3.40 have them)")
+        }
+        let shape = self.values.shape
+        return Ok([tensor.from(la, dtype: f64).reshape(shape[0], shape[1]), tensor.from(lo, dtype: f64).reshape(shape[0], shape[1])])
+    }
+
+    /// The values with rows from south to north and columns from west to east, and the
+    /// [west, south, east, north] they cover: what `scene3d.wind.WindField` takes.
+    pub fn south_up(self) -> any {
+        var v = self.values
+        if self.lat1 > self.lat2 { v = flip_rows(v) }
+        if self.scan % 256 >= 128 { v = flip_rows(v.T).T }
+        let lo = self.lons()
+        let west = min(lo[0], lo[lo.len() - 1])
+        let east = max(lo[0], lo[lo.len() - 1])
+        return [v, [west, min(self.lat1, self.lat2), east, max(self.lat1, self.lat2)]]
+    }
+}
+
+/// The Earth of code table 3.2 (shape number and the scaled radius or axes after it at `t`).
+fn earth_of(b: any, t: i64) -> f64[] {
+    let shape = uint(b, t, 1)
+    let scaled = |at: i64| (uint(b, at + 1, 4) as f64) / pow(10.0, uint(b, at, 1) as f64)
+    if shape == 0 { return [6367470.0, 0.0] }
+    if shape == 1 { return [scaled(t + 1), 0.0] }
+    if shape == 2 { return [6378160.0, 1.0 / 297.0] }
+    if shape == 3 || shape == 7 {
+        let k = if shape == 3 { 1000.0 } else { 1.0 }
+        let a = scaled(t + 6) * k
+        let bb = scaled(t + 11) * k
+        return [a, (a - bb) / a]
+    }
+    if shape == 4 { return [6378137.0, 1.0 / 298.257222101] }
+    if shape == 5 { return [6378137.0, 1.0 / 298.257223563] }
+    if shape == 6 { return [6371229.0, 0.0] }
+    if shape == 8 { return [6371200.0, 0.0] }
+    if shape == 9 { return [6377563.396, (6377563.396 - 6356256.909) / 6377563.396] }
+    return [6371229.0, 0.0]
+}
+
+fn lon360(x: f64) -> f64 {
+    var l = x % 360.0
+    if l < 0.0 { l += 360.0 }
+    return l
+}
+
+/// The 2N Gaussian latitudes (degrees, north to south): the zeros of the Legendre polynomial
+/// of degree 2N, found by Newton's method from Tricomi's first guesses, to 1e-15.
+pub fn gaussian_latitudes(n: i64) -> f64[] {
+    let m = 2 * n
+    var north: f64[] = []
+    for i in 1..(n + 1) {
+        var x = cos(PI * ((i as f64) - 0.25) / ((m as f64) + 0.5))
+        for _ in 0..100 {
+            // P_m(x) and its derivative by the three-term recurrence
+            var p0 = 1.0
+            var p1 = x
+            for k in 2..(m + 1) {
+                let p2 = (((2 * k - 1) as f64) * x * p1 - ((k - 1) as f64) * p0) / (k as f64)
+                p0 = p1
+                p1 = p2
+            }
+            let dp = (m as f64) * (x * p1 - p0) / (x * x - 1.0)
+            let dx = p1 / dp
+            x -= dx
+            if abs(dx) < 1e-16 { break }
+        }
+        north.push(degrees(asin(x)))
+    }
+    var out = north
+    for i in 0..n {
+        out.push(-north[n - 1 - i])
+    }
+    return out
+}
+
+fn degrees(r: f64) -> f64 = r * 180.0 / PI
+
+/// The Gaussian latitudes of a 3.40 grid's rows: from the one nearest `lat1`, towards `lat2`.
+fn gaussian_rows(m: Message) -> f64[] {
+    let all = gaussian_latitudes(m.gaussian_n)
+    var first = 0
+    for k in 0..all.len() {
+        if abs(all[k] - m.lat1) < abs(all[first] - m.lat1) { first = k }
+    }
+    let down = m.lat2 <= m.lat1
+    var out: f64[] = []
+    for r in 0..m.nj {
+        let k = if down { first + r } else { first - r }
+        out.push(all[k.clamp(0, all.len() - 1)])
+    }
+    return out
+}
+
+/// The grid of section 3: templates 3.0 (latitude/longitude), 3.10 (Mercator), 3.20 (polar
+/// stereographic), 3.30 (Lambert conformal) and 3.40 (Gaussian, regular or reduced); others
+/// give the number of points only.
+fn read_grid(b: any, s: i64, m: Message) -> Message {
+    var g = m
+    g.points = uint(b, s + 6, 4)
+    g.grid_template = uint(b, s + 12, 2)
+    let t = s + 14
+    let tpl = g.grid_template
+    if tpl == 0 || tpl == 10 || tpl == 20 || tpl == 30 || tpl == 40 {
+        let earth = earth_of(b, t)
+        g.earth_a = earth[0]
+        g.earth_f = earth[1]
+    }
+    if tpl == 10 || tpl == 20 || tpl == 30 {
+        // micro-degrees, and lengths in millimetres
+        let deg = |at: i64| (sint(b, at, 4) as f64) * 0.000001
+        g.ni = uint(b, t + 16, 4)
+        g.nj = uint(b, t + 20, 4)
+        g.lat1 = deg(t + 24)
+        g.lon1 = deg(t + 28)
+        g.grid_relative = uint(b, t + 32, 1) % 16 >= 8
+        g.lad = deg(t + 33)
+        if tpl == 10 {
+            g.lat2 = deg(t + 37)
+            g.lon2 = deg(t + 41)
+            g.scan = uint(b, t + 45, 1)
+            g.dx = (uint(b, t + 50, 4) as f64) * 0.001
+            g.dy = (uint(b, t + 54, 4) as f64) * 0.001
+        } else {
+            g.lov = deg(t + 37)
+            g.dx = (uint(b, t + 41, 4) as f64) * 0.001
+            g.dy = (uint(b, t + 45, 4) as f64) * 0.001
+            g.south_pole = uint(b, t + 49, 1) >= 128
+            g.scan = uint(b, t + 50, 1)
+            if tpl == 30 {
+                g.latin1 = deg(t + 51)
+                g.latin2 = deg(t + 55)
+            }
+        }
+        g.di = g.dx
+        g.dj = g.dy
+    } else if tpl == 0 || tpl == 40 {
+        g.ni = uint(b, t + 16, 4)
+        g.nj = uint(b, t + 20, 4)
+        let basic = uint(b, t + 24, 4)
+        let sub = uint(b, t + 28, 4)
+        let unit = if basic == 0 || sub == 4294967295 { 0.000001 } else { (basic as f64) / (sub as f64) }
+        g.lat1 = (sint(b, t + 32, 4) as f64) * unit
+        g.lon1 = (sint(b, t + 36, 4) as f64) * unit
+        g.lat2 = (sint(b, t + 41, 4) as f64) * unit
+        g.lon2 = (sint(b, t + 45, 4) as f64) * unit
+        g.grid_relative = uint(b, t + 40, 1) % 16 >= 8
+        let di = uint(b, t + 49, 4)
+        g.di = if di == 4294967295 { 0.0 } else { (di as f64) * unit }
+        if tpl == 40 {
+            g.gaussian_n = uint(b, t + 53, 4)
+        } else {
+            g.dj = (uint(b, t + 53, 4) as f64) * unit
+        }
+        g.scan = uint(b, t + 57, 1)
+        // the list of points per row after the template (octets 11 and 12 say it is there)
+        let nl = uint(b, s + 10, 1)
+        if nl > 0 && uint(b, s + 11, 1) == 1 {
+            var pl: i64[] = []
+            let at = t + 58
+            for r in 0..g.nj {
+                pl.push(uint(b, at + r * nl, nl))
+            }
+            g.pl = pl
+            g.ni = 0
+        }
+    } else {
+        g.ni = g.points
+        g.nj = 1
+    }
+    return g
+}
+
+/// The product of section 4 (templates 4.0 to 4.15 share the first 25 octets after the
+/// template number).
+fn read_product(b: any, s: i64, m: Message) -> Message {
+    var p = m
+    p.product_template = uint(b, s + 7, 2)
+    if p.product_template <= 15 {
+        let t = s + 9
+        p.category = uint(b, t, 1)
+        p.number = uint(b, t + 1, 1)
+        p.forecast_unit = uint(b, t + 8, 1)
+        p.forecast_time = sint(b, t + 9, 4)
+        p.level_type = uint(b, t + 13, 1)
+        let scale = uint(b, t + 14, 1)
+        let value = uint(b, t + 15, 4)
+        p.level = if scale == 255 || value == 4294967295 { 0.0 } else { (value as f64) / pow(10.0, (if scale >= 128 { 128 - scale } else { scale }) as f64) }
+    }
+    let key = "{p.discipline}/{p.category}/{p.number}"
+    let names = param_table()
+    if names.contains_key(key) {
+        let n = names[key]
+        p.name = n[0]
+        p.description = n[1]
+        p.unit = n[2]
+    } else {
+        p.name = "var{p.discipline}_{p.category}_{p.number}"
+        p.description = "parameter {key} (discipline/category/number)"
+        p.unit = ""
+    }
+    return p
+}
+
+/// 10^k as ecCodes' `codes_power` makes it: multiplied or divided by 10 one step at a time (so
+/// 10^-6 is 1.0000000000000002e-06, not the nearest double), to give the same doubles.
+fn power10(k: i64) -> f64 {
+    var x = 1.0
+    if k < 0 {
+        for _ in 0..(-k) { x = x / 10.0 }
+    } else {
+        for _ in 0..k { x = x * 10.0 }
+    }
+    return x
+}
+
+fn scale_values(x: any, r: f64, e: i64, d: i64) -> any {
+    // Y = (R + X 2^E) / 10^D, as ecCodes does it in doubles
+    return (x.to(f64) * pow(2.0, e as f64) + r) * power10(-d)
+}
+
+/// The packed values of section 7 (data at `s7`, `len7` bytes) for the representation in
+/// section 5 at `s5`: `n` numbers in f64.
+fn read_values(b: any, s5: i64, s7: i64, len7: i64, n: i64, p2: any) -> Result<any, str> {
+    let tpl = uint(b, s5 + 9, 2)
+    let data = b[s7 + 5..s7 + len7]
+    if tpl == 4 {
+        let prec = uint(b, s5 + 11, 1)
+        if prec != 1 { return Err("IEEE packing (template 5.4) with {if prec == 2 { 64 } else { 128 }}-bit floats is not read yet (32-bit only)") }
+        let k = tensor.arange(n).to(i64) * 32
+        let u = unpack_at(data, k, tensor.zeros(n).to(i64) + 32, p2)
+        let s = u / 2147483648
+        let e = (u / 8388608) % 256
+        let m = (u % 8388608).to(f64)
+        let pw = pow2_float()
+        let normal = (m / 8388608.0 + 1.0) * pw.index_select(e)
+        let small = m * pow(2.0, -149.0)
+        let mag = where(e.eq(0), small, normal)
+        return Ok(where(s.eq(1), -mag, mag))
+    }
+    if tpl != 0 && tpl != 2 && tpl != 3 && tpl != 40 && tpl != 41 && tpl != 42 {
+        let what = if tpl == 50 || tpl == 51 { "spectral" } else { "this" }
+        return Err("{what} packing (data template 5.{tpl}) is not read; simple (5.0), complex (5.2, 5.3), IEEE (5.4), JPEG 2000 (5.40), PNG (5.41) and CCSDS (5.42) packing are")
+    }
+    let r = ieee32(b, s5 + 11)
+    let e = sint(b, s5 + 15, 2)
+    let d = sint(b, s5 + 17, 2)
+    let nb = uint(b, s5 + 19, 1)
+    if tpl >= 40 {
+        // the same numbers as simple packing, stored as an image or an entropy-coded stream
+        if nb == 0 || n == 0 { return Ok(scale_values(tensor.zeros(n).to(i64), r, e, d)) }
+        let what = if tpl == 40 { "JPEG 2000 image" } else if tpl == 41 { "PNG image" } else { "CCSDS stream" }
+        let flat = match decode_packed(tpl, data, n, nb, uint(b, s5 + 21, 1), uint(b, s5 + 22, 1), uint(b, s5 + 23, 2)) {
+            Ok(x) => x,
+            Err(e) => return Err("the {what} of data template 5.{tpl} does not decode: {e}"),
+        }
+        if flat.shape[0] < n { return Err("the {what} holds {flat.shape[0]} values, the section says {n}") }
+        return Ok(scale_values(flat[0..n], r, e, d))
+    }
+    if tpl == 0 {
+        if nb > 32 { return Err("simple packing with {nb} bits per value (at most 32 are read)") }
+        return Ok(scale_values(unpack(data, n, nb, 0, p2), r, e, d))
+    }
+    // complex packing: groups of values, each with a reference and a width of its own
+    let missing_mode = uint(b, s5 + 22, 1)
+    if missing_mode != 0 { return Err("complex packing with missing values inside the groups (missing value management {missing_mode}) is not read yet; a bitmap is") }
+    let ng = uint(b, s5 + 31, 4)
+    let ref_width = uint(b, s5 + 35, 1)
+    let bits_width = uint(b, s5 + 36, 1)
+    let ref_len = uint(b, s5 + 37, 4)
+    let len_inc = uint(b, s5 + 41, 1)
+    let last_len = uint(b, s5 + 42, 4)
+    let bits_len = uint(b, s5 + 46, 1)
+    var at = 0
+    var order = 0
+    var ospd = 0
+    var firsts: i64[] = []
+    var gmin = 0
+    if tpl == 3 {
+        order = uint(b, s5 + 47, 1)
+        ospd = uint(b, s5 + 48, 1)
+        if order != 1 && order != 2 { return Err("spatial differencing of order {order} (1 and 2 are read)") }
+        for k in 0..order {
+            firsts.push(uint(data, k * ospd, ospd))
+        }
+        gmin = sint(data, order * ospd, ospd)
+        at = (order + 1) * ospd
+    }
+    let pad = |bits: i64| (bits + 7) / 8 * 8
+    var bit = at * 8
+    let refs = unpack(data, ng, nb, bit, p2)
+    bit += pad(ng * nb)
+    let widths = unpack(data, ng, bits_width, bit, p2) + ref_width
+    bit += pad(ng * bits_width)
+    var lens = unpack(data, ng, bits_len, bit, p2) * len_inc + ref_len
+    bit += pad(ng * bits_len)
+    if ng > 0 {
+        lens = tensor.concat([lens[0..ng - 1], tensor.from([last_len]).to(i64)])
+    }
+    let total = lens.sum().item()
+    if total != n { return Err("the groups hold {total} values, the section says {n}") }
+    // each value's group: 1 where a group starts, summed along
+    let starts = lens.cumsum(0) - lens
+    let marks = tensor.zeros(n + 1).to(i64).scatter_add(0, starts, tensor.ones(ng).to(i64))
+    let gidx = marks[0..n].cumsum(0) - 1
+    let gbits = (lens * widths).cumsum(0) - lens * widths + bit
+    let k = tensor.arange(n).to(i64)
+    let w = widths.index_select(gidx)
+    let pos = gbits.index_select(gidx) + (k - starts.index_select(gidx)) * w
+    var x = unpack_at(data, pos, w, p2) + refs.index_select(gidx)
+    if tpl == 3 {
+        // undo the differencing: the first `order` values are given, the rest are differences
+        x = x + gmin
+        if order == 1 {
+            x = tensor.concat([tensor.from([firsts[0]]).to(i64), x[1..n].cumsum(0) + firsts[0]])
+        } else {
+            let g = x[2..n].cumsum(0) + (firsts[1] - firsts[0])
+            x = tensor.concat([tensor.from(firsts).to(i64), g.cumsum(0) + firsts[1]])
+        }
+    }
+    return Ok(scale_values(x, r, e, d))
+}
+
+/// The whole numbers stored by JPEG 2000 (5.40), PNG (5.41) or CCSDS (5.42) packing, in order.
+fn decode_packed(tpl: i64, data: any, n: i64, bits: i64, flags: i64, block: i64, rsi: i64) -> any {
+    let x = if tpl == 40 { media.decode_jpeg2000(data) } else if tpl == 41 { png_values(media.decode_png_samples(data)) } else { media.decode_aec(data, count: n, bits: bits, block: block, rsi: rsi, flags: flags) }
+    return x.reshape(x.numel())
+}
+
+/// The numbers in a PNG's samples: grey images as they are, and RGB or RGBA (what 24 and 32
+/// bits per value are stored as) with their 8-bit channels joined, the first one highest.
+fn png_values(x: any) -> any {
+    if x.shape.len() == 2 { return x }
+    let c = x.shape[2]
+    let rows = x.reshape(x.shape[0] * x.shape[1], c).T
+    var v = rows[0]
+    for k in 1..c {
+        v = v * 256 + rows[k]
+    }
+    return v
+}
+
+/// 2^(e - 127) for e = 0 to 255, exactly (f64).
+fn pow2_float() -> any {
+    var xs: f64[] = []
+    for e in 0..256 {
+        xs.push(pow(2.0, (e - 127) as f64))
+    }
+    return tensor.from(xs).to(f64)
+}
+
+/// `t` with its first axis the other way round.
+fn flip_rows(t: any) -> any {
+    let n = t.shape[0]
+    return t.index_select(tensor.arange(n).to(i64) * -1 + (n - 1))
+}
+
+/// The values of a field laid out on its grid: `n` decoded numbers for the points the bitmap
+/// marks (all points without one), missing ones NaN, as [Nj, Ni] in the file's row order.
+fn place(vals: any, has_bitmap: bool, bitmap: any, m: Message) -> any {
+    var full = vals
+    if has_bitmap {
+        let idx = (bitmap.cumsum(0) - 1).clamp(0, max(vals.shape[0] - 1, 0))
+        let got = if vals.shape[0] > 0 { vals.index_select(idx) } else { tensor.zeros(m.points).to(f64) }
+        full = where(bitmap.eq(1), got, 0.0 / 0.0)
+    }
+    if m.pl.len() > 0 {
+        // a reduced grid: one row after another, each as long as `pl` says
+        return full.reshape(1, m.points)
+    }
+    if m.scan % 64 >= 32 {
+        // adjacent points along j (columns first)
+        return full.reshape(m.ni, m.nj).T
+    }
+    var v = full.reshape(m.nj, m.ni)
+    if m.scan % 32 >= 16 && m.nj > 1 {
+        // every other row runs the other way (boustrophedon): turn those back
+        var rows: any[] = []
+        for j in 0..m.nj {
+            rows.push(if j % 2 == 1 { flip_rows(v[j]) } else { v[j] })
+        }
+        v = tensor.stack(rows)
+    }
+    return v
+}
+
+// ------------------------------------------------------------------ edition 1
+
+/// An IBM System/360 single (GRIB edition 1's reference values) at `at`.
+fn ibm32(b: any, at: i64) -> f64 {
+    let u = uint(b, at, 4)
+    let s = if u >= 2147483648 { -1.0 } else { 1.0 }
+    let e = (u / 16777216) % 128
+    let m = u % 16777216
+    return s * (m as f64) / 16777216.0 * pow(16.0, (e - 64) as f64)
+}
+
+/// A sign-and-magnitude integer of `n` bytes (as GRIB edition 1 writes them).
+fn sint1(b: any, at: i64, n: i64) -> i64 = sint(b, at, n)
+
+/// GRIB1 table 2 (WMO, version 2/3) to GRIB2's discipline/category/number, for the names.
+fn table2_key(p: i64) -> str {
+    let t = {"11": "0/0/0", "13": "0/0/2", "17": "0/0/6", "51": "0/1/0", "52": "0/1/1", "54": "0/1/3", "61": "0/1/8", "59": "0/1/52",
+             "31": "0/2/0", "32": "0/2/1", "33": "0/2/2", "34": "0/2/3", "39": "0/2/8", "40": "0/2/9", "41": "0/2/10", "1": "0/3/0",
+             "2": "0/3/1", "7": "0/3/5", "71": "0/6/1", "157": "0/7/6", "20": "0/19/0", "100": "10/0/3"}
+    return t.get(str(p)) ?? ""
+}
+
+/// GRIB1 level types (table 3) as GRIB2 surface types (code table 4.5), -1 for the others.
+fn level_type_of(t: i64) -> i64 {
+    if t == 1 { return 1 }
+    if t == 100 { return 100 }
+    if t == 102 { return 101 }
+    if t == 103 { return 102 }
+    if t == 105 { return 103 }
+    if t == 107 { return 104 }
+    if t == 109 { return 105 }
+    if t == 111 { return 106 }
+    if t == 200 { return 200 }
+    return -1
+}
+
+/// One GRIB edition 1 message at `at` (`total` bytes): sections 1 (product), 2 (grid: regular
+/// latitude/longitude, Gaussian (regular or reduced), Mercator, Lambert conformal, polar
+/// stereographic), 3 (bitmap) and 4 (grid-point data, simple packing).
+fn parse1(b: any, at: i64, total: i64, p2: any) -> Result<Message, str> {
+    var m = Message { offset: at, field: 0, discipline: 0, centre: 0, year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, grid_template: -1, points: 0, ni: 0, nj: 0, lat1: 0.0, lon1: 0.0, lat2: 0.0, lon2: 0.0, di: 0.0, dj: 0.0, scan: 0, product_template: -1, category: 0, number: 0, name: "", description: "", unit: "", level_type: 0, level: 0.0, forecast_unit: 0, forecast_time: 0, packing_template: -1, bits: 0, count: 0, missing: 0, values: None, edition: 1 }
+    // section 1, the product
+    let s1 = at + 8
+    let len1 = uint(b, s1, 3)
+    m.centre = uint(b, s1 + 4, 1)
+    let flags = uint(b, s1 + 7, 1)
+    m.parameter1 = uint(b, s1 + 8, 1)
+    m.level_type1 = uint(b, s1 + 9, 1)
+    let lt = m.level_type1
+    let lv = uint(b, s1 + 10, 2)
+    m.level_type = level_type_of(lt)
+    m.level = if lt == 100 { (lv as f64) * 100.0 } else if lt == 107 { (lv as f64) / 10000.0 } else if lt == 1 || lt == 102 || lt == 200 { 0.0 } else { lv as f64 }
+    let century = uint(b, s1 + 24, 1)
+    m.year = (century - 1) * 100 + uint(b, s1 + 12, 1)
+    m.month = uint(b, s1 + 13, 1)
+    m.day = uint(b, s1 + 14, 1)
+    m.hour = uint(b, s1 + 15, 1)
+    m.minute = uint(b, s1 + 16, 1)
+    m.forecast_unit = uint(b, s1 + 17, 1)
+    let range = uint(b, s1 + 20, 1)
+    m.forecast_time = if range == 10 { uint(b, s1 + 18, 2) } else { uint(b, s1 + 18, 1) }
+    let d = sint1(b, s1 + 26, 2)
+    let key = table2_key(m.parameter1)
+    let names = param_table()
+    if key != "" && names.contains_key(key) {
+        let n = names[key]
+        m.name = n[0]
+        m.description = n[1]
+        m.unit = n[2]
+        let parts = key.split("/")
+        m.discipline = parts[0] as i64
+        m.category = parts[1] as i64
+        m.number = parts[2] as i64
+    } else {
+        m.name = "var{m.parameter1}"
+        m.description = "parameter {m.parameter1} of table 2 (version {uint(b, s1 + 3, 1)})"
+    }
+    var s = s1 + len1
+    // section 2, the grid
+    if flags < 128 { return Err("the edition 1 message at byte {at} has no grid section (a predefined grid {uint(b, s1 + 6, 1)}); only messages that describe their grid are read") }
+    let len2 = uint(b, s, 3)
+    let kind = uint(b, s + 5, 1)
+    let deg = |o: i64| (sint1(b, s + o, 3) as f64) * 0.001
+    m.ni = uint(b, s + 6, 2)
+    m.nj = uint(b, s + 8, 2)
+    m.lat1 = deg(10)
+    m.lon1 = deg(13)
+    let res = uint(b, s + 16, 1)
+    m.grid_relative = res % 16 >= 8
+    if res % 128 >= 64 {
+        m.earth_a = 6378160.0
+        m.earth_f = 1.0 / 297.0
+    }
+    if kind == 0 || kind == 4 {
+        m.grid_template = if kind == 0 { 0 } else { 40 }
+        m.lat2 = deg(17)
+        m.lon2 = deg(20)
+        let di = uint(b, s + 23, 2)
+        m.di = if di == 65535 { 0.0 } else { (di as f64) * 0.001 }
+        let dj = uint(b, s + 25, 2)
+        if kind == 4 { m.gaussian_n = dj } else { m.dj = if dj == 65535 { 0.0 } else { (dj as f64) * 0.001 } }
+        m.scan = uint(b, s + 27, 1)
+        if m.ni == 65535 {
+            // a reduced grid: the points on each row, after any vertical coordinates
+            let nv = uint(b, s + 3, 1)
+            let pv = uint(b, s + 4, 1)
+            var pl: i64[] = []
+            for r in 0..m.nj {
+                pl.push(uint(b, s + pv - 1 + 4 * nv + 2 * r, 2))
+            }
+            m.pl = pl
+            m.ni = 0
+        }
+    } else if kind == 1 {
+        m.grid_template = 10
+        m.lat2 = deg(17)
+        m.lon2 = deg(20)
+        m.lad = deg(23)
+        m.scan = uint(b, s + 27, 1)
+        m.dx = uint(b, s + 28, 3) as f64
+        m.dy = uint(b, s + 31, 3) as f64
+    } else if kind == 3 || kind == 5 {
+        m.grid_template = if kind == 3 { 30 } else { 20 }
+        m.lov = deg(17)
+        m.dx = uint(b, s + 20, 3) as f64
+        m.dy = uint(b, s + 23, 3) as f64
+        m.south_pole = uint(b, s + 26, 1) >= 128
+        m.scan = uint(b, s + 27, 1)
+        if kind == 3 {
+            m.latin1 = deg(28)
+            m.latin2 = deg(31)
+        } else {
+            // (edition 1 polar stereographic grids are true at 60 degrees)
+            m.lad = if m.south_pole { -60.0 } else { 60.0 }
+        }
+    } else {
+        return Err("the edition 1 message at byte {at} is on grid type {kind} (data representation type); 0 (latitude/longitude), 1 (Mercator), 3 (Lambert), 4 (Gaussian) and 5 (polar stereographic) are read")
+    }
+    if m.grid_template == 10 || m.grid_template == 20 || m.grid_template == 30 {
+        m.di = m.dx
+        m.dj = m.dy
+    }
+    m.points = m.ni * m.nj
+    for x in m.pl { m.points += x }
+    s += len2
+    // section 3, the bitmap
+    var has_bitmap = false
+    var bitmap: any = None
+    var n = m.points
+    if flags % 128 >= 64 {
+        let len3 = uint(b, s, 3)
+        if uint(b, s + 4, 2) != 0 { return Err("the edition 1 message at byte {at} uses predefined bitmap {uint(b, s + 4, 2)}, which is not read") }
+        let bm = unpack(b[s + 6..s + len3], m.points, 1, 0, p2)
+        n = bm.sum().item()
+        bitmap = bm
+        has_bitmap = true
+        s += len3
+    }
+    // section 4, the data
+    let len4 = uint(b, s, 3)
+    let bflags = uint(b, s + 3, 1)
+    if bflags >= 64 { return Err("the edition 1 message at byte {at} has {if bflags >= 128 { "spherical harmonic" } else { "complex (second order)" }} packing; grid-point simple packing is read") }
+    let e = sint1(b, s + 4, 2)
+    let r = ibm32(b, s + 6)
+    m.bits = uint(b, s + 10, 1)
+    m.packing_template = 0
+    let x = if m.bits == 0 { tensor.zeros(n).to(i64) } else { unpack(b[s + 11..s + len4], n, m.bits, 0, p2) }
+    m.count = n
+    m.missing = m.points - n
+    m.values = place(scale_values(x, r, e, d), has_bitmap, bitmap, m)
+    return Ok(m)
+}
+
+/// Every field of every GRIB message (editions 1 and 2) in the file at `path`, decoded.
+pub fn read(path: str) -> Result<Message[], str> {
+    let b = tensor.from_file(path, dtype: u8)
+    return parse(b)
+}
+
+/// Every field of the GRIB messages (editions 1 and 2) in `b` (bytes as a u8 tensor).
+pub fn parse(b: any) -> Result<Message[], str> {
+    let p2 = pow2_table()
+    let size = b.shape[0]
+    var out: Message[] = []
+    var at = 0
+    while at + 16 <= size {
+        // find "GRIB" (files may have bytes between messages)
+        if uint(b, at, 4) != 1196575042 {
+            at += 1
+            continue
+        }
+        let edition = uint(b, at + 7, 1)
+        if edition == 1 {
+            let total1 = uint(b, at + 4, 3)
+            if at + total1 > size { return Err("the edition 1 message at byte {at} says it is {total1} bytes, but the file ends {size - at} bytes after it starts") }
+            out.push(parse1(b, at, total1, p2)?)
+            at += total1
+            continue
+        }
+        if edition != 2 {
+            return Err("the message at byte {at} is GRIB edition {edition}; editions 1 and 2 are read")
+        }
+        let total = uint(b, at + 8, 8)
+        if at + total > size { return Err("the message at byte {at} says it is {total} bytes, but the file ends {size - at} bytes after it starts") }
+        var m = Message { offset: at, field: 0, discipline: uint(b, at + 6, 1), centre: 0, year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, grid_template: 0, points: 0, ni: 0, nj: 0, lat1: 0.0, lon1: 0.0, lat2: 0.0, lon2: 0.0, di: 0.0, dj: 0.0, scan: 0, product_template: 0, category: 0, number: 0, name: "", description: "", unit: "", level_type: 0, level: 0.0, forecast_unit: 0, forecast_time: 0, packing_template: 0, bits: 0, count: 0, missing: 0, values: None }
+        var s = at + 16
+        var s5 = -1
+        var bitmap: any = None
+        var has_bitmap = false
+        var count = 0
+        while s + 4 <= at + total {
+            if uint(b, s, 4) == 926365495 {
+                // "7777": the end of the message
+                break
+            }
+            let len = uint(b, s, 4)
+            let num = uint(b, s + 4, 1)
+            if len < 5 || s + len > at + total { return Err("section {num} of the message at byte {at} has a bad length ({len})") }
+            if num == 1 {
+                m.centre = uint(b, s + 5, 2)
+                m.year = uint(b, s + 12, 2)
+                m.month = uint(b, s + 14, 1)
+                m.day = uint(b, s + 15, 1)
+                m.hour = uint(b, s + 16, 1)
+                m.minute = uint(b, s + 17, 1)
+                m.second = uint(b, s + 18, 1)
+            } else if num == 3 {
+                m = read_grid(b, s, m)
+            } else if num == 4 {
+                m = read_product(b, s, m)
+            } else if num == 5 {
+                s5 = s
+                count = uint(b, s + 5, 4)
+                m.packing_template = uint(b, s + 9, 2)
+                m.bits = if m.packing_template == 4 { 32 } else { uint(b, s + 19, 1) }
+            } else if num == 6 {
+                let ind = uint(b, s + 5, 1)
+                if ind == 0 {
+                    bitmap = unpack(b[s + 6..s + len], m.points, 1, 0, p2)
+                    has_bitmap = true
+                } else if ind == 255 {
+                    has_bitmap = false
+                } else if ind != 254 {
+                    return Err("bitmap {ind} (a predefined one) is not read")
+                }
+            } else if num == 7 {
+                if s5 < 0 { return Err("the message at byte {at} has data (section 7) before its representation (section 5)") }
+                let vals = read_values(b, s5, s, len, count, p2)?
+                m.count = count
+                m.missing = m.points - count
+                m.values = place(vals, has_bitmap, bitmap, m)
+                out.push(m)
+                m.field += 1
+            }
+            s += len
+        }
+        at += total
+    }
+    return Ok(out)
+}
+
+/// The first field named `name` (`UGRD`, `TMP`, ...), at `level` if given (Pa for isobaric
+/// levels, m above ground for heights).
+pub fn find(msgs: Message[], name: str, level: f64 = -1.0) -> Result<Message, str> {
+    for m in msgs {
+        if m.name == name && (level < 0.0 || m.level == level) {
+            return Ok(m)
+        }
+    }
+    var have: str[] = []
+    for m in msgs {
+        have.push("{m.name} at {m.level_name()}")
+    }
+    return Err("no {name}{if level >= 0.0 { " at level {level}" } else { "" }} in these messages (they hold: {have.join(", ")})")
+}

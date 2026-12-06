@@ -1,0 +1,322 @@
+{
+ "asset": {
+  "version": "2.0",
+  "generator": "scene3d tests/ref/make_gltf_ext.py"
+ },
+ "extensionsUsed": [
+  "KHR_lights_punctual",
+  "KHR_texture_transform"
+ ],
+ "scene": 0,
+ "scenes": [
+  {
+   "nodes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "name": "ground",
+   "mesh": 0
+  },
+  {
+   "name": "point",
+   "translation": [
+    0.5,
+    1.0,
+    0.25
+   ],
+   "extensions": {
+    "KHR_lights_punctual": {
+     "light": 0
+    }
+   }
+  },
+  {
+   "name": "spot",
+   "translation": [
+    -1.0,
+    2.0,
+    0.0
+   ],
+   "rotation": [
+    -0.7071067811865475,
+    -0.0,
+    -0.0,
+    0.7071067811865476
+   ],
+   "extensions": {
+    "KHR_lights_punctual": {
+     "light": 1
+    }
+   }
+  },
+  {
+   "name": "sun",
+   "rotation": [
+    -0.49999999999999994,
+    -0.0,
+    -0.0,
+    0.8660254037844387
+   ],
+   "extensions": {
+    "KHR_lights_punctual": {
+     "light": 2
+    }
+   }
+  },
+  {
+   "name": "eye",
+   "translation": [
+    0.0,
+    3.0,
+    5.0
+   ],
+   "rotation": [
+    -0.24740395925452294,
+    -0.0,
+    -0.0,
+    0.9689124217106447
+   ],
+   "camera": 0
+  },
+  {
+   "name": "map",
+   "translation": [
+    0.0,
+    10.0,
+    0.0
+   ],
+   "rotation": [
+    -0.7071067811865475,
+    -0.0,
+    -0.0,
+    0.7071067811865476
+   ],
+   "camera": 1
+  }
+ ],
+ "cameras": [
+  {
+   "name": "eye",
+   "type": "perspective",
+   "perspective": {
+    "yfov": 0.7,
+    "aspectRatio": 1.5,
+    "znear": 0.1
+   }
+  },
+  {
+   "name": "map",
+   "type": "orthographic",
+   "orthographic": {
+    "xmag": 2.5,
+    "ymag": 2.0,
+    "znear": 0.5,
+    "zfar": 20.0
+   }
+  }
+ ],
+ "extensions": {
+  "KHR_lights_punctual": {
+   "lights": [
+    {
+     "name": "lamp",
+     "type": "point",
+     "color": [
+      1.0,
+      0.5,
+      0.25
+     ],
+     "intensity": 10.0,
+     "range": 5.0
+    },
+    {
+     "name": "torch",
+     "type": "spot",
+     "color": [
+      0.2,
+      0.4,
+      1.0
+     ],
+     "intensity": 20.0,
+     "spot": {
+      "innerConeAngle": 0.2,
+      "outerConeAngle": 0.5
+     }
+    },
+    {
+     "name": "sky",
+     "type": "directional",
+     "color": [
+      1.0,
+      1.0,
+      0.9
+     ],
+     "intensity": 2.0
+    }
+   ]
+  }
+ },
+ "meshes": [
+  {
+   "name": "ground",
+   "primitives": [
+    {
+     "material": 0,
+     "indices": 4,
+     "attributes": {
+      "POSITION": 0,
+      "NORMAL": 1,
+      "TEXCOORD_0": 2,
+      "TEXCOORD_1": 3
+     }
+    }
+   ]
+  }
+ ],
+ "materials": [
+  {
+   "name": "two samplers",
+   "pbrMetallicRoughness": {
+    "baseColorTexture": {
+     "index": 0
+    },
+    "metallicFactor": 0.0,
+    "roughnessFactor": 1.0
+   },
+   "emissiveFactor": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "emissiveTexture": {
+    "index": 1,
+    "extensions": {
+     "KHR_texture_transform": {
+      "offset": [
+       0.25,
+       -0.5
+      ],
+      "rotation": 0.3,
+      "scale": [
+       2.0,
+       0.5
+      ],
+      "texCoord": 1
+     }
+    }
+   }
+  }
+ ],
+ "textures": [
+  {
+   "sampler": 0,
+   "source": 0
+  },
+  {
+   "sampler": 1,
+   "source": 0
+  }
+ ],
+ "samplers": [
+  {
+   "magFilter": 9728,
+   "minFilter": 9728,
+   "wrapS": 33071,
+   "wrapT": 33071
+  },
+  {
+   "magFilter": 9729,
+   "minFilter": 9729,
+   "wrapS": 10497,
+   "wrapT": 33648
+  }
+ ],
+ "images": [
+  {
+   "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAGElEQVR4nGP4DwQMDAz/YTQDMgdME1QBAD9LJ9mR1T8kAAAAAElFTkSuQmCC"
+  }
+ ],
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 4,
+   "type": "VEC3",
+   "min": [
+    -2,
+    0,
+    -2
+   ],
+   "max": [
+    2,
+    0,
+    2
+   ]
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5126,
+   "count": 4,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 2,
+   "componentType": 5126,
+   "count": 4,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 3,
+   "componentType": 5126,
+   "count": 4,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 4,
+   "componentType": 5123,
+   "count": 6,
+   "type": "SCALAR"
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 48
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 48,
+   "byteLength": 48
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 96,
+   "byteLength": 32
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 128,
+   "byteLength": 32
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 160,
+   "byteLength": 12
+  }
+ ],
+ "buffers": [
+  {
+   "byteLength": 174,
+   "uri": "data:application/octet-stream;base64,AAAAwAAAAAAAAADAAAAAQAAAAAAAAADAAAAAQAAAAAAAAABAAAAAwAAAAAAAAABAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AAAAAAAAgD8AAAAAAAAAAAAAAEAAAAAAAAAAQAAAAEAAAAAAAAAAQAAAAgABAAAAAwACAAAA"
+  }
+ ]
+}

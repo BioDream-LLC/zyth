@@ -1,0 +1,400 @@
+//! Effects after drawing (STATUS item 52): the scene is drawn on an HDR surface (`post.hdr`,
+//! `rgba16f`), then one call turns it into the picture on the screen: temporal anti-aliasing
+//! (TAA), bloom, tone mapping with exposure, outlines around the selected objects and FXAA.
+//!
+//!     use scene3d.post.{Post}
+//!     var post = Post.new(w)                       // w: the window (or a surface)
+//!     post.taa = true
+//!     post.bloom = 0.05
+//!     w.run { f ->
+//!         var cam = camera_now()
+//!         cam.jitter = post.jitter()                // a different sub-pixel offset each frame
+//!         r.prepare(cam)                            // r = Renderer.new(post.hdr)
+//!         post.hdr.frame { g -> r.draw(g) }
+//!         post.apply(f, cam, depth: r.depth(), mask: r.mask(), motion: r.motion())
+//!     }
+//!
+//! - Tone mapping: "neutral" (Khronos PBR Neutral, the default), "aces" (Narkowicz's fit of the
+//!   ACES curve), "reinhard" (on luminance), "none" (clamped); then `exposure` and the sRGB
+//!   curve of the output surface.
+//! - Bloom: what is brighter than `bloom_threshold` (soft knee) spreads through five halving
+//!   levels and back up (a tent filter on the way up), added with strength `bloom`.
+//! - TAA: the camera is jittered by a Halton (2, 3) sequence of 8; each frame is blended with
+//!   the history (1/n for the first frames, then `taa_blend`), the history reprojected by the
+//!   motion vectors where an object is seen (`motion: r.motion()`, so moving and animated
+//!   objects keep their history) and elsewhere through the depth surface and the last frame's
+//!   camera, and clamped to the colours around the pixel.
+//! - Outlines: where the mask (`Renderer.mask()`: white where selected objects are seen) ends,
+//!   `outline_width` pixels wide in `outline_color`.
+//! - FXAA: the compact form of Lottes's FXAA (one pass, luma edges, a blend along the edge),
+//!   on the tone-mapped picture.
+
+use zyth.gfx
+use scene3d.mat.{invert}
+use scene3d.pbr.{Camera}
+
+const VS_WGSL: str = r"""
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: VO;
+    v.pos = vec4f(p[i], 0.0, 1.0);
+    v.uv = vec2f(p[i].x * 0.5 + 0.5, 0.5 - p[i].y * 0.5);
+    return v;
+}
+fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
+"""
+
+// bloom: the bright part, at half size (13 taps: a 4 x 4 box with the corners, as in
+// Jimenez's "Next generation post processing in Call of Duty")
+const BLOOM_DOWN_WGSL: str = r"""
+struct U { k: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+fn tap(uv: vec2f) -> vec3f { return textureSampleLevel(src, smp, uv, 0.0).rgb; }
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let t = 1.0 / vec2f(textureDimensions(src));
+    let a = tap(v.uv + t * vec2f(-2.0, -2.0)); let b = tap(v.uv + t * vec2f(0.0, -2.0)); let c = tap(v.uv + t * vec2f(2.0, -2.0));
+    let d = tap(v.uv + t * vec2f(-2.0, 0.0)); let e = tap(v.uv); let f = tap(v.uv + t * vec2f(2.0, 0.0));
+    let g = tap(v.uv + t * vec2f(-2.0, 2.0)); let h = tap(v.uv + t * vec2f(0.0, 2.0)); let i = tap(v.uv + t * vec2f(2.0, 2.0));
+    let j = tap(v.uv + t * vec2f(-1.0, -1.0)); let k = tap(v.uv + t * vec2f(1.0, -1.0));
+    let l = tap(v.uv + t * vec2f(-1.0, 1.0)); let m = tap(v.uv + t * vec2f(1.0, 1.0));
+    var c0 = e * 0.125 + (a + c + g + i) * 0.03125 + (b + d + f + h) * 0.0625 + (j + k + l + m) * 0.125;
+    if (u.k.x > 0.5) {
+        // the first level: keep what is above the threshold (soft knee of half its width)
+        let th = u.k.y;
+        let br = max(c0.r, max(c0.g, c0.b));
+        let knee = th * 0.5;
+        var soft = clamp(br - th + knee, 0.0, 2.0 * knee);
+        soft = soft * soft / (4.0 * knee + 1e-5);
+        c0 = c0 * max(soft, br - th) / max(br, 1e-5);
+    }
+    return vec4f(c0, 1.0);
+}
+"""
+
+// bloom on the way up: a 3 x 3 tent of the smaller level, plus this level
+const BLOOM_UP_WGSL: str = r"""
+@group(0) @binding(0) var small: texture_2d<f32>;
+@group(0) @binding(1) var here: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+fn tap(uv: vec2f) -> vec3f { return textureSampleLevel(small, smp, uv, 0.0).rgb; }
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let t = 1.0 / vec2f(textureDimensions(small));
+    var s = tap(v.uv) * 4.0;
+    s += (tap(v.uv + vec2f(t.x, 0.0)) + tap(v.uv - vec2f(t.x, 0.0)) + tap(v.uv + vec2f(0.0, t.y)) + tap(v.uv - vec2f(0.0, t.y))) * 2.0;
+    s += tap(v.uv + t) + tap(v.uv - t) + tap(v.uv + vec2f(t.x, -t.y)) + tap(v.uv + vec2f(-t.x, t.y));
+    return vec4f(s / 16.0 + textureSampleLevel(here, smp, v.uv, 0.0).rgb, 1.0);
+}
+"""
+
+// TAA: this frame blended with the reprojected history, clamped to this frame's neighbours
+const TAA_WGSL: str = r"""
+struct U { inv_vp: mat4x4f, prev_vp: mat4x4f, k: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var cur: texture_2d<f32>;
+@group(0) @binding(2) var hist: texture_2d<f32>;
+// (bound as a float texture, not texture_depth_2d: wgpu's GL backend cannot load from depth
+// textures, and WebGPU lets a depth texture be an unfilterable float one)
+@group(0) @binding(3) var depth: texture_2d<f32>;
+@group(0) @binding(4) var smp: sampler;
+// motion vectors (Renderer.motion(): xy the change of texture coordinates, a 1 where an object
+// is seen); u.k.y = 1 when they are given
+@group(0) @binding(5) var motion: texture_2d<f32>;
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let sz = vec2i(textureDimensions(cur));
+    let p = vec2i(v.pos.xy);
+    let c = textureLoad(cur, p, 0).rgb;
+    if (u.k.x <= 0.0) { return vec4f(c, 1.0); }
+    var lo = c;
+    var hi = c;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let n = textureLoad(cur, clamp(p + vec2i(x, y), vec2i(0), sz - 1), 0).rgb;
+            lo = min(lo, n);
+            hi = max(hi, n);
+        }
+    }
+    // where this pixel was in the last frame: by its motion vector where an object is seen,
+    // else by the scene's depth through both cameras
+    let d = textureLoad(depth, p, 0).r;
+    let ndc = vec4f(v.uv.x * 2.0 - 1.0, 1.0 - v.uv.y * 2.0, d, 1.0);
+    let w = u.inv_vp * ndc;
+    let q = u.prev_vp * vec4f(w.xyz / w.w, 1.0);
+    var puv = vec2f(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5);
+    let mv = textureLoad(motion, clamp(p, vec2i(0), vec2i(textureDimensions(motion)) - 1), 0);
+    if (u.k.y > 0.5 && mv.a > 0.5) { puv = v.uv - mv.xy; }
+    if (puv.x < 0.0 || puv.x > 1.0 || puv.y < 0.0 || puv.y > 1.0) { return vec4f(c, 1.0); }
+    let h = clamp(textureSampleLevel(hist, smp, puv, 0.0).rgb, lo, hi);
+    return vec4f(mix(h, c, u.k.x), 1.0);
+}
+"""
+
+// the last pass: exposure, bloom, tone map, outlines; sRGB-encoded out when FXAA follows
+const FINAL_WGSL: str = r"""
+struct U { k: vec4f, outline: vec4f, look: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var bloom: texture_2d<f32>;
+@group(0) @binding(3) var mask: texture_2d<f32>;
+@group(0) @binding(4) var smp: sampler;
+fn neutral(c: vec3f) -> vec3f {
+    let start = 0.8 - 0.04;
+    let lo = min(c.r, min(c.g, c.b));
+    let off = select(0.04, lo - 6.25 * lo * lo, lo < 0.08);
+    let y = c - off;
+    let peak = max(y.r, max(y.g, y.b));
+    if (peak < start) { return y; }
+    let d = 1.0 - start;
+    let np = 1.0 - d * d / (peak + d - start);
+    let g = 1.0 - 1.0 / (0.15 * (peak - np) + 1.0);
+    return mix(y * (np / peak), vec3f(np), g);
+}
+fn aces(c: vec3f) -> vec3f { return clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), vec3f(0.0), vec3f(1.0)); }
+fn reinhard(c: vec3f) -> vec3f { let l = luma(c); return c / (1.0 + l); }
+fn srgb(c: vec3f) -> vec3f { return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308)); }
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    // u.k = (exposure, tone map (0 none, 1 neutral, 2 aces, 3 reinhard), bloom strength, encode sRGB)
+    let p = vec2i(v.pos.xy);
+    var c = textureLoad(src, p, 0).rgb;
+    if (u.k.z > 0.0) { c += textureSampleLevel(bloom, smp, v.uv, 0.0).rgb * u.k.z; }
+    c = max(c * u.k.x, vec3f(0.0));
+    if (u.k.y > 2.5) { c = reinhard(c); } else if (u.k.y > 1.5) { c = aces(c); } else if (u.k.y > 0.5) { c = neutral(c); }
+    c = clamp(c, vec3f(0.0), vec3f(1.0));
+    // u.outline = colour, width (pixels); u.look.x = 1 when there is a mask
+    if (u.look.x > 0.5 && u.outline.w > 0.0) {
+        let sz = vec2i(textureDimensions(mask));
+        let inside = textureLoad(mask, p, 0).r > 0.5;
+        if (!inside) {
+            var near = 0.0;
+            let r = i32(ceil(u.outline.w));
+            for (var y = -r; y <= r; y++) {
+                for (var x = -r; x <= r; x++) {
+                    let dd = length(vec2f(f32(x), f32(y)));
+                    if (dd <= u.outline.w + 0.5) {
+                        let m = textureLoad(mask, clamp(p + vec2i(x, y), vec2i(0), sz - 1), 0).r;
+                        near = max(near, m * clamp(u.outline.w + 0.5 - dd, 0.0, 1.0));
+                    }
+                }
+            }
+            c = mix(c, u.outline.rgb, near);
+        }
+    }
+    if (u.k.w > 0.5) { c = srgb(c); }
+    return vec4f(c, 1.0);
+}
+"""
+
+// FXAA, the compact one-pass form (reads sRGB-encoded colours, writes linear ones)
+const FXAA_WGSL: str = r"""
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+fn lin(c: vec3f) -> vec3f { return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)); }
+fn at(uv: vec2f) -> vec3f { return textureSampleLevel(src, smp, uv, 0.0).rgb; }
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let t = 1.0 / vec2f(textureDimensions(src));
+    let nw = luma(at(v.uv + vec2f(-1.0, -1.0) * t));
+    let ne = luma(at(v.uv + vec2f(1.0, -1.0) * t));
+    let sw = luma(at(v.uv + vec2f(-1.0, 1.0) * t));
+    let se = luma(at(v.uv + vec2f(1.0, 1.0) * t));
+    let mc = at(v.uv);
+    let m = luma(mc);
+    let lo = min(m, min(min(nw, ne), min(sw, se)));
+    let hi = max(m, max(max(nw, ne), max(sw, se)));
+    // flat: nothing to smooth (and left exactly as it was)
+    if (hi - lo < max(0.0312, hi * 0.125)) { return vec4f(lin(mc), 1.0); }
+    var dir = vec2f(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));
+    let reduce = max((nw + ne + sw + se) * 0.25 * 0.125, 1.0 / 128.0);
+    let rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+    dir = clamp(dir * rcp, vec2f(-8.0), vec2f(8.0)) * t;
+    let a = 0.5 * (at(v.uv + dir * (1.0 / 3.0 - 0.5)) + at(v.uv + dir * (2.0 / 3.0 - 0.5)));
+    let b = a * 0.5 + 0.25 * (at(v.uv - dir * 0.5) + at(v.uv + dir * 0.5));
+    let lb = luma(b);
+    if (lb < lo || lb > hi) { return vec4f(lin(a), 1.0); }
+    return vec4f(lin(b), 1.0);
+}
+"""
+
+/// The chain of effects between an HDR scene and the screen.
+pub struct Post {
+    width: i64,
+    height: i64,
+    /// draw the scene here (`rgba16f`, with a depth buffer)
+    hdr: any,
+    exposure: f64 = 1.0,
+    /// "neutral", "aces", "reinhard" or "none"
+    tonemap: str = "neutral",
+    /// bloom strength (0: off) and threshold
+    bloom: f64 = 0.0,
+    bloom_threshold: f64 = 1.0,
+    fxaa: bool = false,
+    taa: bool = false,
+    /// how much of each new frame goes into the TAA history once it has settled
+    taa_blend: f64 = 0.1,
+    outline_color: f64[] = [1.0, 0.6, 0.1],
+    outline_width: f64 = 2.0,
+    /// frames since TAA started (or the camera jumped: `reset()`)
+    frames: i64 = 0,
+    sampler: any,
+    down: any[] = [],
+    down_pipes: any[] = [],
+    down_u: any[] = [],
+    up: any[] = [],
+    up_pipes: any[] = [],
+    history: any[] = [],
+    taa_pipes: any[] = [],
+    taa_u: any[] = [],
+    current: i64 = 0,
+    prev_vp: f64[] = [],
+    ldr: any,
+    final_ldr: any = None,
+    final_out: any = None,
+    fxaa_pipe: any = None,
+    final_u: any,
+    black: any,
+    no_depth: any,
+}
+
+fn pipe(s: any, code: str) -> any = s.pipeline(gfx.shader(VS_WGSL + code))
+
+/// The Halton sequence's `i`-th number in base `b` (0 to 1).
+pub fn halton(i: i64, b: i64) -> f64 {
+    var f = 1.0
+    var r = 0.0
+    var n = i
+    while n > 0 {
+        f = f / (b as f64)
+        r += f * ((n % b) as f64)
+        n = n / b
+    }
+    return r
+}
+
+impl Post {
+    /// The effects for the picture on `target` (a window or a surface): the scene is drawn on
+    /// `post.hdr`, of the same size.
+    pub fn new(target: any) -> Post {
+        let width = target.width
+        let height = target.height
+        let hdr = gfx.surface(width: width, height: height, format: "rgba16f")
+        var p = Post {
+            width: width, height: height, hdr: hdr,
+            sampler: gfx.sampler(filter: "linear", wrap: "clamp"),
+            ldr: gfx.surface(width: width, height: height, format: "rgba8"),
+            final_u: gfx.buffer([0.0; 12]),
+            black: gfx.texture(tensor.zeros(1, 1, 4)),
+            no_depth: gfx.surface(width: 1, height: 1, format: "depth"),
+        }
+        // bloom: five halving levels down, four back up
+        var w = width
+        var h = height
+        for i in 0..5 {
+            w = max(w / 2, 1)
+            h = max(h / 2, 1)
+            let s = gfx.surface(width: w, height: h, format: "rgba16f")
+            p.down.push(s)
+            p.down_pipes.push(pipe(s, BLOOM_DOWN_WGSL))
+            p.down_u.push(gfx.buffer([if i == 0 { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0]))
+        }
+        for i in 0..4 {
+            let s = gfx.surface(width: p.down[i].width, height: p.down[i].height, format: "rgba16f")
+            p.up.push(s)
+            p.up_pipes.push(pipe(s, BLOOM_UP_WGSL))
+        }
+        for _ in 0..2 {
+            let s = gfx.surface(width: width, height: height, format: "rgba16f")
+            p.history.push(s)
+            p.taa_pipes.push(pipe(s, TAA_WGSL))
+            p.taa_u.push(gfx.buffer([0.0; 36]))
+        }
+        p.final_ldr = pipe(p.ldr, FINAL_WGSL)
+        p.final_out = pipe(target, FINAL_WGSL)
+        p.fxaa_pipe = pipe(target, FXAA_WGSL)
+        return p
+    }
+
+    /// This frame's sub-pixel offset for the camera (`Camera.jitter`), when TAA is on.
+    pub fn jitter(self) -> f64[] {
+        if !self.taa { return [0.0, 0.0] }
+        let i = (self.frames % 8) + 1
+        return [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
+    }
+
+    /// Forget the TAA history (after a cut to another view).
+    pub fn reset(mut self) {
+        self.frames = 0
+    }
+
+    fn bloom_pass(mut self, src: any) -> any {
+        self.down_u[0].write([1.0, self.bloom_threshold, 0.0, 0.0])
+        var from = src
+        for i in 0..5 {
+            let pp = self.down_pipes[i]
+            let u = self.down_u[i]
+            let smp = self.sampler
+            let f0 = from
+            self.down[i].frame { g -> g.draw(pp, count: 3, bind: [u, f0, smp]) }
+            from = self.down[i]
+        }
+        var small = self.down[4]
+        var i = 3
+        while i >= 0 {
+            let pp = self.up_pipes[i]
+            let here = self.down[i]
+            let sm = small
+            let smp = self.sampler
+            self.up[i].frame { g -> g.draw(pp, count: 3, bind: [sm, here, smp]) }
+            small = self.up[i]
+            i -= 1
+        }
+        return self.up[0]
+    }
+
+    /// Turn the HDR scene into the picture, drawn into frame `f` (of a window or surface of the
+    /// same size). `camera` is the one the scene was drawn with (its jitter included); `depth`
+    /// (`Renderer.depth()`) is needed by TAA, `mask` (`Renderer.mask()`) by outlines;
+    /// `motion` (`Renderer.motion()`) lets TAA follow moving and animated objects.
+    pub fn apply(mut self, f: any, camera: Camera = Camera { eye: [0.0, 0.0, 1.0], target: [0.0, 0.0, 0.0] }, depth: any = None, mask: any = None, motion: any = None) {
+        var src = self.hdr
+        if self.taa {
+            // (reprojected without the jitter: the history then gathers the jittered frames)
+            let vp = camera.steady().view_proj()
+            let k = if depth == None || self.prev_vp.len() == 0 { 1.0 } else { max(1.0 / ((self.frames + 1) as f64), self.taa_blend) }
+            let prev = if self.prev_vp.len() == 0 { vp } else { self.prev_vp }
+            let out = 1 - self.current
+            self.taa_u[out].write(invert(vp) + prev + [k, if motion == None { 0.0 } else { 1.0 }, 0.0, 0.0])
+            let pp = self.taa_pipes[out]
+            let u = self.taa_u[out]
+            let h = self.history[self.current]
+            let cur = self.hdr
+            let d = depth ?? self.no_depth
+            let smp = self.sampler
+            let mo = motion ?? self.black
+            self.history[out].frame { g -> g.draw(pp, count: 3, bind: [u, cur, h, d, smp, mo]) }
+            self.current = out
+            self.prev_vp = vp
+            self.frames += 1
+            src = self.history[out]
+        }
+        var bl = self.black
+        if self.bloom > 0.0 { bl = self.bloom_pass(src) }
+        let tm = match self.tonemap {
+            "none" => 0.0,
+            "aces" => 2.0,
+            "reinhard" => 3.0,
+            _ => 1.0,
+        }
+        let mk = mask ?? self.black
+        self.final_u.write([self.exposure, tm, self.bloom, if self.fxaa { 1.0 } else { 0.0 }] + [self.outline_color[0], self.outline_color[1], self.outline_color[2], if mask == None { 0.0 } else { self.outline_width }] + [if mask == None { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0])
+        let smp = self.sampler
+        let fu = self.final_u
+        if self.fxaa {
+            let fp = self.final_ldr
+            self.ldr.frame { g -> g.draw(fp, count: 3, bind: [fu, src, bl, mk, smp]) }
+            f.draw(self.fxaa_pipe, count: 3, bind: [self.ldr, smp])
+        } else {
+            f.draw(self.final_out, count: 3, bind: [fu, src, bl, mk, smp])
+        }
+    }
+}

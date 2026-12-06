@@ -1,0 +1,446 @@
+// glTF extensions and the rest of glTF (item 44's gaps, closed by gap-look), checked against
+// independent decoders: three.js r187's GLTFLoader with meshoptimizer's MeshoptDecoder, and
+// Google's draco3d for Draco files (tests/ref/gltf_ext_three.mjs writes
+// tests/ref/gltf_ext_reference.json). Then drawn: one sampler per texture, texture transforms
+// (Khronos's TextureTransformTest), punctual lights against tests/ref/lights_ref.py, morph
+// targets on the GPU, cameras of the file.
+// Khronos glTF-Sample-Assets models are CC0-1.0 (tests/assets/khronos/README.md); the meshopt
+// files are gltfpack 1.3.0 outputs of CC0 models; tests/assets/made/lights.gltf is made by
+// tests/ref/make_gltf_ext.py.
+use zyth.gfx
+use zyth.fs
+use zyth.json
+use scene3d.{mul, scale, sphere}
+use scene3d.gltf
+use scene3d.model.{Model}
+use scene3d.pbr.{Renderer, Camera, Environment, PunctualLight, material, geometry_of}
+use scene3d.mat.{transform_point, normal_matrix, invert, project}
+
+fn read_text(p: str) -> str {
+    let r = fs.read(p)
+    if r.is_ok() { return r.unwrap() }
+    return fs.read("tests/" + p).unwrap()
+}
+
+fn load(p: str) -> any {
+    let r = gltf.load(p)
+    if r.is_ok() { return r.unwrap() }
+    return gltf.load("tests/" + p).unwrap()
+}
+
+// (paths written out in full: a web build preloads the files its string literals name)
+let _preloaded = ["assets/khronos/AnimatedMorphCube/glTF-Quantized/AnimatedMorphCube.bin", "assets/khronos/Avocado/glTF-Draco/Avocado.bin", "assets/khronos/Avocado/glTF-Quantized/Avocado.bin", "assets/khronos/BoomBox/glTF-Draco/BoomBox.bin",
+    "assets/khronos/TextureTransformTest/glTF/TextureTransformTest.bin", "assets/khronos/TextureTransformTest/glTF/UV.png", "assets/khronos/TextureTransformTest/glTF/Arrow.png", "assets/khronos/TextureTransformTest/glTF/Correct.png", "assets/khronos/TextureTransformTest/glTF/NotSupported.png", "assets/khronos/TextureTransformTest/glTF/Error.png"]
+let files = {
+    "khronos/AnimatedMorphCube/glTF-Binary/AnimatedMorphCube.glb": "assets/khronos/AnimatedMorphCube/glTF-Binary/AnimatedMorphCube.glb",
+    "khronos/AnimatedMorphCube/glTF-Quantized/AnimatedMorphCube.gltf": "assets/khronos/AnimatedMorphCube/glTF-Quantized/AnimatedMorphCube.gltf",
+    "made/meshopt/AnimatedMorphCube.glb": "assets/made/meshopt/AnimatedMorphCube.glb",
+    "khronos/SimpleMorph/glTF-Embedded/SimpleMorph.gltf": "assets/khronos/SimpleMorph/glTF-Embedded/SimpleMorph.gltf",
+    "khronos/Cameras/glTF-Embedded/Cameras.gltf": "assets/khronos/Cameras/glTF-Embedded/Cameras.gltf",
+    "khronos/TextureTransformTest/glTF/TextureTransformTest.gltf": "assets/khronos/TextureTransformTest/glTF/TextureTransformTest.gltf",
+    "made/lights.gltf": "assets/made/lights.gltf",
+    "khronos/Avocado/glTF-Draco/Avocado.gltf": "assets/khronos/Avocado/glTF-Draco/Avocado.gltf",
+    "khronos/Avocado/glTF-Quantized/Avocado.gltf": "assets/khronos/Avocado/glTF-Quantized/Avocado.gltf",
+    "khronos/BoomBox/glTF-Draco/BoomBox.gltf": "assets/khronos/BoomBox/glTF-Draco/BoomBox.gltf",
+    "made/meshopt/InterpolationTest.glb": "assets/made/meshopt/InterpolationTest.glb",
+    "made/meshopt/SimpleSkin.glb": "assets/made/meshopt/SimpleSkin.glb",
+    "made/meshopt/MetalRoughSpheresNoTextures.glb": "assets/made/meshopt/MetalRoughSpheresNoTextures.glb",
+}
+let reference = json.parse(read_text("ref/gltf_ext_reference.json")).unwrap()
+
+// how far a number is from the reference, relative to its size
+fn off(a: f64, b: f64) -> f64 = abs(a - b) / (1.0 + abs(b))
+
+fn far(a: f64[], b: any) -> f64 {
+    var w = 0.0
+    for i in 0..a.len() { w = max(w, off(a[i], b[i] as f64)) }
+    return w
+}
+
+fn unit(v: f64[]) -> f64[] {
+    let l = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if l == 0.0 { return v }
+    return [v[0] / l, v[1] / l, v[2] / l]
+}
+
+// every primitive of the scene in the rest pose, as the reference lists them: counts, three
+// sample vertices and the sums over the triangles' corners (world positions and their
+// squares, unit normals, texture coordinates; over the first 3000 corners, or all of them for
+// Draco files)
+fn prim_worst(g: any, want: any) -> (f64, i64, bool) {
+    let pose = g.pose()
+    var mine: map<str, any[]> = {}
+    for n in g.scene_nodes() {
+        let mi = g.nodes[n].mesh
+        if mi < 0 { continue }
+        for (k, p) in g.meshes[mi].primitives.enumerate() {
+            let key = "{mi}/{k}"
+            if !(key in mine) { mine[key] = [] }
+            mine[key].push((n, p))
+        }
+    }
+    var used: map<str, i64> = {}
+    var worst = 0.0
+    var count = 0
+    var counts_ok = true
+    for e in want {
+        let key = "{e["mesh"]}/{e["prim"]}"
+        let at = used.get(key) ?? 0
+        used[key] = at + 1
+        let (n, p) = mine[key][at]
+        let m = pose[n]
+        let nm = normal_matrix(m)
+        if p.indices.len() != e["corners"] as i64 { counts_ok = false }
+        var sp = [0.0, 0.0, 0.0]
+        var spp = [0.0, 0.0, 0.0]
+        var sn = [0.0, 0.0, 0.0]
+        var suv = [0.0, 0.0]
+        // (the first 3000 corners where the reference has the same vertex order; all of them
+        // for Draco, whose decoders number points differently)
+        let n_corners = if "samples" in e { min(p.indices.len(), 3000) } else { p.indices.len() }
+        for ci in 0..n_corners {
+            let i = p.indices[ci]
+            let w = transform_point(m, [p.positions[i * 3], p.positions[i * 3 + 1], p.positions[i * 3 + 2]])
+            for c in 0..3 {
+                sp[c] += w[c]
+                spp[c] += w[c] * w[c]
+            }
+            if p.normals.len() > 0 {
+                let q = unit(transform_point(nm, [p.normals[i * 3], p.normals[i * 3 + 1], p.normals[i * 3 + 2]]))
+                for c in 0..3 { sn[c] += q[c] }
+            }
+            if p.uvs.len() > 0 {
+                suv[0] += p.uvs[i * 2]
+                suv[1] += p.uvs[i * 2 + 1]
+            }
+        }
+        let mo = e["moments"]
+        worst = max(worst, far(sp, mo["p"]) + 0.0)
+        worst = max(worst, far(spp, mo["pp"]))
+        worst = max(worst, far(suv, mo["uv"]))
+        // (a mesh without normals is drawn flat here; three.js leaves its normals out)
+        if p.source.len() == 0 { worst = max(worst, far(sn, mo["n"])) }
+        if "samples" in e && p.source.len() == 0 {
+            if p.vertex_count() != e["vertices"] as i64 { counts_ok = false }
+            for smp in e["samples"] {
+                let i = smp["i"] as i64
+                worst = max(worst, far(transform_point(m, [p.positions[i * 3], p.positions[i * 3 + 1], p.positions[i * 3 + 2]]), smp["p"]))
+                if p.normals.len() > 0 {
+                    worst = max(worst, far(unit(transform_point(nm, [p.normals[i * 3], p.normals[i * 3 + 1], p.normals[i * 3 + 2]])), smp["n"]))
+                }
+            }
+        }
+        count += 1
+    }
+    return (worst, count, counts_ok)
+}
+
+// 1. geometry: plain, quantized (KHR_mesh_quantization), meshopt (EXT_meshopt_compression) and
+// Draco (KHR_draco_mesh_compression), against three.js and draco3d
+var all_prims = 0
+var all_worst = 0.0
+for (name, path) in files.items() {
+    let want = reference[name]
+    if !("prims" in want) { continue }
+    let g = load(path)
+    let (w, n, ok) = prim_worst(g, want["prims"])
+    all_prims += n
+    all_worst = max(all_worst, w)
+    let short = name.split("/")[name.split("/").len() - 1]
+    let kind = if name.contains("Draco") { "Draco" } else if name.contains("meshopt") { "meshopt" } else if name.contains("Quantized") { "quantized" } else { "plain" }
+    print("{kind} {short}: {n} primitives, triangle corners as the reference: {ok}, sums and samples within 1e-5: {w < 1e-5}")
+}
+print("geometry: {all_prims} primitives; largest relative difference below 1e-5: {all_worst < 1e-5}")
+// a damaged compressed file is refused with what went wrong, not drawn wrong
+let glb = fs.read_bytes("assets/made/meshopt/AnimatedMorphCube.glb") ?? fs.read_bytes("tests/assets/made/meshopt/AnimatedMorphCube.glb").unwrap()
+let jl = gfx.unpack(glb, "u32", offset: 12, count: 1)[0] as i64
+var bad = glb
+for k in 0..40 { bad[28 + jl + k] = 255 - bad[28 + jl + k] }
+let refused = gltf.parse_glb(bad)
+let why = match refused { Ok(_) => "", Err(e) => "{e}" }
+print("damaged meshopt data refused: {refused.is_err()}, naming the extension: {why.contains("EXT_meshopt_compression")}")
+let unknown = gltf.parse(r"""{"asset": {"version": "2.0"}, "extensionsRequired": ["KHR_meshopt_compression"]}""")
+let why2 = match unknown { Ok(_) => "", Err(e) => "{e}" }
+print("a file requiring an extension not read is refused by name: {why2.contains("KHR_meshopt_compression")}")
+
+// 2. animations of meshopt files (quaternion, exponential and octahedral filters), against three.js
+var anim_worst = 0.0
+var anim_n = 0
+for name in ["made/meshopt/InterpolationTest.glb", "made/meshopt/SimpleSkin.glb"] {
+    let g = load(files[name])
+    for e in reference[name]["anims"] {
+        let a = g.animations[e["anim"] as i64]
+        for c in a.channels {
+            if c.node != e["node"] as i64 || c.path != e["path"] { continue }
+            let v = a.samplers[c.sampler].at(e["t"] as f64, rotation: c.path == "rotation")
+            // (q and -q are one rotation)
+            var w = far(v, e["value"])
+            if c.path == "rotation" { w = min(w, far(v.map(|x| -x), e["value"])) }
+            anim_worst = max(anim_worst, w)
+            anim_n += 1
+        }
+    }
+}
+print("meshopt animations: {anim_n} keys sampled, within 2e-4 of three.js: {anim_worst < 2e-4}")
+
+// 3. morph targets: weights from "weights" channels, morphed world positions, against three.js
+var morph_worst = 0.0
+var morph_n = 0
+for name in ["khronos/AnimatedMorphCube/glTF-Binary/AnimatedMorphCube.glb", "khronos/AnimatedMorphCube/glTF-Quantized/AnimatedMorphCube.gltf", "made/meshopt/AnimatedMorphCube.glb", "khronos/SimpleMorph/glTF-Embedded/SimpleMorph.gltf"] {
+    let g = load(files[name])
+    for e in reference[name]["morph"] {
+        let t = e["t"] as f64
+        let anim = if g.animations.len() > 0 { 0 } else { -1 }
+        let pose = g.pose(anim, t)
+        let ws = g.morph_weights(anim, t)
+        for n in g.scene_nodes() {
+            if g.nodes[n].mesh != e["mesh"] as i64 { continue }
+            let p = g.meshes[g.nodes[n].mesh].primitives[e["prim"] as i64]
+            morph_worst = max(morph_worst, far(ws[n], e["weights"]))
+            let (pos, _, _) = g.morphed(p, ws[n])
+            for smp in e["samples"] {
+                let i = smp["i"] as i64
+                morph_worst = max(morph_worst, far(transform_point(pose[n], [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]]), smp["p"]))
+                morph_n += 1
+            }
+        }
+    }
+}
+print("morph targets: {morph_n} vertices at 3 times in 4 files, within 1e-4 of three.js: {morph_worst < 1e-4}")
+
+// 4. cameras: where they are, which way they look, their projection (glTF 3.10.3)
+var cam_worst = 0.0
+var cam_n = 0
+for name in ["khronos/Cameras/glTF-Embedded/Cameras.gltf", "made/lights.gltf"] {
+    let g = load(files[name])
+    let pose = g.pose()
+    for e in reference[name]["cameras"] {
+        let n = e["node"] as i64
+        let c = g.cameras[g.nodes[n].camera]
+        let m = pose[n]
+        let eye = transform_point(m, [0.0, 0.0, 0.0])
+        let ahead = transform_point(m, [0.0, 0.0, -1.0])
+        let up = transform_point(m, [0.0, 1.0, 0.0])
+        cam_worst = max(cam_worst, far(eye, e["position"]))
+        cam_worst = max(cam_worst, far(unit([ahead[0] - eye[0], ahead[1] - eye[1], ahead[2] - eye[2]]), e["direction"]))
+        cam_worst = max(cam_worst, far(unit([up[0] - eye[0], up[1] - eye[1], up[2] - eye[2]]), e["up"]))
+        if c.kind != e["kind"] { cam_worst = 1.0 }
+        // (three.js puts an infinite camera's far plane at 2e6; glTF's matrix is the limit)
+        if c.kind == "orthographic" || c.zfar > 0.0 {
+            cam_worst = max(cam_worst, far(c.projection(e["aspect"] ?? 1.0), e["projection"]))
+        } else {
+            cam_worst = max(cam_worst, far(c.projection(1.0), e["projection"]) - 1e-5)
+        }
+        cam_n += 1
+    }
+}
+print("cameras: {cam_n} in 2 files, place, direction and projection within 1e-5 of three.js: {cam_worst < 1e-5}")
+
+// 5. lights (KHR_lights_punctual): kind, colour, intensity, range, cones, where and which way
+let lg = load(files["made/lights.gltf"])
+var light_worst = 0.0
+let placed = lg.placed_lights(lg.pose())
+for (k, e) in reference["made/lights.gltf"]["lights"].enumerate() {
+    let (l, at, dir) = placed[k]
+    if l.kind != e["kind"] { light_worst = 1.0 }
+    light_worst = max(light_worst, far(l.color, e["color"]))
+    light_worst = max(light_worst, off(l.intensity, e["intensity"] as f64))
+    if l.kind != "directional" {
+        light_worst = max(light_worst, far(at, e["position"]))
+        light_worst = max(light_worst, off(l.range, e["range"] as f64))
+    }
+    if "direction" in e { light_worst = max(light_worst, far(dir, e["direction"])) }
+    if l.kind == "spot" {
+        light_worst = max(light_worst, off(l.outer_cone, e["outer"] as f64))
+        light_worst = max(light_worst, off(l.inner_cone, e["inner"] as f64))
+    }
+}
+print("lights: {placed.len()} (point, spot, directional) as three.js reads them: {light_worst < 1e-5}")
+
+// 6. texture transforms and samplers, against three.js's texture matrices and settings
+fn three_wrap(w: str) -> i64 = if w == "clamp" { 1001 } else if w == "mirror" { 1002 } else { 1000 }
+var tt_worst = 0.0
+var tt_n = 0
+var sampler_ok = true
+var nonuniform = ""
+for name in ["khronos/TextureTransformTest/glTF/TextureTransformTest.gltf", "made/lights.gltf"] {
+    let g = load(files[name])
+    for e in reference[name]["textures"] {
+        let m = g.materials[e["material"] as i64]
+        let t = match e["map"] {
+            "map" => m.base_texture,
+            "emissiveMap" => m.emissive_texture,
+            "normalMap" => m.normal_texture,
+            "aoMap" => m.occlusion_texture,
+            _ => m.metal_rough_texture,
+        }
+        let tx = g.textures[t.index]
+        let x = e["matrix"]
+        // three.js's Matrix3 is column-major: rows (x0, x3, x6) and (x1, x4, x7)
+        let theirs = [x[0], x[3], x[6], x[1], x[4], x[7]]
+        let mine = t.uv_matrix()
+        if t.uv_scale[0] == t.uv_scale[1] || t.rotation == 0.0 {
+            tt_worst = max(tt_worst, far(mine, theirs))
+            tt_n += 1
+        } else {
+            // three.js scales after it rotates; glTF's matrix is translation * rotation * scale
+            let c = cos(t.rotation)
+            let s = sin(t.rotation)
+            let spec = [c * t.uv_scale[0], s * t.uv_scale[1], t.offset[0], -s * t.uv_scale[0], c * t.uv_scale[1], t.offset[1]]
+            nonuniform = "non-uniform scale: as glTF's T * R * S {far(mine, spec) < 1e-9}, three.js gives S * R"
+        }
+        if t.uv != e["channel"] as i64 { sampler_ok = false }
+        if three_wrap(tx.wrap) != e["wrapS"] as i64 || three_wrap(tx.wrap_v) != e["wrapT"] as i64 { sampler_ok = false }
+        if (tx.filter == "nearest") != (e["magFilter"] as i64 == 1003) { sampler_ok = false }
+    }
+}
+print("texture transforms: {tt_n} matrices within 1e-5 of three.js: {tt_worst < 1e-5}; {nonuniform}")
+print("samplers and texture coordinate sets as three.js reads them: {sampler_ok}")
+
+// ------------------------------------------------------------------ drawn
+
+let W = 64
+let s = gfx.surface(width: W, height: W, format: "rgba16f")
+let black = Environment.uniform([0.0, 0.0, 0.0])
+let white = Environment.uniform([1.0, 1.0, 1.0])
+
+fn in_between(px: any, y0: i64, y1: i64, x0: i64, x1: i64, lo: f64, hi: f64) -> i64 {
+    var n = 0
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let v = px[y, x, 0].item() as f64
+            if v > lo && v < hi { n += 1 }
+        }
+    }
+    return n
+}
+
+// 7. one sampler per texture: the base colour (NEAREST) and the emission (LINEAR) of one
+// material, drawn separately: the nearest texture has hard texel edges, the linear one blends
+var lr = Renderer.new(s, cascades: 0)
+lr.sun([0.0, 1.0, 0.0], intensity: 0.0)
+let top = Camera { eye: [0.0, 6.0, 0.001], target: [0.0, 0.0, 0.0], fov: 0.6 }
+var lg2 = load(files["made/lights.gltf"])
+let emissive_only = lg2.materials[0]
+lg2.materials[0].base_color = [0.0, 0.0, 0.0, 1.0]
+var lm = Model.new(lr, lg2)
+lr.lights = []
+lr.environment(black)
+lr.prepare(top)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> lr.draw(f) }
+let emis_px = s.read()
+var lg3 = load(files["made/lights.gltf"])
+lg3.materials[0].emissive = [0.0, 0.0, 0.0]
+var lr2 = Renderer.new(s, cascades: 0)
+lr2.sun([0.0, 1.0, 0.0], intensity: 0.0)
+var lm2 = Model.new(lr2, lg3)
+lr2.lights = []
+lr2.environment(white)
+lr2.prepare(top)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> lr2.draw(f) }
+let base_px = s.read()
+let blended = in_between(emis_px, 16, 48, 16, 48, 0.08, 0.92)
+let hard = in_between(base_px, 16, 48, 16, 48, 0.08, 0.92)
+print("one sampler per texture: base colour (nearest) in-between pixels {hard}, emission (linear) more than 100: {blended > 100}")
+let _ = emissive_only
+
+// 8. KHR_texture_transform drawn: Khronos's TextureTransformTest rotation quad; the arrow
+// must point at the green marker (the red one is the rotation the wrong way round)
+var tg = load(files["khronos/TextureTransformTest/glTF/TextureTransformTest.gltf"])
+for i in 0..tg.materials.len() { tg.materials[i].unlit = true }
+let ts = gfx.surface(width: 128, height: 128, format: "rgba16f")
+var tr = Renderer.new(ts, cascades: 0)
+var tm = Model.new(tr, tg)
+let tcam = Camera { eye: [-1.1, -0.55, 1.2], target: [-1.1, -0.55, 0.0], fov: 0.9 }
+tr.prepare(tcam)
+ts.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> tr.draw(f) }
+let tpx = ts.read()
+let tvp = tcam.view_proj()
+// along the line from the quad's top-left corner (the texture's origin, where the arrow
+// starts) towards each marker: dark arrow pixels on the way to the green one only
+fn dark_toward(px: any, vp: f64[], corner: f64[], marker: f64[]) -> i64 {
+    var n = 0
+    for k in 0..12 {
+        let f = 0.25 + 0.05 * (k as f64)
+        let p = [corner[0] + (marker[0] - corner[0]) * f, corner[1] + (marker[1] - corner[1]) * f, 0.001]
+        let (q, _, _) = project(vp, p, 128.0, 128.0)
+        let v = px[q[1] as i64, q[0] as i64, 0].item() as f64
+        if v < 0.3 { n += 1 }
+    }
+    return n
+}
+let quad = [-1.1, -0.55]
+let corner = [quad[0] - 0.5, quad[1] + 0.5]
+let correct = [quad[0] - 0.07904822439840126, quad[1] - 0.5162674857624154]
+let wrong = [quad[0] + 0.5162674857624154, quad[1] + 0.07904822439840126]
+let not_applied = [quad[0] + 0.2778174593052023, quad[1] - 0.2778174593052023]
+print("texture rotation drawn: arrow pixels towards the green marker {dark_toward(tpx, tvp, corner, correct) > 4}, towards the red {dark_toward(tpx, tvp, corner, wrong)}, towards the yellow {dark_toward(tpx, tvp, corner, not_applied)}")
+
+// 9. punctual lights drawn, against tests/ref/lights_ref.py (exact sphere, glTF's BRDF and
+// KHR_lights_punctual's falloff, range window and spot cone)
+let lights_ref = [[32, 32, 0.36854, 0.36458, 0.36062], [40, 22, 0.74080, 0.60076, 0.46073], [44, 30, 0.43738, 0.35123, 0.26509], [22, 36, 0.48456, 0.61785, 0.75114], [18, 30, 0.78118, 1.00965, 1.23812], [28, 44, 0.06015, 0.07235, 0.08455], [36, 14, 0.66925, 0.54483, 0.42040], [24, 24, 0.86834, 1.03917, 1.20999], [48, 36, 0.27269, 0.21818, 0.16366], [14, 40, 0.25892, 0.34522, 0.43153]]
+var pr = Renderer.new(s, cascades: 0)
+pr.sun([0.0, 1.0, 0.0], intensity: 0.0)
+pr.environment(black)
+pr.add(geometry_of(sphere(rings: 48, segments: 64)), material(base_color: [1.0, 1.0, 1.0, 1.0], metallic: 0.0, roughness: 0.5), model: scale(2.0))
+pr.light(PunctualLight { kind: "point", position: [1.2, 1.5, 2.0], color: [1.0, 0.8, 0.6], intensity: 8.0, range: 6.0 })
+pr.light(PunctualLight { kind: "spot", position: [-1.5, 0.5, 2.5], direction: [1.5, -0.5, -2.5], color: [0.6, 0.8, 1.0], intensity: 15.0, inner_cone: 0.15, outer_cone: 0.35 })
+let pcam = Camera { eye: [0.0, 0.0, 3.0], target: [0.0, 0.0, 0.0], fov: 0.9 }
+pr.prepare(pcam)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> pr.draw(f) }
+let ppx = s.read()
+var lw = 0.0
+for p in lights_ref {
+    let g = ppx[p[1] as i64, p[0] as i64].tolist()
+    for c in 0..3 { lw = max(lw, abs(g[c] - p[2 + c]) / max(p[2 + c], 0.05)) }
+}
+print("point and spot light on a sphere, 10 pixels: within 3% of the reference: {lw < 0.03}")
+
+// 10. morph targets drawn: AnimatedMorphCube's outline as its weights change, where the CPU's
+// morphed vertices say it is (the topmost row of pixels drawn against the topmost projected vertex)
+let mg = load(files["khronos/AnimatedMorphCube/glTF-Binary/AnimatedMorphCube.glb"])
+var mr = Renderer.new(s, cascades: 0)
+mr.environment(white)
+var mm = Model.new(mr, mg)
+let side = Camera { eye: [0.0, 0.0, 6.0], target: [0.0, 0.0, 0.0], fov: 0.6 }
+fn top_row(r: mut Renderer, cam: Camera, s: any) -> i64 {
+    r.prepare(cam)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+    let px = s.read()
+    for y in 0..64 {
+        for x in 0..64 {
+            if px[y, x, 0].item() as f64 > 0.01 { return y }
+        }
+    }
+    return 64
+}
+fn top_vertex(g: any, t: f64, cam: Camera) -> f64 {
+    let n = g.scene_nodes().filter(|k| g.nodes[k].mesh >= 0)[0]
+    let p = g.meshes[g.nodes[n].mesh].primitives[0]
+    let (pos, _, _) = g.morphed(p, g.morph_weights(0, t)[n])
+    let m = g.pose(0, t)[n]
+    var best = 1e9
+    for i in 0..pos.len() / 3 {
+        let (q, _, _) = project(cam.view_proj(), transform_point(m, [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]]), 64.0, 64.0)
+        best = best.min(q[1])
+    }
+    return best
+}
+var morph_rows: str[] = []
+var morph_ok = true
+for t in [0.0, 1.0, 2.5] {
+    mm.animate(mr, 0, t)
+    let row = top_row(mr, side, s)
+    let want = top_vertex(mg, t, side)
+    // (the first pixel whose centre the outline covers)
+    if abs((row as f64) + 0.5 - want) > 1.0 { morph_ok = false }
+    morph_rows.push("{row}")
+}
+print("morphed cube drawn at 3 times: top rows {morph_rows.join(", ")}, each within a pixel of the CPU's morphed vertices: {morph_ok}")
+
+// 11. the file's cameras: the lights file's perspective camera sees the ground in front of it
+let cm = Model.new(lr, load(files["made/lights.gltf"]))
+let fc = cm.camera(0, aspect: 1.0)
+let oc = cm.camera(1)
+let down = unit([oc.target[0] - oc.eye[0], oc.target[1] - oc.eye[1], oc.target[2] - oc.eye[2]]).map(|x| round(x, 4) + 0.0)
+print("file cameras: perspective at {fc.eye.map(|x| round(x, 4))} aspect {fc.aspect} fov {fc.fov}; orthographic {oc.ortho}, looking along {down}")

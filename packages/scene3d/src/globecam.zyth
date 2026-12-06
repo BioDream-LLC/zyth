@@ -1,0 +1,541 @@
+//! A globe camera and touch gestures (STATUS item 57; gfx-pass).
+//!
+//! `GlobeCamera` looks at a point on a sphere the size of the Earth (`lat`, `lon` in degrees)
+//! from `range` metres away, turned `heading` degrees clockwise from north and tilted `tilt`
+//! degrees from straight down (0) towards the horizon (85 at most). It is steered by:
+//! - the mouse: drag with the left button to move the ground under the cursor, drag with the
+//!   right button (or the left with Shift held) to turn and tilt, the wheel to zoom to the cursor;
+//! - touch: one finger moves the ground, two fingers pinch to zoom (to their middle), turn to
+//!   rotate, and move up or down together to tilt;
+//! - touchpads: pinch and rotate gestures (macOS, Safari, Ctrl+wheel in Chrome);
+//! - `fly_to(lat, lon, range:, seconds:)`: an animated flight along the great circle, rising on
+//!   the way when the places are far apart.
+//!
+//!     use scene3d.globecam.{GlobeCamera}
+//!     var cam = GlobeCamera.new(lat: 46.5, lon: 8.0, range: 20000.0)
+//!     w.run { f ->
+//!         cam.update(f)                     // its events and its time step
+//!         world.draw(f, cam.eye(), cam.rotation(), aspect: f.aspect)
+//!     }
+//!
+//! Positions are Earth-centred metres (x towards longitude 0 on the equator, z towards the
+//! north pole), as scene3d.precise's `World` takes them; the camera itself works in f64. The
+//! ground is the WGS84 ellipsoid and latitudes are geodetic (GPS latitudes), the same as the geo
+//! package's `to_ecef`: `surface_point(lat, lon, h)` gives where to draw things. `radius:` makes
+//! the ground a sphere of that radius instead (`flattening:` an ellipsoid of that equatorial
+//! radius).
+//!
+//! `Gestures` turns touch events (`touch_start`, `touch_move`, `touch_end`, `touch_cancel`) into
+//! `pan` (`dx`, `dy`, `fingers`), `pinch` (`scale`, `x`, `y`) and `rotate` (`angle` in radians,
+//! counterclockwise on the screen, `x`, `y`) records, the same as touchpads give.
+
+pub const EARTH_RADIUS: f64 = 6371008.8
+
+/// WGS84's equatorial radius and flattening.
+pub const WGS84_A: f64 = 6378137.0
+pub const WGS84_F: f64 = 0.0033528106647474805
+
+fn rad(d: f64) -> f64 = d * 0.017453292519943295
+fn deg(r: f64) -> f64 = r * 57.29577951308232
+fn add(a: f64[], b: f64[]) -> f64[] = [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+fn sub(a: f64[], b: f64[]) -> f64[] = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+fn mulv(a: f64[], k: f64) -> f64[] = [a[0] * k, a[1] * k, a[2] * k]
+fn dot(a: f64[], b: f64[]) -> f64 = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+fn cross(a: f64[], b: f64[]) -> f64[] = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+fn unit(a: f64[]) -> f64[] {
+    let n = sqrt(dot(a, a))
+    if n == 0.0 { return a }
+    return mulv(a, 1.0 / n)
+}
+
+/// The unit vector from the centre through (lat, lon), degrees.
+pub fn up_at(lat: f64, lon: f64) -> f64[] {
+    let a = rad(lat)
+    let o = rad(lon)
+    return [cos(a) * cos(o), cos(a) * sin(o), sin(a)]
+}
+
+fn east_at(lon: f64) -> f64[] = [-sin(rad(lon)), cos(rad(lon)), 0.0]
+
+fn north_at(lat: f64, lon: f64) -> f64[] {
+    let a = rad(lat)
+    let o = rad(lon)
+    return [-sin(a) * cos(o), -sin(a) * sin(o), cos(a)]
+}
+
+/// Earth-centred metres of geodetic (lat, lon) at height `h` above an ellipsoid of equatorial
+/// radius `a` and flattening `f` (by default WGS84; the same as geo's `to_ecef`).
+pub fn surface_point(lat: f64, lon: f64, h: f64 = 0.0, a: f64 = 6378137.0, f: f64 = 0.0033528106647474805) -> f64[] {
+    let e2 = f * (2.0 - f)
+    let sl = sin(rad(lat))
+    let cl = cos(rad(lat))
+    let n = a / sqrt(1.0 - e2 * sl * sl)
+    return [(n + h) * cl * cos(rad(lon)), (n + h) * cl * sin(rad(lon)), (n * (1.0 - e2) + h) * sl]
+}
+
+/// Geodetic latitude, longitude (degrees) and height (metres) of Earth-centred point `p` on an
+/// ellipsoid (by default WGS84): Bowring's start and three Newton steps, below a micrometre.
+pub fn geodetic_of(p: f64[], a: f64 = 6378137.0, f: f64 = 0.0033528106647474805) -> f64[] {
+    let e2 = f * (2.0 - f)
+    let b = a * (1.0 - f)
+    let ep2 = e2 / (1.0 - e2)
+    let r = hypot(p[0], p[1])
+    let lon = deg(atan2(p[1], p[0]))
+    if r < 0.000001 {
+        return [if p[2] >= 0.0 { 90.0 } else { -90.0 }, lon, abs(p[2]) - b]
+    }
+    let th = atan2(p[2] * a, r * b)
+    var phi = atan2(p[2] + ep2 * b * pow(sin(th), 3.0), r - e2 * a * pow(cos(th), 3.0))
+    for _ in 0..3 {
+        let n = a / sqrt(1.0 - e2 * sin(phi) * sin(phi))
+        let h = r / cos(phi) - n
+        phi = atan2(p[2], r * (1.0 - e2 * n / (n + h)))
+    }
+    let s = sin(phi)
+    let n = a / sqrt(1.0 - e2 * s * s)
+    // the height along the normal, good near the poles too
+    let h = r * cos(phi) + p[2] * s - a * a / n
+    return [deg(phi), lon, h]
+}
+
+/// Where the ray from `o` along `d` (a unit vector) first meets the ellipsoid of equatorial
+/// radius `a` and flattening `f`, if it does (the ellipsoid stretched into a sphere along z).
+pub fn ray_ellipsoid(o: f64[], d: f64[], a: f64, f: f64) -> ?f64[] {
+    if f == 0.0 { return ray_sphere(o, d, a) }
+    let k = 1.0 / (1.0 - f)
+    let os = [o[0], o[1], o[2] * k]
+    let ds = [d[0], d[1], d[2] * k]
+    let l = sqrt(dot(ds, ds))
+    let du = mulv(ds, 1.0 / l)
+    match ray_sphere(os, du, a) {
+        Some(h) => { return Some([h[0], h[1], h[2] / k]) }
+        None => { return None }
+    }
+}
+
+/// Latitude and longitude (degrees) of the direction `p` from the centre.
+pub fn lat_lon_of(p: f64[]) -> f64[] {
+    let u = unit(p)
+    return [deg(asin(u[2].clamp(-1.0, 1.0))), deg(atan2(u[1], u[0]))]
+}
+
+/// Where the ray from `o` along `d` (a unit vector) first meets the sphere of `radius`, if it does.
+pub fn ray_sphere(o: f64[], d: f64[], radius: f64) -> ?f64[] {
+    let b = dot(o, d)
+    let c = dot(o, o) - radius * radius
+    let disc = b * b - c
+    if disc < 0.0 { return None }
+    let t = -b - sqrt(disc)
+    if t < 0.0 { return None }
+    return Some(add(o, mulv(d, t)))
+}
+
+fn wrap180(d: f64) -> f64 {
+    var x = d
+    while x > 180.0 { x -= 360.0 }
+    while x <= -180.0 { x += 360.0 }
+    return x
+}
+
+// ------------------------------------------------------------------ gestures
+
+/// Turns fingers into pans, pinches and rotations.
+pub struct Gestures {
+    ids: i64[] = [],
+    pts: f64[][] = [],
+}
+
+impl Gestures {
+    pub fn new() -> Gestures = Gestures {}
+
+    fn slot(self, id: i64) -> i64 {
+        for i in 0..self.ids.len() {
+            if self.ids[i] == id { return i }
+        }
+        return -1
+    }
+
+    /// The gesture records made by the touch events among `events` (other events are left out).
+    pub fn feed(mut self, events: any[]) -> any[] {
+        var out: any[] = []
+        for e in events {
+            let k: str = e["kind"]
+            if k == "touch_start" {
+                if self.slot(e["id"]) < 0 {
+                    self.ids.push(e["id"])
+                    self.pts.push([e["x"], e["y"]])
+                }
+            } else if k == "touch_end" || k == "touch_cancel" {
+                let i = self.slot(e["id"])
+                if i >= 0 {
+                    var ids: i64[] = []
+                    var pts: f64[][] = []
+                    for j in 0..self.ids.len() {
+                        if j != i {
+                            ids.push(self.ids[j])
+                            pts.push(self.pts[j])
+                        }
+                    }
+                    self.ids = ids
+                    self.pts = pts
+                }
+            } else if k == "touch_move" {
+                let i = self.slot(e["id"])
+                if i < 0 { continue }
+                let before = self.pts
+                self.pts[i] = [e["x"], e["y"]]
+                if self.ids.len() == 1 {
+                    out.push({"kind": "pan", "dx": e["x"] - before[0][0], "dy": e["y"] - before[0][1], "x": e["x"], "y": e["y"], "fingers": 1})
+                } else if i < 2 {
+                    // the first two fingers: their middle moves, their distance and angle change
+                    let a0 = before[0]
+                    let b0 = before[1]
+                    let a1 = self.pts[0]
+                    let b1 = self.pts[1]
+                    let c0 = [(a0[0] + b0[0]) / 2.0, (a0[1] + b0[1]) / 2.0]
+                    let c1 = [(a1[0] + b1[0]) / 2.0, (a1[1] + b1[1]) / 2.0]
+                    let d0 = hypot(b0[0] - a0[0], b0[1] - a0[1])
+                    let d1 = hypot(b1[0] - a1[0], b1[1] - a1[1])
+                    if c1[0] != c0[0] || c1[1] != c0[1] {
+                        out.push({"kind": "pan", "dx": c1[0] - c0[0], "dy": c1[1] - c0[1], "x": c1[0], "y": c1[1], "fingers": 2})
+                    }
+                    if d0 > 0.0 && d1 > 0.0 {
+                        if d1 != d0 { out.push({"kind": "pinch", "scale": d1 / d0, "x": c1[0], "y": c1[1]}) }
+                        // screen y points down: counterclockwise on the screen is atan2(-dy, dx)
+                        var da = atan2(-(b1[1] - a1[1]), b1[0] - a1[0]) - atan2(-(b0[1] - a0[1]), b0[0] - a0[0])
+                        if da > 3.141592653589793 { da -= 6.283185307179586 }
+                        if da < -3.141592653589793 { da += 6.283185307179586 }
+                        if da != 0.0 { out.push({"kind": "rotate", "angle": da, "x": c1[0], "y": c1[1]}) }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// How many fingers are down.
+    pub fn fingers(self) -> i64 = self.ids.len()
+}
+
+// ------------------------------------------------------------------ the camera
+
+/// A flight in progress (`fly_to`).
+pub struct Flight {
+    from: f64[],
+    to: f64[],
+    seconds: f64,
+    t: f64 = 0.0,
+    hump: f64 = 0.0,
+}
+
+/// A camera looking at a point on the globe.
+pub struct GlobeCamera {
+    lat: f64 = 0.0,
+    lon: f64 = 0.0,
+    range: f64 = 20000000.0,
+    heading: f64 = 0.0,
+    tilt: f64 = 0.0,
+    /// the ground: an ellipsoid of equatorial radius `radius` and `flattening` (WGS84; a
+    /// flattening of 0 makes it a sphere)
+    radius: f64 = 6378137.0,
+    flattening: f64 = 0.0033528106647474805,
+    fov: f64 = 0.9,
+    min_range: f64 = 10.0,
+    max_range: f64 = 60000000.0,
+    max_tilt: f64 = 85.0,
+    gestures: Gestures = Gestures {},
+    button: str = "",
+    shift: bool = false,
+    last: f64[] = [0.0, 0.0],
+    mouse: f64[] = [-1.0, -1.0],
+    flight: ?Flight = None,
+}
+
+impl GlobeCamera {
+    /// A camera over WGS84; with `radius` (metres) over a sphere of that radius, and with
+    /// `flattening` too over that ellipsoid.
+    pub fn new(lat: f64 = 0.0, lon: f64 = 0.0, range: f64 = 20000000.0, heading: f64 = 0.0, tilt: f64 = 0.0, radius: f64 = 0.0, fov: f64 = 0.9, flattening: f64 = -1.0) -> GlobeCamera {
+        let a = if radius > 0.0 { radius } else { WGS84_A }
+        let fl = if flattening >= 0.0 { flattening } else if radius > 0.0 { 0.0 } else { WGS84_F }
+        return GlobeCamera { lat: lat, lon: lon, range: range, heading: heading, tilt: tilt, radius: a, flattening: fl, fov: fov }
+    }
+
+    /// The point looked at (Earth-centred metres, on the ellipsoid).
+    pub fn target(self) -> f64[] = surface_point(self.lat, self.lon, 0.0, self.radius, self.flattening)
+
+    /// Earth-centred metres of (lat, lon) at height `h` over this camera's ellipsoid.
+    pub fn point(self, lat: f64, lon: f64, h: f64 = 0.0) -> f64[] = surface_point(lat, lon, h, self.radius, self.flattening)
+
+    /// Geodetic [lat, lon, h] of an Earth-centred point over this camera's ellipsoid.
+    pub fn geodetic(self, p: f64[]) -> f64[] {
+        if self.flattening == 0.0 {
+            let ll = lat_lon_of(p)
+            return [ll[0], ll[1], sqrt(dot(p, p)) - self.radius]
+        }
+        return geodetic_of(p, self.radius, self.flattening)
+    }
+
+    fn level(self) -> f64[] {
+        let h = rad(self.heading)
+        return add(mulv(east_at(self.lon), sin(h)), mulv(north_at(self.lat, self.lon), cos(h)))
+    }
+
+    fn back(self) -> f64[] {
+        let t = rad(self.tilt)
+        return add(mulv(up_at(self.lat, self.lon), cos(t)), mulv(self.level(), -sin(t)))
+    }
+
+    /// Where the camera is (Earth-centred metres).
+    pub fn eye(self) -> f64[] = add(self.target(), mulv(self.back(), self.range))
+
+    /// Where it looks (a unit vector).
+    pub fn forward(self) -> f64[] = mulv(self.back(), -1.0)
+
+    /// Up on the screen (a unit vector).
+    pub fn up(self) -> f64[] {
+        let t = rad(self.tilt)
+        return add(mulv(self.level(), cos(t)), mulv(up_at(self.lat, self.lon), sin(t)))
+    }
+
+    /// The view matrix without its translation (draw things relative to `eye()`; the same as
+    /// scene3d.precise's `view_rotation(forward(), up())`). No zyth.gfx is needed here, so the
+    /// camera also works in builds that do not draw.
+    pub fn rotation(self) -> f64[] {
+        let f = self.forward()
+        let s = unit(cross(f, self.up()))
+        let u = cross(s, f)
+        return [s[0], u[0], -f[0], 0.0, s[1], u[1], -f[1], 0.0, s[2], u[2], -f[2], 0.0, 0.0, 0.0, 0.0, 1.0]
+    }
+
+    /// Height of the camera above the ellipsoid (along its normal).
+    pub fn altitude(self) -> f64 = self.geodetic(self.eye())[2]
+
+    /// The direction through pixel (x, y) of a `width` x `height` view.
+    pub fn ray(self, x: f64, y: f64, width: f64, height: f64) -> f64[] {
+        let f = 1.0 / tan(self.fov / 2.0)
+        let nx = (2.0 * x / width - 1.0) * (width / height) / f
+        let ny = (1.0 - 2.0 * y / height) / f
+        let fw = self.forward()
+        let u = self.up()
+        let s = unit(cross(fw, u))
+        return unit(add(add(mulv(s, nx), mulv(u, ny)), fw))
+    }
+
+    /// The point of the globe under pixel (x, y), if the globe is there.
+    pub fn hit(self, x: f64, y: f64, width: f64, height: f64) -> ?f64[] = ray_ellipsoid(self.eye(), self.ray(x, y, width, height), self.radius, self.flattening)
+
+    /// The pixel where Earth-centred point `p` is seen (x, y, and its distance in front).
+    pub fn project(self, p: f64[], width: f64, height: f64) -> f64[] {
+        let fw = self.forward()
+        let u = self.up()
+        let s = unit(cross(fw, u))
+        let r = sub(p, self.eye())
+        let z = dot(r, fw)
+        let f = 1.0 / tan(self.fov / 2.0)
+        let nx = dot(r, s) / z * f / (width / height)
+        let ny = dot(r, u) / z * f
+        return [(nx + 1.0) * width / 2.0, (1.0 - ny) * height / 2.0, z]
+    }
+
+    /// Put the camera at `eye` looking along `forward` (unit), `up` up on the screen: the point
+    /// looked at becomes where that ray meets the globe. False (nothing changed) when it misses.
+    pub fn set_view(mut self, eye: f64[], forward: f64[], up: f64[]) -> bool {
+        let hit = ray_ellipsoid(eye, forward, self.radius, self.flattening)
+        if hit == None { return false }
+        let t = hit ?? [0.0, 0.0, 0.0]
+        let ll = self.geodetic(t)
+        let u = up_at(ll[0], ll[1])
+        let n = north_at(ll[0], ll[1])
+        let e = east_at(ll[1])
+        let c = dot(mulv(forward, -1.0), u).clamp(-1.0, 1.0)
+        // the heading from the level part of where it looks, or of up when it looks straight down
+        var lv = sub(forward, mulv(u, dot(forward, u)))
+        if sqrt(dot(lv, lv)) < 0.000001 { lv = sub(up, mulv(u, dot(up, u))) }
+        self.lat = ll[0]
+        self.lon = ll[1]
+        self.range = sqrt(dot(sub(eye, t), sub(eye, t)))
+        self.tilt = deg(acos(c))
+        self.heading = wrap180(deg(atan2(dot(lv, e), dot(lv, n))))
+        return true
+    }
+
+    /// Move the point looked at (heading, tilt and range kept) so that Earth-centred point `p`
+    /// is seen at pixel (x, y): Newton's method on latitude and longitude, from where the camera
+    /// is. False (the camera as it was) when it does not get within 0.001 px.
+    pub fn put(mut self, p: f64[], x: f64, y: f64, width: f64, height: f64) -> bool {
+        let lat0 = self.lat
+        let lon0 = self.lon
+        let h = deg(self.range / self.radius) * 0.0001 + 0.0000000001
+        for _ in 0..12 {
+            let q = self.project(p, width, height)
+            let ex = q[0] - x
+            let ey = q[1] - y
+            if q[2] > 0.0 && abs(ex) < 0.001 && abs(ey) < 0.001 { return true }
+            let la = self.lat
+            let lo = self.lon
+            self.lat = la + h
+            let qa = self.project(p, width, height)
+            self.lat = la
+            self.lon = lo + h
+            let qo = self.project(p, width, height)
+            self.lon = lo
+            // the Jacobian of the pixel by (lat, lon), and one step of Newton's method
+            let a = (qa[0] - q[0]) / h
+            let b = (qo[0] - q[0]) / h
+            let c = (qa[1] - q[1]) / h
+            let d = (qo[1] - q[1]) / h
+            let det = a * d - b * c
+            if abs(det) < 0.000000000001 { break }
+            self.lat = (la - (d * ex - b * ey) / det).clamp(-89.9, 89.9)
+            self.lon = wrap180(lo - (a * ey - c * ex) / det)
+        }
+        let q = self.project(p, width, height)
+        if q[2] > 0.0 && abs(q[0] - x) < 0.001 && abs(q[1] - y) < 0.001 { return true }
+        self.lat = lat0
+        self.lon = lon0
+        return false
+    }
+
+    /// Zoom by `k` (below 1: closer) keeping the ground under pixel (x, y) where it is.
+    pub fn zoom_at(mut self, x: f64, y: f64, k: f64, width: f64, height: f64) {
+        let r = (self.range * k).clamp(self.min_range, self.max_range)
+        match self.hit(x, y, width, height) {
+            Some(p) => {
+                // a first guess: the point looked at moves towards p as the range shrinks
+                let lp = self.geodetic(p)
+                let lat0 = self.lat
+                let lon0 = self.lon
+                let kk = r / self.range
+                self.range = r
+                self.lat = lat0 + (lp[0] - lat0) * (1.0 - kk)
+                self.lon = wrap180(lon0 + wrap180(lp[1] - lon0) * (1.0 - kk))
+                if !self.put(p, x, y, width, height) {
+                    self.lat = lat0
+                    self.lon = lon0
+                }
+            }
+            None => { self.range = r }
+        }
+    }
+
+    /// Move the ground: the point under pixel (x0, y0) goes to (x1, y1).
+    pub fn drag(mut self, x0: f64, y0: f64, x1: f64, y1: f64, width: f64, height: f64) {
+        let a = self.hit(x0, y0, width, height)
+        if a != None {
+            if self.put(a ?? [0.0, 0.0, 0.0], x1, y1, width, height) { return }
+        }
+        // off the globe (or where it cannot follow): turn by the angle the pixels span
+        let k = self.range / self.radius * 0.0025
+        let h = rad(self.heading)
+        let dx = x1 - x0
+        let dy = y1 - y0
+        self.lat = (self.lat + deg((dy * cos(h) + dx * sin(h)) * k)).clamp(-89.9, 89.9)
+        self.lon = wrap180(self.lon + deg((dy * sin(h) - dx * cos(h)) * k) / max(cos(rad(self.lat)), 0.05))
+    }
+
+    /// Turn (degrees clockwise) and tilt (degrees towards the horizon).
+    pub fn turn(mut self, heading: f64, tilt: f64) {
+        self.heading = wrap180(self.heading + heading)
+        self.tilt = (self.tilt + tilt).clamp(0.0, self.max_tilt)
+    }
+
+    /// Fly to (lat, lon) in `seconds`, ending `range` metres away, turned and tilted so.
+    pub fn fly_to(mut self, lat: f64, lon: f64, range: f64 = -1.0, heading: f64 = 0.0, tilt: f64 = 0.0, seconds: f64 = 3.0) {
+        let r = if range > 0.0 { range } else { self.range }
+        let ang = acos(dot(up_at(self.lat, self.lon), up_at(lat, lon)).clamp(-1.0, 1.0))
+        let hump = max(0.0, ang * self.radius * 0.6 - max(self.range, r))
+        self.flight = Some(Flight { from: [self.lat, self.lon, self.range, self.heading, self.tilt], to: [lat, lon, r, heading, tilt], seconds: max(seconds, 0.001), hump: hump })
+    }
+
+    /// Whether a flight is under way.
+    pub fn flying(self) -> bool = self.flight != None
+
+    /// Move a flight on by `dt` seconds.
+    pub fn advance(mut self, dt: f64) {
+        if self.flight == None { return }
+        let fl = self.flight ?? Flight { from: [], to: [], seconds: 1.0 }
+        let t = (fl.t + dt) / fl.seconds
+        if t >= 1.0 {
+            self.lat = fl.to[0]
+            self.lon = fl.to[1]
+            self.range = fl.to[2]
+            self.heading = fl.to[3]
+            self.tilt = fl.to[4]
+            self.flight = None
+            return
+        }
+        let s = t * t * (3.0 - 2.0 * t)
+        // along the great circle
+        let a = up_at(fl.from[0], fl.from[1])
+        let b = up_at(fl.to[0], fl.to[1])
+        let om = acos(dot(a, b).clamp(-1.0, 1.0))
+        let p = if om < 0.000000001 { a } else { add(mulv(a, sin((1.0 - s) * om) / sin(om)), mulv(b, sin(s * om) / sin(om))) }
+        let ll = lat_lon_of(p)
+        self.lat = ll[0]
+        self.lon = ll[1]
+        self.range = fl.from[2] + (fl.to[2] - fl.from[2]) * s + 4.0 * s * (1.0 - s) * fl.hump
+        self.heading = wrap180(fl.from[3] + wrap180(fl.to[3] - fl.from[3]) * s)
+        self.tilt = fl.from[4] + (fl.to[4] - fl.from[4]) * s
+        self.flight = Some(Flight { from: fl.from, to: fl.to, seconds: fl.seconds, t: fl.t + dt, hump: fl.hump })
+    }
+
+    /// Steer by a frame's events in a `width` x `height` view (input stops a flight).
+    pub fn handle(mut self, events: any[], width: f64, height: f64) {
+        for g in self.gestures.feed(events) {
+            self.flight = None
+            let k: str = g["kind"]
+            if k == "pan" && g["fingers"] == 1 {
+                self.drag(g["x"] - g["dx"], g["y"] - g["dy"], g["x"], g["y"], width, height)
+            } else if k == "pan" {
+                self.turn(0.0, -g["dy"] * 0.25)
+            } else if k == "pinch" {
+                self.zoom_at(g["x"], g["y"], 1.0 / g["scale"], width, height)
+            } else if k == "rotate" {
+                self.turn(deg(g["angle"]), 0.0)
+            }
+        }
+        for e in events {
+            let k: str = e["kind"]
+            if k == "mouse_down" {
+                self.flight = None
+                self.button = e["button"]
+                self.last = [e["x"], e["y"]]
+            } else if k == "mouse_up" {
+                self.button = ""
+            } else if k == "key_down" && e["key"] == "Shift" {
+                self.shift = true
+            } else if k == "key_up" && e["key"] == "Shift" {
+                self.shift = false
+            } else if k == "mouse_move" {
+                let x: f64 = e["x"]
+                let y: f64 = e["y"]
+                self.mouse = [x, y]
+                if self.button == "" { continue }
+                if self.button == "left" && !self.shift {
+                    self.drag(self.last[0], self.last[1], x, y, width, height)
+                } else {
+                    self.turn((x - self.last[0]) * 0.25, -(y - self.last[1]) * 0.25)
+                }
+                self.last = [x, y]
+            } else if k == "wheel" {
+                self.flight = None
+                let d: f64 = e["dy"]
+                // (to the cursor: where the mouse last was, else the middle)
+                let at = if self.mouse[0] < 0.0 { [width / 2.0, height / 2.0] } else { self.mouse }
+                self.zoom_at(at[0], at[1], (1.0 - d * 0.1).clamp(0.2, 5.0), width, height)
+            } else if k == "pinch" {
+                self.flight = None
+                self.zoom_at(e["x"], e["y"], 1.0 / e["scale"], width, height)
+            } else if k == "rotate" {
+                self.flight = None
+                self.turn(deg(e["angle"]), 0.0)
+            }
+        }
+    }
+
+    /// `handle` the frame's events, then `advance` by its time step.
+    pub fn update(mut self, f: any) {
+        self.handle(f.events, f.width as f64, f.height as f64)
+        self.advance(f.dt)
+    }
+}

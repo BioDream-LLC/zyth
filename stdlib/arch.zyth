@@ -383,3 +383,166 @@ pub model Llama(layers: i64 = 16, heads: i64 = 32, kv_heads: i64 = 8, dim: i64 =
         return ids
     }
 }
+
+// ------------------------------------------------------------------ Qwen3.5
+
+/// Qwen3.5's RMSNorm: the weights are offsets from 1 (they start at zero).
+pub model OffsetRMSNorm(dim: i64, eps: f64 = 1e-6) {
+    weight = tensor.zeros(dim)
+
+    fn forward(self, x) = rms_norm(x, self.weight + 1.0, eps: eps)
+}
+
+/// Rotary positions on the first `rot` dimensions of each head of `x` `[B, H, T, D]` (rotate-half
+/// within them); the rest pass through.
+fn partial_rotary(x, cos, sin, rot: i64) {
+    let d = x.shape[3]
+    if rot == d {
+        return x.rotary(cos, sin)
+    }
+    return concat([x.narrow(-1, 0, rot).rotary(cos, sin), x.narrow(-1, rot, d - rot)], axis: -1)
+}
+
+/// `x / |x|` over the last axis (Gated DeltaNet's query and key normalization).
+fn l2norm(x) = x / (x.square().sum(axis: -1, keepdim: true) + 1e-6).sqrt()
+
+/// Each head of `y` `[B, T, H, D]` repeated `rep` times in place: `[B, T, H * rep, D]`.
+fn widen_heads(y, rep: i64) {
+    let s = y.shape
+    if rep == 1 {
+        return y
+    }
+    return y.unsqueeze(3).expand(s[0], s[1], s[2], rep, s[3]).reshape(s[0], s[1], s[2] * rep, s[3])
+}
+
+/// log(1 + e^x), without overflow.
+fn softplus(x) = x.relu() + ((x.abs() * -1.0).exp() + 1.0).log()
+
+/// Qwen3.5's attention: grouped-query attention with normalized queries and keys, rotary
+/// positions on part of each head, and a sigmoid gate on the output (the query projection
+/// gives each head its query and its gate).
+pub model Qwen35Attention(dim: i64, heads: i64, kv_heads: i64, head_dim: i64, rot: i64, eps: f64) {
+    q_proj = Linear(dim -> heads * head_dim * 2, bias: false)
+    k_proj = Linear(dim -> kv_heads * head_dim, bias: false)
+    v_proj = Linear(dim -> kv_heads * head_dim, bias: false)
+    o_proj = Linear(heads * head_dim -> dim, bias: false)
+    q_norm = OffsetRMSNorm(head_dim, eps: eps)
+    k_norm = OffsetRMSNorm(head_dim, eps: eps)
+
+    fn forward(self, x, cos, sin) {
+        let b = x.shape[0]
+        let t = x.shape[1]
+        let qg = self.q_proj(x).reshape(b, t, heads, 2 * head_dim)
+        let q = partial_rotary(self.q_norm(qg.narrow(-1, 0, head_dim)).transpose(1, 2), cos, sin, rot)
+        let gate = qg.narrow(-1, head_dim, head_dim).reshape(b, t, heads * head_dim)
+        let k = partial_rotary(self.k_norm(self.k_proj(x).reshape(b, t, kv_heads, head_dim)).transpose(1, 2), cos, sin, rot)
+        let v = self.v_proj(x).reshape(b, t, kv_heads, head_dim).transpose(1, 2)
+        let rep = heads / kv_heads
+        var att = (q @ repeat_kv(k, rep).transpose(-2, -1)) * (1.0 / sqrt(head_dim as f64))
+        if t > 1 {
+            att = att.masked_fill(tensor.causal_mask(t, device: x.device), -1e9)
+        }
+        let y = (softmax(att, axis: -1) @ repeat_kv(v, rep)).transpose(1, 2).reshape(b, t, heads * head_dim)
+        return self.o_proj(y * gate.sigmoid())
+    }
+}
+
+/// A depthwise convolution's weights `[channels, 1, kernel]` (as stored in the checkpoints).
+pub model DepthwiseConv(channels: i64, kernel: i64) {
+    weight = tensor.randn(channels, 1, kernel) * 0.1
+}
+
+/// Gated DeltaNet (Yang et al., 2024), Qwen3.5's linear attention: a causal depthwise
+/// convolution over the mixed queries, keys and values, then the gated delta rule
+/// (`delta_rule`), a gated RMSNorm and the output projection.
+pub model GatedDeltaNet(dim: i64, kh: i64, vh: i64, kd: i64, vd: i64, kernel: i64, eps: f64) {
+    in_proj_qkv = Linear(dim -> 2 * kh * kd + vh * vd, bias: false)
+    in_proj_z = Linear(dim -> vh * vd, bias: false)
+    in_proj_b = Linear(dim -> vh, bias: false)
+    in_proj_a = Linear(dim -> vh, bias: false)
+    conv1d = DepthwiseConv(2 * kh * kd + vh * vd, kernel)
+    A_log = tensor.zeros(vh)
+    dt_bias = tensor.ones(vh)
+    norm = RMSNorm(vd, eps: eps)
+    out_proj = Linear(vh * vd -> dim, bias: false)
+
+    fn forward(self, x) {
+        let b = x.shape[0]
+        let t = x.shape[1]
+        let cd = 2 * kh * kd + vh * vd
+        let c = self.in_proj_qkv(x).causal_conv(self.conv1d.weight.reshape(cd, kernel)).silu()
+        let q = widen_heads(l2norm(c.narrow(-1, 0, kh * kd).reshape(b, t, kh, kd)), vh / kh) * (1.0 / sqrt(kd as f64))
+        let k = widen_heads(l2norm(c.narrow(-1, kh * kd, kh * kd).reshape(b, t, kh, kd)), vh / kh)
+        let v = c.narrow(-1, 2 * kh * kd, vh * vd).reshape(b, t, vh, vd)
+        let beta = self.in_proj_b(x).sigmoid()
+        let g = softplus(self.in_proj_a(x) + self.dt_bias) * (self.A_log.exp() * -1.0)
+        let o = q.delta_rule(k, v, g, beta)
+        let z = self.in_proj_z(x).reshape(b, t, vh, vd)
+        return self.out_proj((self.norm(o) * z.silu()).reshape(b, t, vh * vd))
+    }
+}
+
+/// A Qwen3.5 decoder layer: Gated DeltaNet or gated attention, then the gated MLP.
+pub model Qwen35Block(full: bool, dim: i64, heads: i64, kv_heads: i64, head_dim: i64, rot: i64, hidden: i64, eps: f64, kh: i64, vh: i64, kd: i64, vd: i64, kernel: i64) {
+    input_layernorm = OffsetRMSNorm(dim, eps: eps)
+    self_attn = if full { Some(Qwen35Attention(dim, heads, kv_heads, head_dim, rot, eps)) } else { None }
+    linear_attn = if full { None } else { Some(GatedDeltaNet(dim, kh, vh, kd, vd, kernel, eps)) }
+    post_attention_layernorm = OffsetRMSNorm(dim, eps: eps)
+    mlp = LlamaMLP(dim, hidden)
+
+    fn forward(self, x, cos, sin) {
+        let h = self.input_layernorm(x)
+        let a = match self.self_attn {
+            Some(at) => at.forward(h, cos, sin)
+            None => match self.linear_attn {
+                Some(l) => l.forward(h)
+                None => h
+            }
+        }
+        let x2 = x + a
+        return x2 + self.mlp(self.post_attention_layernorm(x2))
+    }
+}
+
+/// Qwen3.5's text model (dense): Gated DeltaNet layers between gated attention layers (`full`
+/// says which). For training (`ai.teach`, `train.sft`); text is written by the native engine.
+/// Field names follow the Hugging Face checkpoints without `model.language_model.`.
+pub model Qwen35(layers: i64 = 24, full = [], heads: i64 = 8, kv_heads: i64 = 2, head_dim: i64 = 256, rot: i64 = 64, dim: i64 = 1024, hidden: i64 = 3584, vocab: i64 = 248320, context: i64 = 262144, theta: f64 = 10000000.0, eps: f64 = 1e-6, tied: bool = true, lin_kh: i64 = 16, lin_vh: i64 = 16, lin_kd: i64 = 128, lin_vd: i64 = 128, conv: i64 = 4) {
+    embed_tokens = Embedding(vocab -> dim)
+    layers = (0..layers).map(|i| Qwen35Block(full[i], dim, heads, kv_heads, head_dim, rot, hidden, eps, lin_kh, lin_vh, lin_kd, lin_vd, conv))
+    norm = OffsetRMSNorm(dim, eps: eps)
+    lm_head = if tied { None } else { Some(Linear(dim -> vocab, bias: false)) }
+    inv_freq = rope_frequencies(rot, theta)
+
+    /// Rotary tables `(cos, sin)` `[n, rot]` for positions `pos..pos + n` (text positions).
+    fn rope(self, pos: i64, n: i64, device) {
+        let freqs = tensor.arange(pos, pos + n).to(f32).unsqueeze(1) * tensor.from(self.inv_freq).to(f32).unsqueeze(0)
+        let emb = concat([freqs, freqs], axis: -1).to(device)
+        return (emb.cos(), emb.sin())
+    }
+
+    fn logits(self, h) {
+        return match self.lm_head {
+            Some(head) => head(h)
+            None       => h @ self.embed_tokens.weight.T
+        }
+    }
+
+    /// Final hidden states `[B, T, dim]`.
+    fn hidden(self, ids: tensor<i64, [B, T]>) -> tensor<f32, [B, T, dim]> {
+        let (cos, sin) = self.rope(0, ids.shape[1], self.embed_tokens.weight.device)
+        var x = self.embed_tokens(ids)
+        for block in self.layers {
+            x = block.forward(x, cos, sin)
+        }
+        return self.norm(x)
+    }
+
+    fn forward(self, ids: tensor<i64, [B, T]>) -> tensor<f32, [B, T, vocab]> = self.logits(self.hidden(ids))
+
+    /// Sample `max_tokens` new token ids after `prompt` on the native engine (CPU).
+    fn generate(self, prompt, max_tokens: i64 = 40, temperature: f64 = 0.8, top_k: i64 = 40, stop: i64 = -1) -> i64[] {
+        let e = llm.engine(self, context: list(prompt).len() + max_tokens + 1, device: cpu)
+        return e.generate(list(prompt), max_tokens: max_tokens, temperature: temperature, top_k: top_k, stop: stop)
+    }
+}

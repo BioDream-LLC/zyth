@@ -63,7 +63,8 @@ fn linear_weight(layer, path: str) {
 /// The attention projections adapted when `lora()` gets no `targets`.
 fn default_targets(model) -> str[] {
     let names = layer_names(model).map(|e| e.0.split(".")[-1])
-    for group in [["q_proj", "v_proj"], ["c_attn"], ["qkv"]] {
+    // Qwen3.5: its Gated DeltaNet layers' projections too (most of its layers are those)
+    for group in [["q_proj", "v_proj", "in_proj_qkv", "out_proj"], ["q_proj", "v_proj"], ["c_attn"], ["qkv"]] {
         if group.all(|g| names.contains(g)) {
             return group
         }
@@ -256,7 +257,7 @@ pub fn sft(model, data, adapter = None, tokenizer = None, lr: f64 = 2e-5, epochs
             let x = pad(b.map(|e| e.0), value: 0).to(dev)
             let y = pad(b.map(|e| e.1), value: -100).to(dev)
             let count = max(1, b.map(|e| e.1.filter(|t| t >= 0).len()).sum())
-            let loss = -token_logprobs(m(x), y).sum() / count as f64
+            let loss = -response_logprobs(m, x, y).sum() / count as f64
             opt.step(grad(loss, wrt: params))
             step += 1
             if log_every > 0 && (step % log_every == 0 || step == total) {
@@ -265,6 +266,25 @@ pub fn sft(model, data, adapter = None, tokenizer = None, lr: f64 = 2e-5, epochs
         }
     }
     return finish(m, adapter, merge)
+}
+
+/// The log-probabilities of the tokens `y` (`-100`: not trained) under `m` given `x`. For the
+/// decoders of `zyth.nn.arch` the logits are computed only where `y` has a token: a large
+/// vocabulary's logits for every position take more memory than a small model.
+fn response_logprobs(m, x, y) {
+    let kind = type_of(m)
+    if kind != "Llama" && kind != "Qwen35" {
+        return token_logprobs(m(x), y)
+    }
+    let h = m.hidden(x)
+    let flat = y.reshape(-1)
+    let at = flat.tolist().enumerate().filter(|p| p.1 >= 0).map(|p| p.0)
+    if at.len() == 0 {
+        return token_logprobs(m(x), y)
+    }
+    let idx = tensor.from(at).to(h.device)
+    let rows = h.reshape(-1, h.shape[2]).index_select(idx)
+    return token_logprobs(m.logits(rows).unsqueeze(0), flat.index_select(idx).unsqueeze(0))
 }
 
 /// The mean loss of `model` on the response tokens of `data` (as in `sft`), without training.

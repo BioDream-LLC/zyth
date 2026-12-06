@@ -1,0 +1,32 @@
+use scene3d.{mul, perspective, look_at, translate, rotate_y}
+use scene3d.mat.{invert, trs, quat_axis_angle, slerp, project, ortho, transform_point, eye_of}
+
+fn close(a: f64[], b: f64[], tol: f64) -> bool {
+    for i in 0..a.len() {
+        if abs(a[i] - b[i]) > tol { return false }
+    }
+    return true
+}
+
+@test fn inverse_gives_identity() {
+    let m = mul(perspective(0.9, 1.5, 0.1, 100.0), mul(look_at([1.0, 2.0, 3.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]), translate(0.5, -1.0, 2.0)))
+    let i = mul(m, invert(m))
+    assert(close(i, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], 1e-9))
+}
+
+@test fn trs_matches_rotate_y() {
+    let q = quat_axis_angle([0.0, 1.0, 0.0], 0.7)
+    assert(close(trs([1.0, 2.0, 3.0], q, [1.0, 1.0, 1.0]), mul(translate(1.0, 2.0, 3.0), rotate_y(0.7)), 1e-12))
+    let h = slerp(quat_axis_angle([0.0, 1.0, 0.0], 0.0), q, 0.5)
+    assert(close(h, quat_axis_angle([0.0, 1.0, 0.0], 0.35), 1e-12))
+}
+
+@test fn projection_and_eye() {
+    let v = look_at([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    let (xy, z, ok) = project(mul(perspective(1.0, 1.0, 0.1, 10.0), v), [0.0, 0.0, 0.0], 200.0, 100.0)
+    assert(ok && close(xy, [100.0, 50.0], 1e-9) && z > 0.0 && z < 1.0)
+    assert(close(eye_of(v), [0.0, 0.0, 5.0], 1e-12))
+    let o = ortho(-2.0, 2.0, -1.0, 1.0, 1.0, 3.0)
+    assert(close(transform_point(o, [2.0, 1.0, -3.0]), [1.0, 1.0, 1.0], 1e-12))
+    assert(close(transform_point(o, [-2.0, -1.0, -1.0]), [-1.0, -1.0, 0.0], 1e-12))
+}

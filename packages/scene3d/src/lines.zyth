@@ -1,0 +1,537 @@
+//! Wide lines, billboards and labels in 3D (STATUS item 43).
+//!
+//!     use scene3d.lines.{Lines, Sprites, Labels}
+//!     var tracks = Lines.new(surface, joins: "miter")
+//!     tracks.add([[0.0, 0.0, 0.0], [1.0, 0.5, 0.0], [2.0, 0.0, 0.0]], color: [1.0, 0.8, 0.2, 1.0], width: 6.0)
+//!     var icons = Sprites.new(surface)
+//!     icons.add([1.0, 0.5, 0.0], size: 24.0, shape: "aircraft", heading: 0.6, color: [1.0, 1.0, 1.0, 1.0])
+//!     var names = Labels.new()
+//!     names.add("BAW123", [1.0, 0.5, 0.0], priority: 2.0)
+//!     s.frame { f ->
+//!         tracks.draw(f, view_proj)
+//!         icons.draw(f, view_proj, view)
+//!         names.draw(f, view_proj)
+//!     }
+//!
+//! Lines are drawn on the GPU as one instanced quad per segment, widened in screen space to
+//! `width` pixels whatever the distance, with anti-aliased edges (a one-pixel ramp computed from
+//! each pixel's distance to the segment), cut at the near plane, and joined either with miter
+//! joins (the corners of neighbouring segments meet on the bisector; limited to 4 times the half
+//! width) and flat ends, or with round joins and round ends (each segment a capsule). They test
+//! depth, so the Earth hides tracks behind it.
+//!
+//! Sprites (billboards) face the camera: a size in pixels (icons, the same size at any
+//! distance) or in world units (`world: true`), turned by `heading` (radians, clockwise from
+//! screen up), drawn from a texture atlas (`uv:` the rectangle) or as a built-in shape
+//! (circle, square, triangle, diamond, aircraft) with an anti-aliased outline.
+//!
+//! Labels are text anchored to 3D points (call signs): each frame they are projected, the ones
+//! behind the camera, off screen, or behind an occluding sphere (`occluder:`, the Earth) are
+//! left out, and the rest are placed by priority (then nearest first) at the first of four
+//! spots around the point (right, left, above, below) where they do not overlap a label placed
+//! before them. Text has a dark halo so it stays readable on any background.
+
+use zyth.gfx
+use scene3d.mat.{mul_vec, sub3, dot3, length3, unit3, add3, scale3, project}
+
+// ------------------------------------------------------------------ wide lines
+
+/// The wide-line WGSL that `Lines` uses, for other shaders that place their own points (as
+/// scene3d.vector does on the globe): `wide_line(vi, a0, a1, cp, cn, color, prm, viewport,
+/// miter)` makes corner `vi` (0 to 3 of a triangle strip) of the segment from clip-space `a0`
+/// to `a1`, `cp`/`cn` the previous and next points (clip space; `prm.y`/`prm.z` say whether
+/// there are any), `prm.x` the width in pixels; `wide_line_color(v, miter)` gives the colour
+/// with its coverage (alpha below 0: discard).
+pub const LINE_CORE: str = r"""
+struct LineV {
+    @builtin(position) pos: vec4f,
+    @location(0) color: vec4f,
+    @location(1) local: vec3f,
+    @location(2) half_w: f32,
+}
+fn line_screen(c: vec4f, vpd: vec2f) -> vec2f { return (c.xy / c.w * 0.5 + 0.5) * vpd; }
+// the part of the segment a-b in front of the near plane (clip z >= 0)
+fn line_cut(a: vec4f, b: vec4f) -> vec4f {
+    if (a.z >= 0.0) { return a; }
+    return mix(a, b, a.z / (a.z - b.z));
+}
+fn line_perp(d: vec2f) -> vec2f { return vec2f(-d.y, d.x); }
+fn line_dir_of(d: vec2f) -> vec2f {
+    let l = length(d);
+    if (l < 1e-6) { return vec2f(1.0, 0.0); }
+    return d / l;
+}
+fn wide_line(vi: u32, a0: vec4f, a1: vec4f, cp: vec4f, cn: vec4f, color: vec4f, prm: vec4f, vpd: vec2f, miter: bool) -> LineV {
+    var v: LineV;
+    if (a0.z < 0.0 && a1.z < 0.0) {
+        // all behind the camera: nothing drawn
+        v.pos = vec4f(2.0, 2.0, 2.0, 1.0);
+        v.color = vec4f(0.0);
+        return v;
+    }
+    let c0 = line_cut(a0, a1);
+    let c1 = line_cut(a1, a0);
+    let s0 = line_screen(c0, vpd);
+    let s1 = line_screen(c1, vpd);
+    let len = length(s1 - s0);
+    let dir = line_dir_of(s1 - s0);
+    let n = line_perp(dir);
+    let half_w = prm.x * 0.5;
+    let ext = half_w + 1.0;
+    let end = vi >> 1u;
+    let side = select(-1.0, 1.0, (vi & 1u) == 1u);
+    var corner: vec2f;
+    if (!miter) {
+        // round: a capsule around the segment
+        if (end == 0u) { corner = s0 - dir * ext + n * side * ext; } else { corner = s1 + dir * ext + n * side * ext; }
+    } else {
+        // miter: the corner on the bisector with the neighbouring segment, flat at the ends
+        var m = n;
+        var have = false;
+        if (end == 0u && prm.y > 0.5) {
+            if (cp.z >= 0.0 && a0.z >= 0.0) { m = normalize(line_perp(line_dir_of(s0 - line_screen(cp, vpd))) + n); have = true; }
+        }
+        if (end == 1u && prm.z > 0.5) {
+            if (cn.z >= 0.0 && a1.z >= 0.0) { m = normalize(n + line_perp(line_dir_of(line_screen(cn, vpd) - s1))); have = true; }
+        }
+        var k = ext;
+        if (have) { k = ext / max(dot(m, n), 0.25); }
+        let base = select(s1, s0, end == 0u);
+        corner = base + m * side * k;
+    }
+    let along = dot(corner - s0, dir);
+    let t = clamp(along / max(len, 1e-6), 0.0, 1.0);
+    let z = mix(c0.z / c0.w, c1.z / c1.w, t);
+    v.pos = vec4f(corner / vpd * 2.0 - 1.0, z, 1.0);
+    v.color = color;
+    v.local = vec3f(along, dot(corner - s0, n), len);
+    v.half_w = half_w;
+    return v;
+}
+fn wide_line_color(v: LineV, miter: bool) -> vec4f {
+    var d = abs(v.local.y);
+    if (!miter) {
+        d = length(vec2f(max(max(-v.local.x, v.local.x - v.local.z), 0.0), v.local.y));
+    }
+    let cover = clamp(v.half_w + 0.5 - d, 0.0, 1.0);
+    if (cover <= 0.0) { return vec4f(0.0, 0.0, 0.0, -1.0); }
+    return vec4f(v.color.rgb, v.color.a * cover);
+}
+"""
+
+const LINE_SHADER: str = r"""
+struct U { vp: mat4x4f, vpd: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+""" + LINE_CORE + r"""
+@vertex fn vs(@builtin(vertex_index) vi: u32, @location(0) p0: vec3f, @location(1) p1: vec3f,
+              @location(2) pp: vec3f, @location(3) pn: vec3f, @location(4) color: vec4f,
+              @location(5) prm: vec4f) -> LineV {
+    return wide_line(vi, u.vp * vec4f(p0, 1.0), u.vp * vec4f(p1, 1.0), u.vp * vec4f(pp, 1.0), u.vp * vec4f(pn, 1.0), color, prm, u.vpd.xy, u.vpd.z > 0.5);
+}
+@fragment fn fs(v: LineV) -> @location(0) vec4f {
+    let c = wide_line_color(v, u.vpd.z > 0.5);
+    if (c.a < 0.0) { discard; }
+    return c;
+}
+"""
+
+/// Polylines of any width in pixels, drawn in 3D.
+pub struct Lines {
+    pipe: any,
+    uniforms: any,
+    joins: str,
+    /// per segment: p0, p1, previous point, next point, color, (width, has previous, has next, 0)
+    data: f64[] = [],
+    segments: i64 = 0,
+    buffer: any = None,
+    dirty: bool = true,
+}
+
+impl Lines {
+    /// Lines drawn on `surface`; `joins: "miter"` (flat ends) or `"round"` (round joins and
+    /// ends).
+    pub fn new(surface: any, joins: str = "miter") -> Lines {
+        if joins != "miter" && joins != "round" {
+            panic("joins: is \"miter\" or \"round\", found \"{joins}\"")
+        }
+        let p = surface.pipeline(gfx.shader(LINE_SHADER), topology: "triangle_strip", blend: "alpha", depth: true,
+            buffers: [{attrs: ["f32x3", "f32x3", "f32x3", "f32x3", "f32x4", "f32x4"], instance: true}])
+        return Lines { pipe: p, uniforms: gfx.buffer([0.0; 20]), joins: joins }
+    }
+
+    /// Add a polyline through `points` (each [x, y, z]), `width` pixels wide; `closed: true`
+    /// joins the last point to the first. Returns its first segment's number.
+    pub fn add(mut self, points: f64[][], color: f64[] = [1.0, 1.0, 1.0, 1.0], width: f64 = 2.0, closed: bool = false) -> i64 {
+        let first = self.segments
+        let n = points.len()
+        if n < 2 { return first }
+        let a = if color.len() > 3 { color[3] } else { 1.0 }
+        let segs = if closed { n } else { n - 1 }
+        for i in 0..segs {
+            let p0 = points[i]
+            let p1 = points[(i + 1) % n]
+            let has_prev = closed || i > 0
+            let has_next = closed || i + 2 < n
+            let pp = if has_prev { points[(i + n - 1) % n] } else { p0 }
+            let pn = if has_next { points[(i + 2) % n] } else { p1 }
+            for x in [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], pp[0], pp[1], pp[2], pn[0], pn[1], pn[2], color[0], color[1], color[2], a, width, if has_prev { 1.0 } else { 0.0 }, if has_next { 1.0 } else { 0.0 }, 0.0] {
+                self.data.push(x)
+            }
+            self.segments += 1
+        }
+        self.dirty = true
+        return first
+    }
+
+    /// A circle of radius `r` around `center` in the plane at right angles to `normal`
+    /// (range rings), as a closed polyline of `steps` segments.
+    pub fn ring(mut self, center: f64[], r: f64, normal: f64[] = [0.0, 1.0, 0.0], color: f64[] = [1.0, 1.0, 1.0, 1.0], width: f64 = 2.0, steps: i64 = 96) -> i64 {
+        let nn = unit3(normal)
+        let helper = if abs(nn[1]) < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }
+        let a = unit3([helper[1] * nn[2] - helper[2] * nn[1], helper[2] * nn[0] - helper[0] * nn[2], helper[0] * nn[1] - helper[1] * nn[0]])
+        let b = [nn[1] * a[2] - nn[2] * a[1], nn[2] * a[0] - nn[0] * a[2], nn[0] * a[1] - nn[1] * a[0]]
+        var pts: f64[][] = []
+        for i in 0..steps {
+            let t = 6.283185307179586 * (i as f64) / (steps as f64)
+            pts.push(add3(center, add3(scale3(a, r * cos(t)), scale3(b, r * sin(t)))))
+        }
+        return self.add(pts, color: color, width: width, closed: true)
+    }
+
+    pub fn clear(mut self) {
+        self.data = []
+        self.segments = 0
+        self.dirty = true
+    }
+
+    pub fn count(self) -> i64 = self.segments
+
+    /// Draw the lines in frame `f` through `view_proj`.
+    pub fn draw(mut self, f: any, view_proj: f64[]) {
+        if self.segments == 0 { return }
+        if self.dirty {
+            self.buffer = gfx.buffer(self.data)
+            self.dirty = false
+        }
+        self.uniforms.write(view_proj + [f.width as f64, f.height as f64, if self.joins == "miter" { 1.0 } else { 0.0 }, 0.0])
+        f.draw(self.pipe, vertices: [self.buffer], count: 4, instances: self.segments, bind: [self.uniforms])
+    }
+}
+
+// ------------------------------------------------------------------ billboards
+
+const SPRITE_SHADER: str = r"""
+struct U { vp: mat4x4f, right: vec4f, up: vec4f, vpd: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var smp: sampler;
+struct V {
+    @builtin(position) pos: vec4f,
+    @location(0) local: vec2f,
+    @location(1) uv: vec2f,
+    @location(2) color: vec4f,
+    @location(3) @interpolate(flat) shape: u32,
+    @location(4) outline: f32,
+}
+@vertex fn vs(@builtin(vertex_index) vi: u32, @location(0) p: vec3f, @location(1) size: f32,
+              @location(2) rect: vec4f, @location(3) color: vec4f, @location(4) prm: vec4f) -> V {
+    var v: V;
+    let corner = vec2f(select(-1.0, 1.0, (vi & 1u) == 1u), select(-1.0, 1.0, (vi & 2u) == 2u));
+    // turned clockwise by the heading (screen up is +y)
+    let c = cos(prm.x);
+    let s = sin(prm.x);
+    let r = vec2f(corner.x * c + corner.y * s, -corner.x * s + corner.y * c);
+    if (prm.z > 0.5) {
+        // world units: along the camera's right and up
+        let wp = p + (u.right.xyz * r.x + u.up.xyz * r.y) * size * 0.5;
+        v.pos = u.vp * vec4f(wp, 1.0);
+    } else {
+        let cp = u.vp * vec4f(p, 1.0);
+        v.pos = vec4f(cp.xy + r * size / u.vpd.xy * cp.w, cp.z, cp.w);
+        if (cp.z < 0.0) { v.pos = vec4f(2.0, 2.0, 2.0, 1.0); }
+    }
+    v.local = corner;
+    v.uv = mix(rect.xy, rect.zw, vec2f(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5));
+    v.color = color;
+    v.shape = u32(prm.y);
+    v.outline = prm.w;
+    return v;
+}
+fn seg(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+fn tri(p: vec2f, a: vec2f, b: vec2f, c: vec2f) -> f32 {
+    // signed distance to a triangle (negative inside)
+    let d = min(min(seg(p, a, b), seg(p, b, c)), seg(p, c, a));
+    let s1 = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    let s2 = (c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x);
+    let s3 = (a.x - c.x) * (p.y - c.y) - (a.y - c.y) * (p.x - c.x);
+    let inside = (s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0) || (s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0);
+    return select(d, -d, inside);
+}
+fn shape_sd(k: u32, p: vec2f) -> f32 {
+    switch k {
+        case 1u: { return length(p) - 0.9; }
+        case 2u: { return max(abs(p.x), abs(p.y)) - 0.8; }
+        case 3u: { return tri(p, vec2f(0.0, 0.9), vec2f(-0.85, -0.75), vec2f(0.85, -0.75)); }
+        case 4u: { return (abs(p.x) + abs(p.y) - 0.9) * 0.7071; }
+        case 5u: {
+            // an aircraft seen from above, nose up: fuselage, wings, tail
+            let body = seg(p, vec2f(0.0, -0.8), vec2f(0.0, 0.8)) - 0.13;
+            let wing = tri(vec2f(abs(p.x), p.y), vec2f(0.0, 0.35), vec2f(0.0, -0.05), vec2f(0.92, -0.2));
+            let tail = tri(vec2f(abs(p.x), p.y), vec2f(0.0, -0.55), vec2f(0.0, -0.8), vec2f(0.38, -0.86));
+            return min(body, min(wing, tail));
+        }
+        default: { return -1.0; }
+    }
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let tex = textureSample(atlas, smp, v.uv);
+    let d = shape_sd(v.shape, v.local);
+    let aa = max(fwidth(d), 1e-4);
+    if (v.shape == 0u) {
+        let c = tex * v.color;
+        if (c.a < 0.004) { discard; }
+        return c;
+    }
+    let cover = clamp(0.5 - d / aa, 0.0, 1.0);
+    if (cover <= 0.0) { discard; }
+    // the outline: a dark band `outline` wide inside the edge
+    let inner = clamp(0.5 - (d + v.outline) / aa, 0.0, 1.0);
+    let rgb = mix(vec3f(0.02, 0.02, 0.03), v.color.rgb, select(1.0, inner, v.outline > 0.0));
+    return vec4f(rgb, v.color.a * cover);
+}
+"""
+
+fn shape_id(s: str) -> f64 {
+    return match s {
+        "texture" => 0.0,
+        "circle" => 1.0,
+        "square" => 2.0,
+        "triangle" => 3.0,
+        "diamond" => 4.0,
+        "aircraft" => 5.0,
+        _ => panic("unknown sprite shape \"{s}\" (texture, circle, square, triangle, diamond, aircraft)"),
+    }
+}
+
+/// Camera-facing sprites (icons) drawn in 3D.
+pub struct Sprites {
+    pipe: any,
+    uniforms: any,
+    atlas: any,
+    sampler: any,
+    data: f64[] = [],
+    count: i64 = 0,
+    buffer: any = None,
+    dirty: bool = true,
+}
+
+impl Sprites {
+    /// Sprites on `surface`, drawn from `atlas` (a texture; none: the built-in shapes only).
+    pub fn new(surface: any, atlas: any = None) -> Sprites {
+        let p = surface.pipeline(gfx.shader(SPRITE_SHADER), topology: "triangle_strip", blend: "alpha", depth: true,
+            buffers: [{attrs: ["f32x3", "f32", "f32x4", "f32x4", "f32x4"], instance: true}])
+        let tex = if atlas == None { gfx.texture(tensor.ones(1, 1, 4)) } else { atlas }
+        return Sprites { pipe: p, uniforms: gfx.buffer([0.0; 28]), atlas: tex, sampler: gfx.sampler(filter: "linear") }
+    }
+
+    /// A sprite at `at`, `size` pixels across (or world units with `world: true`), turned by
+    /// `heading` radians (clockwise from screen up); `shape:` texture (with `uv: [u0, v0, u1,
+    /// v1]` its rectangle in the atlas), circle, square, triangle, diamond or aircraft;
+    /// `outline:` the dark edge's width (0 to 1 of the size; built-in shapes).
+    pub fn add(mut self, at: f64[], size: f64 = 16.0, color: f64[] = [1.0, 1.0, 1.0, 1.0], shape: str = "circle", heading: f64 = 0.0, uv: f64[] = [0.0, 0.0, 1.0, 1.0], world: bool = false, outline: f64 = 0.12) -> i64 {
+        let a = if color.len() > 3 { color[3] } else { 1.0 }
+        for x in [at[0], at[1], at[2], size, uv[0], uv[1], uv[2], uv[3], color[0], color[1], color[2], a, heading, shape_id(shape), if world { 1.0 } else { 0.0 }, outline] {
+            self.data.push(x)
+        }
+        self.count += 1
+        self.dirty = true
+        return self.count - 1
+    }
+
+    /// Move sprite `i` (and turn it).
+    pub fn move_to(mut self, i: i64, at: f64[], heading: f64 = 0.0) {
+        self.data[i * 16] = at[0]
+        self.data[i * 16 + 1] = at[1]
+        self.data[i * 16 + 2] = at[2]
+        self.data[i * 16 + 12] = heading
+        self.dirty = true
+    }
+
+    pub fn clear(mut self) {
+        self.data = []
+        self.count = 0
+        self.dirty = true
+    }
+
+    /// Draw the sprites in `f` through `view_proj`; `view` (the view matrix) gives the camera's
+    /// right and up for sprites sized in world units.
+    pub fn draw(mut self, f: any, view_proj: f64[], view: f64[] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]) {
+        if self.count == 0 { return }
+        if self.dirty {
+            self.buffer = gfx.buffer(self.data)
+            self.dirty = false
+        }
+        // (the camera's right and up are the view matrix's first two rows)
+        let right = [view[0], view[4], view[8], 0.0]
+        let up = [view[1], view[5], view[9], 0.0]
+        self.uniforms.write(view_proj + right + up + [f.width as f64, f.height as f64, 0.0, 0.0])
+        f.draw(self.pipe, vertices: [self.buffer], count: 4, instances: self.count, bind: [self.uniforms, self.atlas, self.sampler])
+    }
+}
+
+// ------------------------------------------------------------------ labels
+
+/// A text anchored to a 3D point.
+pub struct Label {
+    text: str,
+    at: f64[],
+    size: f64,
+    color: f64[],
+    priority: f64,
+    /// the distance from the point to the text, pixels
+    gap: f64,
+}
+
+/// Where a label was put this frame.
+pub struct Placed {
+    index: i64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// Labels anchored to 3D points, kept readable (a halo) and not overlapping.
+pub struct Labels {
+    items: Label[] = [],
+    /// measured text sizes, by size and text
+    sizes: map<str, f64[]> = {},
+    /// [x, y, z, r]: a sphere that hides what is behind it (the Earth); none when r <= 0
+    occluder: f64[] = [0.0, 0.0, 0.0, 0.0],
+    halo: f64[] = [0.0, 0.0, 0.0, 0.85],
+    /// the labels placed by the last `draw`
+    placed: Placed[] = [],
+}
+
+fn behind_sphere(eye: f64[], p: f64[], s: f64[]) -> bool {
+    // does the segment eye -> p pass through the sphere before reaching p?
+    let d = sub3(p, eye)
+    let len = length3(d)
+    if len == 0.0 { return false }
+    let dir = scale3(d, 1.0 / len)
+    let oc = sub3(eye, [s[0], s[1], s[2]])
+    let b = dot3(oc, dir)
+    let c = dot3(oc, oc) - s[3] * s[3]
+    let disc = b * b - c
+    if disc <= 0.0 { return false }
+    let t = -b - sqrt(disc)
+    return t > 0.0 && t < len - s[3] * 1e-6
+}
+
+fn overlaps(a: f64[], b: f64[]) -> bool = a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+
+impl Labels {
+    pub fn new() -> Labels = Labels {}
+
+    /// Add a label; higher `priority` is placed first when labels would overlap.
+    pub fn add(mut self, text: str, at: f64[], size: f64 = 14.0, color: f64[] = [1.0, 1.0, 1.0, 1.0], priority: f64 = 0.0, gap: f64 = 8.0) -> i64 {
+        self.items.push(Label { text: text, at: at, size: size, color: color, priority: priority, gap: gap })
+        return self.items.len() - 1
+    }
+
+    pub fn move_to(mut self, i: i64, at: f64[]) {
+        self.items[i].at = at
+    }
+
+    pub fn clear(mut self) {
+        self.items = []
+    }
+
+    /// Hide labels behind a sphere of radius `r` at `center` (the Earth).
+    pub fn occlude(mut self, center: f64[], r: f64) {
+        self.occluder = [center[0], center[1], center[2], r]
+    }
+
+    fn measure(mut self, text: str, size: f64) -> f64[] {
+        let key = "{size}|{text}"
+        if let Some(s) = self.sizes.get(key) { return s }
+        let (w, h) = gfx.text_size(text, size: size)
+        let s = [w, h]
+        self.sizes[key] = s
+        return s
+    }
+
+    /// Work out where each label goes on a `w` x `h` screen (without drawing): the labels
+    /// kept, by position. `eye` is needed for the occluder.
+    pub fn layout(mut self, view_proj: f64[], w: f64, h: f64, eye: f64[] = [0.0, 0.0, 0.0]) -> Placed[] {
+        // candidates: in front, on screen, not hidden
+        var cands: (f64, f64, i64, f64[])[] = []
+        for (i, l) in self.items.enumerate() {
+            let (xy, z, front) = project(view_proj, l.at, w, h)
+            if !front || z < 0.0 || z > 1.0 { continue }
+            if xy[0] < -200.0 || xy[0] > w + 200.0 || xy[1] < -100.0 || xy[1] > h + 100.0 { continue }
+            if self.occluder[3] > 0.0 && behind_sphere(eye, l.at, self.occluder) { continue }
+            cands.push((-l.priority, z, i, xy))
+        }
+        cands.sort()
+        // placement on a grid of 64-pixel cells: each cell lists the boxes touching it
+        var grid: map<i64, f64[][]> = {}
+        var out: Placed[] = []
+        for (_, _, i, xy) in cands {
+            let l = self.items[i]
+            let sz = self.measure(l.text, l.size)
+            let tw = sz[0]
+            let th = sz[1]
+            let g = l.gap
+            let spots = [[xy[0] + g, xy[1] - th / 2.0], [xy[0] - g - tw, xy[1] - th / 2.0], [xy[0] - tw / 2.0, xy[1] - th * 1.5 - 4.0], [xy[0] - tw / 2.0, xy[1] + th / 2.0 + 4.0]]
+            for sp in spots {
+                let box = [sp[0] - 2.0, sp[1] - 1.0, tw + 4.0, th + 2.0]
+                if box[0] < 0.0 || box[1] < 0.0 || box[0] + box[2] > w || box[1] + box[3] > h { continue }
+                let c0 = (box[0] / 64.0) as i64
+                let c1 = ((box[0] + box[2]) / 64.0) as i64
+                let r0 = (box[1] / 64.0) as i64
+                let r1 = ((box[1] + box[3]) / 64.0) as i64
+                var free = true
+                for cy in r0..r1 + 1 {
+                    for cx in c0..c1 + 1 {
+                        for b in grid.get(cy * 4096 + cx) ?? [] {
+                            if overlaps(box, b) { free = false }
+                        }
+                    }
+                }
+                if !free { continue }
+                for cy in r0..r1 + 1 {
+                    for cx in c0..c1 + 1 {
+                        let k = cy * 4096 + cx
+                        var cell = grid.get(k) ?? []
+                        cell.push(box)
+                        grid[k] = cell
+                    }
+                }
+                out.push(Placed { index: i, x: sp[0], y: sp[1], w: tw, h: th })
+                break
+            }
+        }
+        self.placed = out
+        return out
+    }
+
+    /// Lay the labels out and draw them in `f` (over what was drawn before).
+    pub fn draw(mut self, f: any, view_proj: f64[], eye: f64[] = [0.0, 0.0, 0.0]) {
+        let placed = self.layout(view_proj, f.width as f64, f.height as f64, eye: eye)
+        for p in placed {
+            let l = self.items[p.index]
+            let x = round(p.x)
+            let y = round(p.y)
+            for d in [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [0.0, -1.0], [0.0, 1.0], [-1.0, 0.0], [1.0, 0.0]] {
+                f.text(l.text, x: x + d[0], y: y + d[1], size: l.size, color: self.halo)
+            }
+            f.text(l.text, x: x, y: y, size: l.size, color: l.color)
+        }
+    }
+}

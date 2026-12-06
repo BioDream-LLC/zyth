@@ -1,0 +1,68 @@
+// A dashboard with zyth.tui: a line chart and a gauge fed by a timer, a sparkline, a bar
+// chart, a sortable table and a log in tabs, a spinner, and a dialog before quitting.
+// Keys: Tab moves the focus, Left/Right change tabs, < > sort the table, p pauses, q quits.
+use zyth.tui
+use zyth.math
+
+fn wave(n: i64, speed: f64, size: f64, base: f64) -> f64 {
+    return round(base + size * math.sin(n as f64 * speed), 1)
+}
+
+fn update(s, m) {
+    var s = s
+    if m.kind == "tick" && !s.paused {
+        s.n += 1
+        s.cpu.push(wave(s.n, 0.21, 30.0, 50.0))
+        s.mem.push(wave(s.n, 0.07, 15.0, 60.0))
+        if s.cpu.len() > 100 {
+            s.cpu.pop_front()
+            s.mem.pop_front()
+        }
+        if s.n % 8 == 0 {
+            s.log.push("tick {s.n}: cpu {s.cpu.last() ?? 0.0}%")
+        }
+    } else if m.key == "p" {
+        s.paused = !s.paused
+        s.log.push(if s.paused { "paused" } else { "running again" })
+    } else if m.key == "q" {
+        s.asking = true
+    } else if m.id == "yes" && m.kind == "click" {
+        return tui.quit()
+    } else if (m.id == "no" && m.kind == "click") || (m.id == "ask" && m.kind == "close") {
+        s.asking = false
+    } else if m.kind == "sort" {
+        s.log.push("sorted by {m.value}")
+    }
+    return s
+}
+
+fn view(s) {
+    let cpu = s.cpu.last() ?? 0.0
+    let procs = [["zyth", 31.5, 120], ["postgres", 12.0, 512], ["nginx", 2.25, 40], ["redis", 0.5, 64], ["cron", 0.0, 3]]
+    let jobs = [("mon", 12), ("tue", 19), ("wed", 7), ("thu", 15), ("fri", 22)]
+    let state = if s.paused { tui.text("paused", style: "warning") } else { tui.spinner(label: "live") }
+    return tui.column([
+        tui.row([tui.text("zyth.tui dashboard", style: "accent bold"), state], size: 1),
+        tui.row([
+            tui.line_chart([{name: "cpu", data: s.cpu}, {name: "memory", data: s.mem}], title: "Load (%)", y_range: [0, 100], size: "2fr"),
+            tui.column([
+                tui.gauge(cpu / 100.0, label: "cpu {cpu}%", title: "CPU"),
+                tui.panel(tui.sparkline(s.mem, max: 100), title: "Memory"),
+                tui.panel(tui.bar_chart(jobs, bar_width: 3), title: "Jobs"),
+            ]),
+        ], size: "3fr"),
+        tui.tabs(["Processes", "Log"], pages: [
+            tui.table(procs, columns: ["Name", {title: "CPU %", align: "right"}, {title: "MB", align: "right"}], id: "procs"),
+            tui.text(s.log.join("\n"), id: "log", scroll: true, follow: true),
+        ], id: "tabs", size: "2fr"),
+        tui.key_hints([("tab", "focus"), ("←/→", "tabs"), ("< >", "sort"), ("p", "pause"), ("q", "quit")]),
+        if s.asking {
+            tui.dialog(tui.column([
+                tui.text("Quit the dashboard?", align: "center"),
+                tui.row([tui.button("Yes", id: "yes"), tui.button("No", id: "no")], gap: 2, align: "center"),
+            ], gap: 1), title: "Quit", id: "ask", width: 32)
+        } else { None },
+    ])
+}
+
+tui.run(init: {n: 0, cpu: [], mem: [], log: ["started"], paused: false, asking: false}, update: update, view: view, tick: 0.25, title: "dashboard")

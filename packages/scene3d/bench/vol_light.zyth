@@ -1,0 +1,63 @@
+// Timings for gap-vol's additions to scene3d.volume (lighting, jitter) and scene3d.compose,
+// run from packages/scene3d: `zyth run bench/vol_light.zyth`, or built with `--target web`.
+// As bench/vol.zyth: best of 5, a frame is 10 frames in a row divided by 10, 960 x 600, a
+// 256 x 256 x 64 made-up storm over a ground plane.
+use zyth.gfx
+use scene3d.{Scene, plane, sphere, look_at, mul, translate, scale}
+use scene3d.volume.{Volume}
+use scene3d.glass.{Glass}
+use scene3d.compose.{Composer}
+use scene3d.storms.{storm}
+
+let probe = gfx.buffer([0], type: "u32")
+let wait = || { probe.read() }
+let s = gfx.surface(width: 960, height: 600)
+let per_frame = |draw: fn(any) -> ()| -> str {
+    var b = 1.0e9
+    for _ in 0..5 {
+        let t0 = clock()
+        for _ in 0..10 { s.frame { f -> draw(f) } }
+        wait()
+        b = b.min((clock() - t0) * 100.0)
+    }
+    return "{(b * 100.0).round() / 100.0} ms"
+}
+let once = |f: fn() -> ()| -> str {
+    var b = 1.0e9
+    for _ in 0..5 {
+        let t0 = clock()
+        f()
+        wait()
+        b = b.min((clock() - t0) * 1000.0)
+    }
+    return "{(b * 100.0).round() / 100.0} ms"
+}
+var sc = Scene.new(s)
+let fl = sc.add(plane(), color: [0.3, 0.3, 0.3])
+sc.place(fl, mul(translate(0.0, -0.001, 0.0), scale(12.0)))
+let view = look_at([3.5, 2.6, 4.5], [0.0, 0.3, 0.0], [0.0, 1.0, 0.0])
+let dbz = storm(256, 256, 64)
+let place = |extra: f64| -> f64[] { [extra, 0.5, 0.0] }
+var plain = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: place(0.0), z_up: true)
+var jit = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: place(0.0), z_up: true, jitter: 1.0)
+var shaded = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: place(0.0), z_up: true, shade: true)
+var shadowed = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: place(0.0), z_up: true, shadows: true)
+var both = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: place(0.0), z_up: true, shade: true, shadows: true)
+var half = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: place(0.0), z_up: true, shade: true, shadows: true, shadow_every: 2)
+print("ground + volume:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  plain.draw(f, view, aspect: f.aspect, scene: sc) }))
+print("  with jitter:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  jit.draw(f, view, aspect: f.aspect, scene: sc) }))
+print("  gradient shading:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  shaded.draw(f, view, aspect: f.aspect, scene: sc) }))
+print("  shadows:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  shadowed.draw(f, view, aspect: f.aspect, scene: sc) }))
+print("  both:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  both.draw(f, view, aspect: f.aspect, scene: sc) }))
+print("light let through, made again (256 x 256 x 64):", once(|| { both.set_light([0.3, 1.0, 0.2]) }))
+print("  every second voxel (128 x 128 x 32):", once(|| { half.set_light([0.3, 1.0, 0.2]) }))
+var comp = Composer.new(s)
+print("Composer, the volume alone:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  comp.draw(f, view, aspect: f.aspect, scene: sc, volumes: [plain]) }))
+var other = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: [1.5, 0.6, 0.5], z_up: true)
+print("Composer, two overlapping volumes:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  comp.draw(f, view, aspect: f.aspect, scene: sc, volumes: [plain, other]) }))
+var g = Glass.new(s, blended: false)
+for i in 0..8 { g.add(sphere(), color: [0.3, 0.6, 1.0, 0.3], at: [(i as f64) * 0.5 - 2.0, 0.6, 0.0], size: 0.8) }
+var pts: f64[][] = []
+for i in 0..1000 { pts.push([((i % 40) as f64) * 0.1 - 2.0, 1.2, ((i / 40) as f64) * 0.1 - 1.2]) }
+g.points(pts, color: [1.0, 1.0, 1.0, 0.5], size: 6.0)
+print("Composer, the volume + 8 see-through spheres + 1000 points, 4 layers:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  comp.draw(f, view, aspect: f.aspect, scene: sc, volumes: [plain], glass: g) }))

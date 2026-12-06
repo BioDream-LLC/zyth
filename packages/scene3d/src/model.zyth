@@ -1,0 +1,258 @@
+//! glTF models drawn by `scene3d.pbr` (STATUS item 44): every mesh of a scene placed by its
+//! node, with its materials and textures, skins and animations.
+//!
+//!     use scene3d.gltf
+//!     use scene3d.model.{Model}
+//!     var plane = Model.new(r, gltf.load("aircraft.glb").unwrap())
+//!     plane.place(r, translate(0.0, 2.0, 0.0))     // the whole model
+//!     plane.animate(r, 0, f.time)                   // animation 0, looping
+//!
+//! Textures are made once per glTF texture: sRGB for base colour and emission, linear for the
+//! normal, metal/roughness and occlusion maps. Each texture is sampled with its own sampler and
+//! texture transform (KHR_texture_transform). Primitives with a normal map but no tangents get
+//! MikkTSpace tangents (`gfx.tangents`), as glTF asks. Morph targets are applied on the CPU
+//! when their weights change (the vertex buffer is written again); the file's punctual lights
+//! (KHR_lights_punctual) are added to the renderer and follow their nodes; `m.camera(k)` gives
+//! the file's cameras.
+
+use zyth.gfx
+use scene3d.{mul, identity}
+use scene3d.gltf.{Gltf, TexRef, Primitive, MorphTarget}
+use scene3d.pbr.{Renderer, Material, Camera, PunctualLight, geometry}
+use scene3d.mat.{transform_point}
+
+/// One drawn primitive: the renderer's object, the node it hangs on, the skin it follows.
+pub struct Part {
+    object: i64,
+    node: i64,
+    skin: i64,
+    /// the mesh and primitive (morph targets are applied from them)
+    mesh: i64 = -1,
+    prim: i64 = -1,
+    /// the morph weights last written into its vertices
+    weights: f64[] = [],
+}
+
+/// A glTF scene in a renderer.
+pub struct Model {
+    gltf: Gltf,
+    parts: Part[] = [],
+    /// the matrix of the whole model
+    base: f64[] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+    /// the pose last given (node world matrices)
+    pose: f64[][] = [],
+    srgb: map<i64, any> = {},
+    linear: map<i64, any> = {},
+    samplers: map<i64, any> = {},
+    /// each node's morph weights in the pose last given
+    weights: f64[][] = [],
+    /// the renderer's number of each of the file's lights placed in the scene
+    light_ids: i64[] = [],
+}
+
+fn texture_of(m: mut Model, t: TexRef, linear: bool) -> any {
+    if t.index < 0 || t.index >= m.gltf.textures.len() { return None }
+    let tx = m.gltf.textures[t.index]
+    if tx.image < 0 || tx.image >= m.gltf.images.len() { return None }
+    let cache = if linear { m.linear } else { m.srgb }
+    if t.index in cache { return cache[t.index] }
+    let bytes = m.gltf.images[tx.image].bytes
+    if bytes.len() == 0 { return None }
+    // (a full mip chain, so far textures do not shimmer; the sampler blends levels as it filters)
+    let made = gfx.texture(bytes, linear: linear, mips: true)
+    if linear { m.linear[t.index] = made } else { m.srgb[t.index] = made }
+    return made
+}
+
+fn sampler_of(m: mut Model, t: TexRef) -> any {
+    if t.index < 0 { return None }
+    if t.index in m.samplers { return m.samplers[t.index] }
+    let tx = m.gltf.textures[t.index]
+    let s = gfx.sampler(filter: tx.filter, mipmap: tx.mipmap, wrap: [tx.wrap, tx.wrap_v])
+    m.samplers[t.index] = s
+    return s
+}
+
+/// A primitive with MikkTSpace tangents made from texture coordinate set `set` (glTF: when a
+/// normal-mapped primitive has none); vertices on a seam of the tangent frame are copied.
+pub fn with_tangents(p: Primitive, set: i64 = 0) -> Primitive {
+    let uv = if set == 1 { p.uvs1 } else { p.uvs }
+    if uv.len() == 0 || p.normals.len() == 0 { return p }
+    let r = gfx.tangents(p.positions, p.normals, uv, p.indices)
+    var q = p
+    q.tangents = r["tangents"]
+    let copies: i64[] = r["copies"]
+    if copies.len() == 0 { return q }
+    q.indices = r["indices"]
+    fn grow(xs: f64[], w: i64, copies: i64[]) -> f64[] {
+        if xs.len() == 0 { return xs }
+        var out = xs
+        for c in copies {
+            for k in 0..w { out.push(xs[c * w + k]) }
+        }
+        return out
+    }
+    q.positions = grow(p.positions, 3, copies)
+    q.normals = grow(p.normals, 3, copies)
+    q.uvs = grow(p.uvs, 2, copies)
+    q.uvs1 = grow(p.uvs1, 2, copies)
+    q.colors = grow(p.colors, 4, copies)
+    q.joints = grow(p.joints, 4, copies)
+    q.weights = grow(p.weights, 4, copies)
+    var ts: MorphTarget[] = []
+    for t in p.targets {
+        ts.push(MorphTarget { positions: grow(t.positions, 3, copies), normals: grow(t.normals, 3, copies), tangents: grow(t.tangents, 3, copies) })
+    }
+    q.targets = ts
+    var src: i64[] = []
+    if p.source.len() > 0 {
+        src = p.source
+        for c in copies { src.push(p.source[c]) }
+    }
+    q.source = src
+    return q
+}
+
+/// A primitive's vertices interleaved again with morphed positions, normals and tangents.
+fn morph_vertices(p: Primitive, pos: f64[], nor: f64[], tan: f64[]) -> any = gfx.interleave([[pos, 3, [0.0, 0.0, 0.0]], [nor, 3, [0.0, 1.0, 0.0]], [p.uvs, 2, [0.0, 0.0]], [p.uvs1, 2, [0.0, 0.0]],
+    [tan, 4, [1.0, 0.0, 0.0, 1.0]], [p.colors, 4, [1.0, 1.0, 1.0, 1.0]], [p.joints, 4, [0.0, 0.0, 0.0, 0.0]], [p.weights, 4, [0.0, 0.0, 0.0, 0.0]]], pos.len() / 3)
+
+impl Model {
+    /// Add scene `scene` of `g` (-1: its default scene) to renderer `r`, placed by `at`.
+    pub fn new(r: mut Renderer, file: Gltf, at: f64[] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], scene: i64 = -1) -> Model {
+        // glTF: a normal-mapped primitive without tangents gets MikkTSpace's
+        var g = file
+        for mi in 0..g.meshes.len() {
+            for k in 0..g.meshes[mi].primitives.len() {
+                let p = g.meshes[mi].primitives[k]
+                if p.tangents.len() > 0 || p.material < 0 || p.material >= g.materials.len() { continue }
+                let nt = g.materials[p.material].normal_texture
+                if nt.index >= 0 { g.meshes[mi].primitives[k] = with_tangents(p, set: nt.uv) }
+            }
+        }
+        var m = Model { gltf: g, base: at }
+        // materials, made once
+        var mats: Material[] = []
+        for gm in g.materials {
+            var pm = Material {
+                base_color: gm.base_color, metallic: gm.metallic, roughness: gm.roughness,
+                emissive: [gm.emissive[0] * gm.emissive_strength, gm.emissive[1] * gm.emissive_strength, gm.emissive[2] * gm.emissive_strength],
+                normal_scale: gm.normal_texture.scale, occlusion_strength: gm.occlusion_texture.scale,
+                alpha_mode: gm.alpha_mode, alpha_cutoff: gm.alpha_cutoff, double_sided: gm.double_sided, unlit: gm.unlit,
+            }
+            pm.base_texture = texture_of(m, gm.base_texture, false)
+            pm.emissive_texture = texture_of(m, gm.emissive_texture, false)
+            pm.metal_rough_texture = texture_of(m, gm.metal_rough_texture, true)
+            pm.normal_texture = texture_of(m, gm.normal_texture, true)
+            pm.occlusion_texture = texture_of(m, gm.occlusion_texture, true)
+            pm.uv_sets = [gm.base_texture.uv, gm.metal_rough_texture.uv, gm.normal_texture.uv, gm.occlusion_texture.uv, gm.emissive_texture.uv]
+            // (each texture with its own sampler and transform)
+            for t in [gm.base_texture, gm.metal_rough_texture, gm.normal_texture, gm.occlusion_texture, gm.emissive_texture] {
+                pm.samplers.push(sampler_of(m, t))
+                pm.uv_transforms.push(t.uv_matrix())
+            }
+            mats.push(pm)
+        }
+        // glTF's default material: white, not metal... (glTF: metallic 1, roughness 1)
+        let default_mat = Material {}
+        // geometry, made once per mesh
+        // (geometry is made once per mesh, except for morphed meshes: one per node, as each
+        // node's weights change its vertices)
+        var geos: any[][] = []
+        for mesh in g.meshes {
+            var gs: any[] = []
+            for p in mesh.primitives {
+                gs.push(if p.targets.len() > 0 { None } else { geometry(p.positions, p.indices, normals: p.normals, uvs: p.uvs, uvs1: p.uvs1, tangents: p.tangents, colors: p.colors, joints: p.joints, weights: p.weights, min: p.min, max: p.max) })
+            }
+            geos.push(gs)
+        }
+        m.pose = g.pose()
+        m.weights = g.morph_weights()
+        for n in g.scene_nodes(scene) {
+            let nd = g.nodes[n]
+            if nd.mesh < 0 { continue }
+            for (k, p) in g.meshes[nd.mesh].primitives.enumerate() {
+                let mat = if p.material >= 0 && p.material < mats.len() { mats[p.material] } else { default_mat }
+                // (a morphed mesh gets geometry of its own on each node)
+                let geo = geos[nd.mesh][k] ?? geometry(p.positions, p.indices, normals: p.normals, uvs: p.uvs, uvs1: p.uvs1, tangents: p.tangents, colors: p.colors, joints: p.joints, weights: p.weights, min: p.min, max: p.max)
+                let i = r.add(geo, mat, model: mul(at, m.pose[n]))
+                m.parts.push(Part { object: i, node: n, skin: if p.joints.len() > 0 { nd.skin } else { -1 }, mesh: nd.mesh, prim: k })
+            }
+        }
+        // the file's lights
+        for (l, pos, dir) in g.placed_lights(m.pose, scene: scene) {
+            m.light_ids.push(r.light(PunctualLight { kind: l.kind, position: transform_point(at, pos), direction: dir, color: l.color, intensity: l.intensity, range: l.range, inner_cone: l.inner_cone, outer_cone: l.outer_cone }))
+        }
+        m.apply(r)
+        return m
+    }
+
+    fn apply(mut self, r: mut Renderer) {
+        for (pi, p) in self.parts.enumerate() {
+            r.place(p.object, mul(self.base, self.pose[p.node]))
+            if p.skin >= 0 {
+                r.pose_joints(p.object, self.gltf.joint_matrices(p.skin, p.node, self.pose))
+            }
+            // morph targets: the vertices written again when the node's weights change
+            if p.mesh >= 0 {
+                let prim = self.gltf.meshes[p.mesh].primitives[p.prim]
+                let w = self.weights[p.node]
+                if prim.targets.len() > 0 && w != p.weights {
+                    let (pos, nor, tan) = self.gltf.morphed(prim, w)
+                    r.objects[p.object].geo.vertices.write(morph_vertices(prim, pos, nor, tan))
+                    self.parts[pi].weights = w
+                }
+            }
+        }
+        if self.light_ids.len() > 0 {
+            let placed = self.gltf.placed_lights(self.pose)
+            for (k, (l, pos, dir)) in placed.enumerate() {
+                if k < self.light_ids.len() {
+                    let d = transform_point(self.base, [pos[0] + dir[0], pos[1] + dir[1], pos[2] + dir[2]])
+                    let at = transform_point(self.base, pos)
+                    r.move_light(self.light_ids[k], at, [d[0] - at[0], d[1] - at[1], d[2] - at[2]])
+                }
+            }
+        }
+    }
+
+    /// Camera `k` of the file (in `camera_nodes()` order) as the scene3d camera it gives in the
+    /// model's place: at its node, looking down the node's -z, its +y up. `aspect` is used when
+    /// the file gives none; an infinite far plane becomes `far`.
+    pub fn camera(self, k: i64 = 0, aspect: f64 = 1.0, far: f64 = 1000.0) -> Camera {
+        let nodes = self.gltf.camera_nodes()
+        let n = nodes[k]
+        let c = self.gltf.cameras[self.gltf.nodes[n].camera]
+        let w = mul(self.base, self.pose[n])
+        let eye = transform_point(w, [0.0, 0.0, 0.0])
+        let ahead = transform_point(w, [0.0, 0.0, -1.0])
+        let up_pt = transform_point(w, [0.0, 1.0, 0.0])
+        let up = [up_pt[0] - eye[0], up_pt[1] - eye[1], up_pt[2] - eye[2]]
+        let a = if c.aspect > 0.0 { c.aspect } else { aspect }
+        var cam = Camera { eye: eye, target: ahead, up: up, fov: c.yfov, aspect: a, near: c.znear, far: if c.zfar > 0.0 { c.zfar } else { far } }
+        if c.kind == "orthographic" { cam.ortho = [c.xmag, c.ymag] }
+        return cam
+    }
+
+    /// Move the whole model.
+    pub fn place(mut self, r: mut Renderer, at: f64[]) {
+        self.base = at
+        self.apply(r)
+    }
+
+    /// Pose the model `time` seconds into animation `anim` (looping when `repeat`).
+    pub fn animate(mut self, r: mut Renderer, anim: i64, time: f64, repeat: bool = true) {
+        if anim < 0 || anim >= self.gltf.animations.len() { return }
+        let d = self.gltf.animations[anim].duration
+        var t = time
+        if repeat && d > 0.0 {
+            t = time - floor(time / d) * d
+        }
+        self.pose = self.gltf.pose(anim, t)
+        self.weights = self.gltf.morph_weights(anim, t)
+        self.apply(r)
+    }
+
+    /// The model's names of animations.
+    pub fn animations(self) -> str[] = self.gltf.animations.map(|a| a.name)
+}

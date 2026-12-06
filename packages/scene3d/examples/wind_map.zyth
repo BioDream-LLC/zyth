@@ -1,0 +1,56 @@
+// Wind from a GRIB2 file (item 56): the u and v wind of a model run (by default the GFS
+// analysis at 850 hPa in packages/grib/tests/data) as particles with fading trails, arrows and
+// streamlines on a flat longitude/latitude map.
+//
+//     zyth run packages/scene3d/examples/wind_map.zyth                       a window
+//     zyth run packages/scene3d/examples/wind_map.zyth -- --png              90 frames off screen, saved as wind_map.png
+//     zyth run packages/scene3d/examples/wind_map.zyth -- file.grib2 UGRD 85000
+//
+// Keys: a arrows, s streamlines, p particles on or off. Needs the grib package beside scene3d
+// (`.zyth/pkg/grib`; inside this repository link packages/scene3d/.zyth/pkg/grib to ../../../grib).
+use zyth.gfx
+use grib.{read, find}
+use scene3d.wind.{WindField, Particles, Trails, Arrows, Streamlines, ortho}
+
+let a = args().filter(|x| !x.starts_with("--"))
+let png = args().contains("--png")
+let file = if a.len() > 0 { a[0] } else { "packages/grib/tests/data/gfs_wind850_1p00.grib2" }
+let level = if a.len() > 2 { a[2] as f64 } else { 85000.0 }
+let msgs = read(file)?
+let u = find(msgs, "UGRD", level: level)?
+let v = find(msgs, "VGRD", level: level)?
+let su = u.south_up()
+let sv = v.south_up()
+print("{u.name}/{v.name} at {u.level_name()}, {u.ni} x {u.nj}, {u.year}-{u.month}-{u.day} {u.hour}h +{u.forecast_time}")
+
+let s = if png { gfx.surface(width: 1280, height: 640) } else { gfx.window(title: "wind", width: 1280, height: 640) }
+let field = WindField.new(su[0], sv[0], bounds: su[1], geographic: true, scale: 3000.0)
+let view = ortho(field.bounds)
+var parts = Particles.new(field, count: 65536, life: 6.0, drop: 0.003)
+var trails = Trails.new(s, fade: 0.96)
+let arrows = Arrows.new(s, field, nx: 48, ny: 24, alpha: 0.8)
+let lines = Streamlines.new(s, field, nx: 40, ny: 20, steps: 60, jitter: 0.8, alpha: 0.5)
+var show_arrows = false
+var show_lines = false
+var show_parts = true
+let n = s.run(frames: if png { 90 } else { 1000000000 }, clear: [0.02, 0.03, 0.06, 1.0]) { f ->
+    for e in f.events {
+        if e["kind"] == "key_down" {
+            if e["key"] == "a" { show_arrows = !show_arrows }
+            if e["key"] == "s" { show_lines = !show_lines }
+            if e["key"] == "p" { show_parts = !show_parts }
+        }
+    }
+    if show_parts {
+        parts.step(if png { 1.0 / 30.0 } else { f.dt.clamp(0.0, 0.1) })
+        trails.update(parts, view)
+        trails.draw(f)
+    }
+    if show_lines || png { lines.draw(f, view) }
+    if show_arrows || png { arrows.draw(f, field, view) }
+    f.text("{u.level_name()}  top {round(field.max_speed)} m/s   a arrows  s streamlines  p particles", x: 10, y: 10, size: 14)
+}
+if png {
+    s.save("wind_map.png")
+    print("frames {n}")
+}

@@ -1,0 +1,144 @@
+// zyth.gfx textures and compute (STATUS items 35, 39, 46): a made-up radar storm.
+// Radar sweeps (one layer per elevation angle, values in dBZ) go into a texture array as
+// measured numbers (r16f), a compute pass regrids them into a 3D texture, and a fragment
+// shader marches rays through that volume with a colour table for dBZ.
+//   zyth run storm.zyth                 a window (drag nothing: it turns by itself)
+//   zyth run storm.zyth --png out.png   one frame off screen
+use zyth.gfx
+
+let a = args()
+let png = if a.len() >= 2 && a[0] == "--png" { Some(a[1]) } else { None }
+
+// 1. sweeps: 16 elevations x 360 rays x 400 gates (1 km each), two cells of rain
+let EL = 16
+let RAYS = 360
+let GATES = 400
+let el = (tensor.arange(EL).to(f32) * 1.2 + 0.5).reshape([EL, 1, 1])            // degrees
+let az = (tensor.arange(RAYS).to(f32)).reshape([1, RAYS, 1])                     // degrees
+let r = (tensor.arange(GATES).to(f32) + 0.5).reshape([1, 1, GATES])              // km
+let rad = 0.017453292
+let x = r * (el * rad).cos() * (az * rad).sin()
+let y = r * (el * rad).cos() * (az * rad).cos()
+let h = r * (el * rad).sin()
+let cell = |cx: f64, cy: f64, top: f64, peak: f64| -> tensor {
+    let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy)
+    return (d2 * -0.0006).exp() * ((h / top).clamp(0.0, 1.0) * -2.0 + 1.0).clamp(0.0, 1.0) * peak
+}
+let dbz = (cell(60.0, 80.0, 14.0, 65.0) + cell(-90.0, 40.0, 10.0, 45.0)).to(f32)   // [EL, RAYS, GATES]
+let sweeps = gfx.texture_array(dbz, format: "r16f")
+
+// 2. regrid into a 128 x 128 x 48 volume (400 km square, 0 to 16 km high) on the GPU
+let regrid = gfx.compute(gfx.shader(r"""
+@group(0) @binding(0) var sw: texture_2d_array<f32>;
+@group(0) @binding(1) var out: texture_storage_3d<rgba16float, write>;
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    let d = textureDimensions(out);
+    if (any(id >= d)) { return; }
+    let p = (vec3f(id) + 0.5) / vec3f(d);
+    let x = (p.x - 0.5) * 400.0;
+    let y = (p.y - 0.5) * 400.0;
+    let h = p.z * 16.0;
+    let r = sqrt(x * x + y * y + h * h);
+    let el = degrees(atan2(h, max(sqrt(x * x + y * y), 0.001)));
+    let az = (degrees(atan2(x, y)) + 360.0) % 360.0;
+    let layer = i32(round((el - 0.5) / 1.2));
+    var v = 0.0;
+    if (layer >= 0 && layer < i32(textureNumLayers(sw)) && r < 400.0) {
+        v = textureLoad(sw, vec2i(i32(r), i32(az) % 360), layer, 0).r;
+    }
+    textureStore(out, id, vec4f(v, 0.0, 0.0, 1.0));
+}
+"""))
+let vol = match gfx.texture3d(128, 128, 48, format: "rgba16f", storage: true) {
+    Ok(v) => {
+        gfx.dispatch(regrid, groups: [32, 32, 12], bind: [sweeps, v])
+        v
+    }
+    // (wgpu's GL backend cannot bind a 3D storage texture: regrid on the CPU instead)
+    Err(_) => {
+        let g = tensor.arange(128).to(f32)
+        let gx = ((g + 0.5) / 128.0 - 0.5) * 400.0
+        let gz = (tensor.arange(48).to(f32) + 0.5) / 48.0 * 16.0
+        let X = gx.reshape([1, 1, 128])
+        let Y = gx.reshape([1, 128, 1])
+        let H = gz.reshape([48, 1, 1])
+        let at = |cx: f64, cy: f64, top: f64, peak: f64| -> tensor {
+            let d2 = (X - cx) * (X - cx) + (Y - cy) * (Y - cy)
+            return (d2 * -0.0006).exp() * ((H / top).clamp(0.0, 1.0) * -2.0 + 1.0).clamp(0.0, 1.0) * peak
+        }
+        gfx.texture3d((at(60.0, 80.0, 14.0, 65.0) + at(-90.0, 40.0, 10.0, 45.0)).to(f32), format: "r16f")
+    },
+}
+
+// 3. the dBZ colour table (5 to 75 dBZ), a 2D texture of one row
+let table = gfx.texture(tensor.from([[[0.0, 0.9, 0.9], [0.0, 0.6, 1.0], [0.0, 1.0, 0.0], [0.0, 0.7, 0.0], [1.0, 1.0, 0.0], [1.0, 0.6, 0.0], [1.0, 0.0, 0.0], [0.8, 0.0, 0.6]]]), format: "rgba8srgb")
+
+let s = match png {
+    Some(_) => gfx.surface(width: 480, height: 360),
+    None => gfx.window(title: "A made-up storm, ray-marched by Zyth", width: 960, height: 720),
+}
+let march = gfx.shader(r"""
+struct U { turn: f32, aspect: f32, _a: f32, _b: f32 }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var vol: texture_3d<f32>;
+@group(0) @binding(2) var table: texture_2d<f32>;
+@group(0) @binding(3) var smp: sampler;
+struct O { @builtin(position) pos: vec4f, @location(0) q: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var o: O;
+    o.pos = vec4f(p[i], 0.0, 1.0);
+    o.q = p[i];
+    return o;
+}
+@fragment fn fs(o: O) -> @location(0) vec4f {
+    // the volume is the box [0, 1]^3 (z up, squashed to 0.3 high); the eye circles it
+    let eye = vec3f(0.5 + 1.1 * sin(u.turn), 0.5 - 1.1 * cos(u.turn), 0.7);
+    let fwd = normalize(vec3f(0.5, 0.5, 0.1) - eye);
+    let right = normalize(cross(fwd, vec3f(0.0, 0.0, 1.0)));
+    let up = cross(right, fwd);
+    let dir = normalize(fwd + (o.q.x * u.aspect * right + o.q.y * up) * 0.6);
+    let box = vec3f(1.0, 1.0, 0.3);
+    let t0 = (vec3f(0.0) - eye) / dir;
+    let t1 = (box - eye) / dir;
+    let near = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
+    let far = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+    var c = vec3f(0.02, 0.03, 0.06);
+    if (far <= max(near, 0.0)) { return vec4f(c, 1.0); }
+    // front to back, with an early stop when nearly opaque
+    var acc = vec4f(0.0);
+    var t = max(near, 0.0);
+    let step = 0.004;
+    loop {
+        if (t > far || acc.a > 0.98) { break; }
+        let p = (eye + dir * t) / box;
+        let v = textureSampleLevel(vol, smp, p, 0.0).r;
+        if (v > 5.0) {
+            let k = clamp((v - 5.0) / 70.0, 0.0, 1.0);
+            let col = textureSampleLevel(table, smp, vec2f(k, 0.5), 0.0).rgb;
+            let a = clamp(k * 0.12, 0.0, 1.0);
+            acc = acc + vec4f(col * a, a) * (1.0 - acc.a);
+        }
+        t = t + step;
+    }
+    return vec4f(acc.rgb + c * (1.0 - acc.a), 1.0);
+}
+""")
+let pipe = s.pipeline(march)
+let u = gfx.buffer([0.0, 1.0, 0.0, 0.0])
+let smp = gfx.sampler(filter: "linear")
+let (w, hh) = s.size()
+s.run(frames: if png == None { 1000000 } else { 1 }) { f ->
+    for e in f.events {
+        if e["kind"] == "key_down" && e["key"] == "Escape" { f.stop() }
+    }
+    u.write([0.6 + f.time * 0.3, (w as f64) / (hh as f64), 0.0, 0.0])
+    f.draw(pipe, count: 3, bind: [u, vol, table, smp])
+}
+match png {
+    Some(p) => {
+        s.save(p)
+        print("saved {p}")
+    }
+    None => {},
+}

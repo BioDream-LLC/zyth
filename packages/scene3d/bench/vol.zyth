@@ -1,0 +1,77 @@
+// Timings for scene3d.volume and scene3d.iso (gfx-vol, STATUS items 37 and 55), run from
+// packages/scene3d: `zyth run bench/vol.zyth`, or built with `--target web` for a browser.
+// Each number is the best of 5 runs, in ms, of the work followed by a 4-byte buffer read
+// (which waits for the GPU), minus the best time of that read alone; a frame's time is that
+// of 10 frames in a row, divided by 10. Frames are 960 x 600.
+use zyth.gfx
+use scene3d.{Scene, plane, look_at, mul, translate, scale}
+use scene3d.volume.{Volume}
+use scene3d.iso.{Iso, MarchingCubes}
+use scene3d.mc.{marching_cubes}
+use scene3d.storms.{storm}
+
+let probe = gfx.buffer([0], type: "u32")
+let wait = || { probe.read() }
+let best = |f: fn() -> ()| -> f64 {
+    var b = 1.0e9
+    for _ in 0..5 {
+        let t0 = clock()
+        f()
+        wait()
+        b = b.min((clock() - t0) * 1000.0)
+    }
+    return b
+}
+let base = best(|| {})
+let ms = |f: fn() -> ()| -> str {
+    let v = (best(f) - base).max(0.0)
+    return "{(v * 100.0).round() / 100.0} ms"
+}
+
+let s = gfx.surface(width: 960, height: 600)
+// a frame's time: 10 frames, then the wait
+let per_frame = |draw: fn(any) -> ()| -> str {
+    var b = 1.0e9
+    for _ in 0..5 {
+        let t0 = clock()
+        for _ in 0..10 { s.frame { f -> draw(f) } }
+        wait()
+        b = b.min((clock() - t0) * 100.0)
+    }
+    return "{(b * 100.0).round() / 100.0} ms"
+}
+
+var sc = Scene.new(s)
+let fl = sc.add(plane(), color: [0.3, 0.3, 0.3])
+sc.place(fl, mul(translate(0.0, -0.001, 0.0), scale(12.0)))
+let view = look_at([3.5, 2.6, 4.5], [0.0, 0.3, 0.0], [0.0, 1.0, 0.0])
+
+// (melt 0.25: a rain layer near the ground in the whole box; 0.001: the cells alone, so
+// most of the box is empty)
+for (dims, melt) in [([128, 128, 48], 0.25), ([256, 256, 64], 0.25), ([256, 256, 64], 0.001)] {
+    let dbz = storm(dims[0], dims[1], dims[2], melt: melt)
+    print("storm {dims[0]} x {dims[1]} x {dims[2]}, melt {melt}:")
+    print("  made (tensor maths):", ms(|| { let _ = storm(dims[0], dims[1], dims[2], melt: melt) }))
+    var on = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: [0.0, 0.5, 0.0], z_up: true)
+    var off = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: [0.0, 0.5, 0.0], z_up: true, skip: false)
+    var full = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: [0.0, 0.5, 0.0], z_up: true, skip: false, stop: 1.01)
+    print("  volume made (r16f upload and brick maxima):", ms(|| { let _ = Volume.new(s, dbz, size: [4.0, 4.0, 1.0], at: [0.0, 0.5, 0.0], z_up: true) }))
+    print("  ground only, one frame:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect) }))
+    print("  ground + volume, skipping and early stop:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  on.draw(f, view, aspect: f.aspect, scene: sc) }))
+    print("  ground + volume, early stop, no skipping:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  off.draw(f, view, aspect: f.aspect, scene: sc) }))
+    print("  ground + volume, neither:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  full.draw(f, view, aspect: f.aspect, scene: sc) }))
+    print("  volume without the scene's distances:", per_frame(|f| { on.draw(f, view, aspect: f.aspect) }))
+    let pts = on.points(s, threshold: 20.0)
+    print("  points >= 20 dBZ made ({pts.count()} points):", ms(|| { let _ = on.points(s, threshold: 20.0) }))
+    print("  ground + points of 3 px, one frame:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  pts.draw(f, view, aspect: f.aspect) }))
+    let dots = on.points(s, threshold: 20.0, size: 1.0)
+    print("  ground + points of 1 px, one frame:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  dots.draw(f, view, aspect: f.aspect) }))
+    let tex = gfx.texture3d(dbz, format: "r32f")
+    let mc = MarchingCubes.new()
+    let n = mc.triangles(tex, 50.0)
+    let out = gfx.buffer(tensor.zeros([n * 18]))
+    print("  50 dBZ shell ({n} triangles), GPU count + write:", ms(|| { let k = mc.triangles(tex, 50.0)  let _ = mc.write(tex, 50.0, out, k) }))
+    print("  50 dBZ shell, CPU:", ms(|| { let _ = marching_cubes(dbz, 50.0) }))
+    let shell = Iso.new(s, dbz, 50.0, size: [4.0, 4.0, 1.0], at: [0.0, 0.5, 0.0], z_up: true)
+    print("  ground + shell + volume, one frame:", per_frame(|f| { sc.draw(f, view, aspect: f.aspect)  shell.draw(f, view, aspect: f.aspect)  on.draw(f, view, aspect: f.aspect, scene: sc, meshes: [shell]) }))
+}

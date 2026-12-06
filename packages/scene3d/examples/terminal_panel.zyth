@@ -1,0 +1,63 @@
+// scene3d in a part of a full-screen terminal app: the 3D view on the left (tui.live), a list
+// of the scene's things on the right. The view is drawn on each tick into an off-screen
+// surface that follows the widget's size (the `live` message); drag on it to turn, the wheel
+// to zoom, Enter on a thing to make it spin, q to leave. `--frames N` leaves after N ticks.
+use zyth.gfx
+use zyth.tui
+use scene3d.{Scene, Orbit, cube, sphere, plane, mul, translate, rotate_y}
+
+let a = args()
+let limit = if a.len() >= 2 && a[0] == "--frames" { a[1].to_int() } else { 1000000000 }
+let s = gfx.surface(width: 320, height: 200)
+var scene = Scene.new(s)
+let c = scene.add(cube(), color: [1.0, 0.55, 0.2], at: [0.0, 0.5, 0.0])
+let b = scene.add(sphere(), color: [0.3, 0.6, 1.0], at: [1.4, 0.5, 0.0], size: 0.8)
+scene.add(plane(), color: [0.5, 0.5, 0.5], at: [0.0, 0.0, 0.0], size: 6.0)
+var orbit = Orbit.new(distance: 6.0)
+let names = ["cube", "sphere"]
+
+fn draw(st) {
+    let spin = st.time * (if st.spinning == 0 { 1.0 } else { 0.0 })
+    let ball = st.time * (if st.spinning == 1 { 1.0 } else { 0.0 })
+    scene.place(c, mul(translate(0.0, 0.5, 0.0), rotate_y(spin)))
+    scene.place(b, mul(translate(1.4, 0.5, 0.0), rotate_y(ball)))
+    s.frame(clear: [0.05, 0.05, 0.08, 1.0]) { f -> scene.draw(f, orbit.view(), aspect: f.aspect) }
+}
+
+fn update(st, m) {
+    var st = st
+    if m.kind == "tick" {
+        st.time = m.time
+        st.ticks += 1
+        draw(st)
+        if st.ticks >= limit { return (st, tui.quit()) }
+    } else if m.kind == "live" {
+        // the widget's size in pixels: draw at that size
+        s.resize(m.width, m.height)
+        draw(st)
+    } else if m.kind == "mouse" && m.id == "view" {
+        // the orbit camera takes window-like events: the place in the picture's pixels
+        let ev = {"x": m.u * s.width as f64, "y": m.v * s.height as f64}
+        if m.action == "press" { orbit.handle([{"kind": "mouse_down", "button": "left", "x": ev["x"], "y": ev["y"]}]) }
+        if m.action == "drag" { orbit.handle([{"kind": "mouse_move", "x": ev["x"], "y": ev["y"]}]) }
+        if m.action == "release" { orbit.handle([{"kind": "mouse_up", "button": "left", "x": ev["x"], "y": ev["y"]}]) }
+        if m.action == "wheel_up" { orbit.handle([{"kind": "wheel", "dx": 0.0, "dy": 1.0}]) }
+        if m.action == "wheel_down" { orbit.handle([{"kind": "wheel", "dx": 0.0, "dy": -1.0}]) }
+        draw(st)
+    } else if m.kind == "submit" && m.id == "things" {
+        st.spinning = m.index
+    } else if m.kind == "key" && m.key == "q" {
+        return (st, tui.quit())
+    }
+    return st
+}
+
+fn view(st) {
+    return tui.row([
+        tui.panel(tui.live(s, id: "view"), title: "scene3d", size: tui.fr(3)),
+        tui.panel(tui.list(names, id: "things", selected: st.spinning), title: "things (Enter spins)", size: tui.fr(1)),
+    ])
+}
+
+let end = tui.run(init: {time: 0.0, ticks: 0, spinning: 0}, update: update, view: view, tick: 1.0 / 30.0, mouse: "all")
+print("{end.ticks} ticks")

@@ -74,6 +74,10 @@ print(net(tensor.randn(32, 784).to(gpu)).shape)    // [32, 10]
 | **Many GPUs, many machines** | Data, tensor, pipeline and expert parallelism, sharded weights, fp8 training, and `zyth launch` across machines with restarts from checkpoints. |
 | **One file to ship** | `zyth build --release` compiles to machine code through LLVM and packs the program and its runtime into one executable. |
 | **In the browser and React** | Build a program into a web page, or a component into an npm package; models run in WebAssembly, on the GPU through WebGPU. |
+| **3D graphics and maps** | `zyth.gfx` draws on any GPU and in the browser; the `scene3d` package (globe, terrain, volumes, see-through scenes) and `geo` (projections checked against PROJ, map tiles, vector tiles). |
+| **Terminal apps** | `zyth.term` and `zyth.tui`: full-screen apps with widgets, Markdown, tables, pictures and 3D frames in the terminal; all of ncurses as `zyth.curses`. |
+| **Web servers and pages** | Servers with TLS and automatic certificates, server-side rendering and static sites, sign-in, and builds for Lambda, containers and edge hosts. |
+| **Storage** | SQLite with online backups and streamed rows, S3-compatible storage, zstd compression and a vector index for embeddings. |
 | **AI decisions as code** | `decide` lets a model pick one of the answers you wrote, within a budget, with a diary you can replay exactly. |
 | **Packages with permissions** | Zyth, Python and npm packages, each limited to what its `allow` list grants; every version's hash in a public log. |
 | **Written by AI** | Errors with exact fixes, an MCP server (`zyth mcp`), and a reference that fits in a prompt ([llms.txt](docs/llms.txt)). |
@@ -169,13 +173,14 @@ cargo test --release
 
 ## Status
 
-**Preview.** The language and its tools are still changing. The first public release of the `zyth`
-binaries is on its way; until then, everything runs in the [playground](https://zyth.io/play/) and the
-[demos](https://zyth.io/demos/). Then it installs with one line:
+**Preview.** The language and its tools are still changing. The latest release is **0.1.12** (2026-12-06, Linux x86-64
+and Arm); macOS and Windows builds last came with 0.1.6. What changed in each release: [zyth.io/news](https://zyth.io/news/).
+Try it without installing in the [playground](https://zyth.io/play/) and the [demos](https://zyth.io/demos/), or install with one line:
 
 ```sh
-curl -fsSL https://zyth.io/install.sh | sh        # Linux and macOS
-irm https://zyth.io/install.ps1 | iex             # Windows (PowerShell)
+curl -fsSL https://zyth.io/install.sh | sh                         # Linux
+curl -fsSL https://zyth.io/install.sh | ZYTH_VERSION=0.1.6 sh      # macOS (0.1.6 for now)
+$env:ZYTH_VERSION="0.1.6"; irm https://zyth.io/install.ps1 | iex   # Windows PowerShell (0.1.6 for now)
 ```
 
 ## Contributing

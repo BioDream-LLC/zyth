@@ -1,0 +1,89 @@
+// Wide lines, sprites and labels (item 43), drawn off screen and checked by their pixels.
+use zyth.gfx
+use scene3d.mat.{ortho}
+use scene3d.lines.{Lines, Sprites, Labels}
+
+let W = 128
+let H = 128
+// world x, y from -64 to 64 is the screen in pixels (y up), z from 0 to -10 in front
+let vp = ortho(-64.0, 64.0, -64.0, 64.0, 0.0, 10.0)
+
+fn coverage_col(px: any, x: i64, c: i64) -> f64 {
+    var s = 0.0
+    for y in 0..128 { s += (px[y, x, c].item() as f64) / 255.0 }
+    return s
+}
+
+// a horizontal line 10 pixels wide: the column sums to its width
+let s = gfx.surface(width: W, height: H, format: "rgba8")
+var l = Lines.new(s)
+l.add([[-50.0, 0.0, -1.0], [50.0, 0.0, -1.0]], color: [1.0, 0.0, 0.0, 1.0], width: 10.0)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> l.draw(f, vp) }
+let px = s.read()
+print("width 10 line covers {round(coverage_col(px, 64, 0), 2)} px; the end at x=114 is flat: {px[64, 113, 0].item()} then {px[64, 116, 0].item()}")
+
+// joins: an L (right then up); the outer corner square is filled by a miter, cut round otherwise
+for j in ["miter", "round"] {
+    var k = Lines.new(s, joins: j)
+    k.add([[-40.0, -20.0, -1.0], [20.0, -20.0, -1.0], [20.0, 40.0, -1.0]], color: [0.0, 1.0, 0.0, 1.0], width: 16.0)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> k.draw(f, vp) }
+    let q = s.read()
+    // the outer corner of the join is at screen (84 + 7, 84 + 7) = (91, 91)
+    print("{j}: outer corner {q[90, 90, 1].item()}, inside the bend {q[84, 84, 1].item()}, round end beyond the start {q[84, 20, 1].item()}")
+}
+
+// depth: a line behind a nearer square is hidden there
+var back = Lines.new(s)
+back.add([[-60.0, 0.0, -5.0], [60.0, 0.0, -5.0]], color: [1.0, 1.0, 0.0, 1.0], width: 6.0)
+var front = Lines.new(s)
+front.add([[0.0, -30.0, -2.0], [0.0, 30.0, -2.0]], color: [0.0, 0.0, 1.0, 1.0], width: 30.0)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+    front.draw(f, vp)
+    back.draw(f, vp)
+}
+let d = s.read()
+print("depth: behind the near line {d[64, 64].tolist()}, beside it {d[64, 20].tolist()}")
+
+// sprites: a circle 20 px across has about pi * 9^2 pixels lit; an aircraft turned 90 degrees
+// points right
+var sp = Sprites.new(s)
+sp.add([0.0, 0.0, -1.0], size: 20.0, shape: "circle", color: [1.0, 1.0, 1.0, 1.0], outline: 0.0)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> sp.draw(f, vp) }
+let c = s.read()
+var lit = 0.0
+for y in 44..84 {
+    for x in 44..84 { lit += (c[y, x, 0].item() as f64) / 255.0 }
+}
+// (GPUs round the anti-aliased edge a little differently: 254.4 on one, 254.6 on another)
+print("circle: within 1.5 px of pi * 9^2 = 254.5 lit: {abs(lit - 254.47) < 1.5}")
+var ac = Sprites.new(s)
+ac.add([0.0, 0.0, -1.0], size: 60.0, shape: "aircraft", heading: 1.5707963267948966, color: [1.0, 0.5, 0.0, 1.0], outline: 0.0)
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> ac.draw(f, vp) }
+let a = s.read()
+print("aircraft heading east: nose (x 86) {a[64, 86, 0].item() > 200}, tail side (x 42) {a[64, 42, 0].item() > 200}, wing south {a[84, 61, 0].item() > 200}, nothing north-west {a[44, 44, 0].item() < 30}")
+
+// labels: three at one point; the highest priority goes right of it, the next left, then above
+var lb = Labels.new()
+lb.add("LOW", [0.0, 0.0, -1.0], priority: 0.0)
+lb.add("HIGH", [0.0, 0.0, -1.0], priority: 5.0)
+lb.add("MID", [0.0, 0.0, -1.0], priority: 1.0)
+lb.add("HIDDEN", [0.0, 40.0, -9.0], priority: 9.0)
+lb.occlude([0.0, 40.0, -5.0], 3.0)
+let placed = lb.layout(vp, 128.0, 128.0, eye: [0.0, 40.0, 0.0])
+for p in placed {
+    print("label {lb.items[p.index].text} at {round(p.x, 1)}, {round(p.y, 1)}")
+}
+var lbs = Labels.new()
+lbs.add("AB", [0.0, 0.0, -1.0], size: 20.0, color: [1.0, 1.0, 1.0, 1.0])
+s.frame(clear: [0.2, 0.2, 0.2, 1.0]) { f -> lbs.draw(f, vp) }
+let t = s.read()
+var white = 0
+var dark = 0
+for y in 40..90 {
+    for x in 60..128 {
+        let v = t[y, x, 0].item() as i64
+        if v > 240 { white += 1 }
+        if v < 20 { dark += 1 }
+    }
+}
+print("label drawn: white pixels {white > 40}, halo pixels {dark > 40}")

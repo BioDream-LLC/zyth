@@ -1,0 +1,173 @@
+// Motion vectors for TAA (item 52's gap, closed by gap-look): `Renderer.motion()` gives how far
+// each pixel's surface moved on screen since the frame before, and `post.apply(motion:)`
+// reprojects the history with it, so a moving object keeps its own history instead of the
+// screen's. A striped card slides across a still camera's view on a striped wall; after 24
+// frames the picture is compared with an 8 x 8 supersampled one of the last frame.
+use zyth.gfx
+use scene3d.{translate}
+use scene3d.pbr.{Renderer, Camera, Material, geometry}
+use scene3d.post.{Post}
+use scene3d.mat.{project}
+
+let W = 64
+let out = gfx.surface(width: W, height: W, format: "rgba8")
+fn card(w: f64, h: f64) -> any = geometry([-w, -h, 0.0, w, -h, 0.0, w, h, 0.0, -w, h, 0.0], [0, 1, 2, 0, 2, 3], normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+// stripes: 9 white and black texels across the card (sampled nearest), the wall's 13 in grey
+fn stripes(n: i64, lo: f64, hi: f64) -> any {
+    var row: f64[][] = []
+    for i in 0..n {
+        let v = if i % 2 == 0 { hi } else { lo }
+        row.push([v, v, v, 1.0])
+    }
+    return gfx.texture(tensor.from([row]), linear: true)
+}
+let nearest = gfx.sampler(filter: "nearest", wrap: "clamp")
+let card_mat = Material { base_color: [1.0, 1.0, 1.0, 1.0], unlit: true, base_texture: stripes(9, 0.0, 1.0), sampler: nearest }
+let wall_mat = Material { base_color: [1.0, 1.0, 1.0, 1.0], unlit: true, base_texture: stripes(13, 0.25, 0.6), sampler: nearest }
+let cam = Camera { eye: [0.0, 0.0, 3.0], target: [0.0, 0.0, 0.0], fov: 0.9, width: 64.0, height: 64.0 }
+// (the card moves 0.05 units a frame, 1.1 pixels: 64 / (2 tan(0.45) * 3))
+let step = 0.05
+fn place(k: i64) -> f64[] = translate(-0.6 + step * (k as f64), 0.1, 0.5)
+
+fn build(s: any) -> Renderer {
+    var r = Renderer.new(s, cascades: 0)
+    r.add(card(2.0, 2.0), wall_mat)
+    r.add(card(0.5, 0.4), card_mat, model: place(0))
+    return r
+}
+
+// the reference: the last frame's card drawn at 512 x 512 and averaged in blocks of 8 x 8
+let frames = 24
+let big = gfx.surface(width: 512, height: 512, format: "rgba16f")
+var rb = build(big)
+rb.place(1, place(frames))
+rb.prepare(cam)
+big.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rb.draw(f) }
+let ss = big.read()[0..512, 0..512, 0].reshape(64, 8, 64, 8).mean(dim: 3).mean(dim: 1)
+fn err(px: any, ss: any) -> f64 {
+    var e = 0.0
+    for y in 0..64 {
+        for x in 0..64 { e += abs((px[y, x, 0].item() as f64) / 255.0 - (ss[y, x].item() as f64)) }
+    }
+    return e
+}
+
+// the picture after `frames` frames of the card sliding, with TAA reprojecting by depth only or
+// by motion vectors too; and the motion vector at the card's centre in the last frame
+fn slide(with_motion: bool) -> (any, f64) {
+    var post = Post.new(out)
+    post.tonemap = "none"
+    post.taa = true
+    var r = build(post.hdr)
+    var px = out.read()
+    var mx = 0.0
+    for k in 0..frames + 1 {
+        r.place(1, place(k))
+        var c = cam
+        c.jitter = post.jitter()
+        r.prepare(c)
+        post.hdr.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+        let d = r.depth()
+        let m = r.motion()
+        if with_motion {
+            out.frame { f -> post.apply(f, c, depth: d, motion: m) }
+        } else {
+            out.frame { f -> post.apply(f, c, depth: d) }
+        }
+        if k == frames {
+            let (q, _, _) = project(cam.view_proj(), [-0.6 + step * (frames as f64), 0.1, 0.5], 64.0, 64.0)
+            mx = m.read()[q[1] as i64, q[0] as i64, 0].item() as f64
+        }
+    }
+    return (out.read(), mx)
+}
+// the plain picture of the last frame, without TAA
+var p0 = Post.new(out)
+p0.tonemap = "none"
+var r0 = build(p0.hdr)
+r0.place(1, place(frames))
+r0.prepare(cam)
+p0.hdr.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r0.draw(f) }
+out.frame { f -> p0.apply(f, cam) }
+let e_plain = err(out.read(), ss)
+let (by_depth, _) = slide(false)
+let (by_motion, mx) = slide(true)
+let e_depth = err(by_depth, ss)
+let e_motion = err(by_motion, ss)
+// the card's speed on screen, in texture coordinates a frame: 0.05 units at 3 units' distance
+let want = step / (2.0 * tan(0.45) * 2.5)
+// (1.32 pixels on llvmpipe, 1.33 in SwiftShader: the f16 surface's rounding)
+print("motion vector at the moving card within 2% of the {round(want * 64.0, 2)} pixels a frame expected: {abs(mx / want - 1.0) < 0.02}")
+print("TAA on a sliding striped card, error against 64 samples a pixel: by depth alone {round(e_depth / e_plain, 2)} of the plain picture's, with motion vectors {round(e_motion / e_plain, 2)} (smaller: {e_motion < 0.8 * e_depth}; below the plain picture's: {e_motion < e_plain})")
+
+// a skin: SimpleSkin bending between 0.6 s and 1.2 s; at the pixel nearest the centre of each
+// triangle that moves, the motion vector against the CPU's skinning: the pixel's point on the
+// triangle now (its barycentric coordinates in the projected triangle) and where that point was
+// (the same coordinates in the triangle then; the skin lies in a plane facing the camera, so
+// screen-space barycentrics are exact enough)
+use scene3d.gltf
+use scene3d.model.{Model}
+use scene3d.mat.{transform_point}
+fn load(p: str) -> any {
+    let r = gltf.load(p)
+    if r.is_ok() { return r.unwrap() }
+    return gltf.load("tests/" + p).unwrap()
+}
+let _preloaded = ["assets/khronos/SimpleSkin/glTF/SimpleSkin_geometry.bin", "assets/khronos/SimpleSkin/glTF/SimpleSkin_skinningData.bin", "assets/khronos/SimpleSkin/glTF/SimpleSkin_inverseBindMatrices.bin", "assets/khronos/SimpleSkin/glTF/SimpleSkin_animation.bin"]
+let sk = load("assets/khronos/SimpleSkin/glTF/SimpleSkin.gltf")
+let sp = sk.meshes[0].primitives[0]
+fn skinned(g: any, p: any, pose: f64[][], i: i64) -> f64[] {
+    let jm = g.joint_matrices(0, 0, pose)
+    var acc = [0.0, 0.0, 0.0]
+    let q = [p.positions[i * 3], p.positions[i * 3 + 1], p.positions[i * 3 + 2]]
+    for c in 0..4 {
+        let w = p.weights[i * 4 + c]
+        if w == 0.0 { continue }
+        let m = transform_point(jm[p.joints[i * 4 + c] as i64], q)
+        acc = [acc[0] + w * m[0], acc[1] + w * m[1], acc[2] + w * m[2]]
+    }
+    return transform_point(pose[0], acc)
+}
+fn corners(g: any, p: any, t: f64, tri: i64, vp: f64[]) -> f64[][] {
+    let pose = g.pose(0, t)
+    var out: f64[][] = []
+    for j in 0..3 {
+        let (q, _, _) = project(vp, skinned(g, p, pose, p.indices[tri + j]), 64.0, 64.0)
+        out.push(q)
+    }
+    return out
+}
+let s = gfx.surface(width: 64, height: 64, format: "rgba16f")
+var rs = Renderer.new(s, cascades: 0)
+var skm = Model.new(rs, sk)
+let scam = Camera { eye: [0.0, 1.0, 5.0], target: [0.0, 1.0, 0.0], fov: 0.9 }
+skm.animate(rs, 0, 0.6)
+rs.prepare(scam)
+let _ = rs.motion()
+skm.animate(rs, 0, 1.2)
+rs.prepare(scam)
+let mo = rs.motion().read()
+var ok = 0
+var n = 0
+var tri = 0
+var worst = 0.0
+while tri + 2 < sp.indices.len() {
+    let a = corners(sk, sp, 0.6, tri, scam.view_proj())
+    let b = corners(sk, sp, 1.2, tri, scam.view_proj())
+    let c = [(b[0][0] + b[1][0] + b[2][0]) / 3.0, (b[0][1] + b[1][1] + b[2][1]) / 3.0]
+    let px = [floor(c[0]) + 0.5, floor(c[1]) + 0.5]
+    // barycentric coordinates of the pixel's centre in the triangle now
+    let d = (b[1][1] - b[2][1]) * (b[0][0] - b[2][0]) + (b[2][0] - b[1][0]) * (b[0][1] - b[2][1])
+    let u = ((b[1][1] - b[2][1]) * (px[0] - b[2][0]) + (b[2][0] - b[1][0]) * (px[1] - b[2][1])) / d
+    let v = ((b[2][1] - b[0][1]) * (px[0] - b[2][0]) + (b[0][0] - b[2][0]) * (px[1] - b[2][1])) / d
+    let w = 1.0 - u - v
+    let then = [u * a[0][0] + v * a[1][0] + w * a[2][0], u * a[0][1] + v * a[1][1] + w * a[2][1]]
+    let want = [px[0] - then[0], px[1] - then[1]]
+    if u > 0.05 && v > 0.05 && w > 0.05 && abs(want[0]) + abs(want[1]) > 0.5 {
+        let got = [mo[px[1] as i64, px[0] as i64, 0].item() as f64 * 64.0, mo[px[1] as i64, px[0] as i64, 1].item() as f64 * 64.0]
+        n += 1
+        worst = max(worst, max(abs(got[0] - want[0]), abs(got[1] - want[1])))
+    }
+    tri += 3
+}
+print("SimpleSkin bending: motion vectors at {n} pixels of moving triangles within 0.05 pixels of the CPU's skinning: {n > 0 && worst < 0.05}")

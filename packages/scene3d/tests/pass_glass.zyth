@@ -1,0 +1,93 @@
+// Transparency that comes out right (item 48): three overlapping see-through panes (red, green
+// and blue, each half opaque) in front of an opaque floor, drawn in two orders. With scene3d's
+// Glass (weighted blended order-independent transparency) both orders give the same picture;
+// with plain alpha blending they do not. An opaque cube in front hides the glass behind it.
+use zyth.gfx
+use scene3d.{Scene, plane, cube, look_at, perspective, mul, rotate_x, translate, scale}
+use scene3d.glass.{Glass, GLASS_OUTPUTS}
+
+let N = 64
+let view = look_at([0.0, 0.0, 4.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+let vp = mul(perspective(0.9, 1.0, 0.05, 200.0), view)
+let up = rotate_x(1.5707963267948966)
+let colors = [[1.0, 0.0, 0.0, 0.5], [0.0, 1.0, 0.0, 0.5], [0.0, 0.0, 1.0, 0.5]]
+let places = [[-0.3, 0.2, 0.5], [0.0, -0.1, 0.0], [0.3, 0.2, -0.5]]
+
+fn opaque(s: any) -> Scene {
+    var sc = Scene.new(s)
+    let fl = sc.add(plane(), color: [0.6, 0.6, 0.6])
+    sc.place(fl, mul(mul(translate(0.0, 0.0, -1.5), rotate_x(1.5707963267948966)), scale(6.0)))
+    sc.add(cube(), color: [1.0, 1.0, 0.0], at: [-1.0, -0.9, 1.2], size: 0.5)
+    return sc
+}
+
+fn glass_picture(order: i64[]) -> any {
+    let s = gfx.surface(width: N, height: N, outputs: GLASS_OUTPUTS)
+    let sc = opaque(s)
+    var g = Glass.new(s)
+    for i in order {
+        g.add(plane(), color: colors[i], at: places[i], size: 1.2, turn: up)
+    }
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+        sc.draw(f, view, aspect: 1.0)
+        g.draw(f, vp)
+    }
+    return s.read()
+}
+
+// plain alpha blending, no sorting: what the order does (lit as Glass lights a pane facing the
+// camera: 0.4 + 0.6 |n . l|)
+const ALPHA: str = r"""
+struct U { view_proj: mat4x4f, model: mat4x4f, color: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@vertex fn vs(@location(0) p: vec3f, @location(1) n: vec3f) -> @builtin(position) vec4f { return u.view_proj * u.model * vec4f(p, 1.0); }
+@fragment fn fs() -> @location(0) vec4f { return vec4f(u.color.rgb * (0.4 + 0.6 * 0.4866642633922876), u.color.a); }
+"""
+fn alpha_picture(order: i64[]) -> any {
+    let s = gfx.surface(width: N, height: N)
+    let sc = opaque(s)
+    let p = s.pipeline(gfx.shader(ALPHA), buffers: [["f32x3", "f32x3"]], blend: "alpha", depth: "test")
+    var bufs: any[] = []
+    for i in order {
+        let m = mul(mul(translate(places[i][0], places[i][1], places[i][2]), up), scale(1.2))
+        bufs.push(gfx.buffer(vp + m + colors[i]))
+    }
+    let quad = gfx.buffer(plane().data)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+        sc.draw(f, view, aspect: 1.0)
+        for b in bufs { f.draw(p, vertices: [quad], bind: [b]) }
+    }
+    return s.read()
+}
+
+fn largest_difference(a: any, b: any) -> f64 {
+    var d = 0.0
+    for y in 0..N {
+        for x in 0..N {
+            for c in 0..3 {
+                d = max(d, abs((a[y, x, c].item() as f64) - (b[y, x, c].item() as f64)))
+            }
+        }
+    }
+    return d
+}
+
+let g1 = glass_picture([0, 1, 2])
+let g2 = glass_picture([2, 1, 0])
+let g3 = glass_picture([1, 2, 0])
+let a1 = alpha_picture([0, 1, 2])
+let a2 = alpha_picture([2, 1, 0])
+print("glass: back-to-front and front-to-back differ by at most 1 of 255: {largest_difference(g1, g2) <= 1.0}, another order too: {largest_difference(g1, g3) <= 1.0}")
+print("plain alpha: the two orders differ by more than 40 of 255: {largest_difference(a1, a2) > 40.0}")
+// where all three panes overlap (the middle), all three colors show
+let mid = g1[30, 32].tolist()
+print("middle under three panes: red, green and blue all above 40: {mid[0] > 40 && mid[1] > 40 && mid[2] > 40}")
+// a single pane over the floor is exact: 0.5 * pane + 0.5 * floor, as alpha blending gives
+let one = g1[22, 18].tolist()
+let one_a = a1[22, 18].tolist()
+print("one pane only: same as alpha blending within 2: {abs(one[0] - one_a[0]) <= 2 && abs(one[1] - one_a[1]) <= 2 && abs(one[2] - one_a[2]) <= 2}")
+// the opaque cube in front of the panes hides them
+let cube_px = g1[48, 8].tolist()
+print("the opaque cube in front: yellow {cube_px[0] > 150 && cube_px[1] > 150 && cube_px[2] < 60}")
+// the floor alone where there is no glass
+print("floor without glass the same as without Glass: {g1[60, 60].tolist() == a1[60, 60].tolist()}")

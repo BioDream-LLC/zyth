@@ -1,0 +1,40 @@
+Zyth Binary License
+Copyright (c) 2026 BioDream LLC. All rights reserved.
+
+This license covers the Zyth compiler, checker, interpreter and runtimes: the programs `zyth`,
+`zyth-rt`, `zyth-rt-lite`, `zyth-rt-min`, `zyth-rt-static`, `libzyth_native`, `zyth.wasm`,
+`zyth-lite.wasm`, the npm package `@biodream-llc/zyth-runtime`, and their source code
+("the Software"). The parts of Zyth listed as open source in LICENSING.md are not covered by
+this license; they are licensed under Apache-2.0 or MIT, at your option.
+
+1. Use. BioDream LLC grants you a free, worldwide, non-exclusive license to download, install
+   and run the Software, for any purpose, including commercial use.
+
+2. Your programs are yours. Programs, packages, web pages and other output you make with the
+   Software, including executables and packages that contain a copy of a Zyth runtime, belong
+   to you. You may use, sell and distribute them under any terms you choose. The runtime
+   inside them stays covered by this license, and you may not separate it from your program
+   to distribute it on its own.
+
+3. Sharing the Software. You may copy and distribute the Software's unmodified release files,
+   free of charge, with this license and its notices kept intact.
+
+4. Source code. The Software's source code is confidential and proprietary to BioDream LLC.
+   This license does not grant access to it. You may not modify the Software, or decompile,
+   disassemble or reverse engineer it, except to the extent the law where you live allows
+   this despite this restriction.
+
+5. Names. This license grants no rights to the names and marks "Zyth" and "BioDream", except
+   to say truthfully that a program was made with Zyth.
+
+6. No warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NON-INFRINGEMENT. IN NO EVENT SHALL BIODREAM LLC BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY ARISING FROM THE SOFTWARE OR ITS USE, EXCEPT WHERE THE LAW DOES NOT ALLOW THIS
+   LIMITATION.
+
+7. Third-party code. The Software contains third-party components under their own licenses,
+   listed in the release's notices. Those licenses apply to those components.
+
+8. Changes and ending. Later releases may come with a different license. This license ends if
+   you break its terms; sections 2, 6 and 7 survive.

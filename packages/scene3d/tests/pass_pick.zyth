@@ -1,0 +1,82 @@
+// Picking (item 42): what is under a pixel in a Scene and in a planet-sized World, with the
+// distance and where it was hit.
+use zyth.gfx
+use scene3d.{Scene, cube, sphere, look_at, perspective, mul}
+use scene3d.precise.{World, view_rotation}
+
+fn r3(x: f64) -> f64 = (x * 1000.0).round() / 1000.0
+
+// where a point is seen on a 64 x 64 view
+fn pixel_of(vp: f64[], p: f64[]) -> f64[] {
+    let x = vp[0] * p[0] + vp[4] * p[1] + vp[8] * p[2] + vp[12]
+    let y = vp[1] * p[0] + vp[5] * p[1] + vp[9] * p[2] + vp[13]
+    let w = vp[3] * p[0] + vp[7] * p[1] + vp[11] * p[2] + vp[15]
+    return [(x / w + 1.0) * 32.0, (1.0 - y / w) * 32.0]
+}
+
+let s = gfx.surface(width: 64, height: 64)
+var sc = Scene.new(s)
+let a = sc.add(cube(), color: [1.0, 0.5, 0.2], at: [-1.0, 0.0, 0.0])
+let b = sc.add(sphere(), color: [0.3, 0.6, 1.0], at: [1.2, 0.0, 0.0], size: 0.8)
+sc.points(gfx.buffer([0.0, 1.2, 0.0, 0.3, 1.2, 0.0, 0.6, 1.2, 0.0]), gfx.buffer([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]))
+let view = look_at([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> sc.draw(f, view, aspect: f.aspect) }
+let vp = mul(perspective(0.9, 1.0, 0.05, 200.0), view)
+
+let pc = pixel_of(vp, [-1.0, 0.0, 0.5])
+match sc.pick(pc[0], pc[1], view) {
+    Some(h) => print("cube's face: {h.kind} {h.item} (added as {a}), depth {r3(h.depth)} (4.5), hit at z {r3(h.position[2])} (0.5)")
+    None => print("cube: nothing")
+}
+let ps = pixel_of(vp, [1.2, 0.0, 0.4])
+match sc.pick(ps[0], ps[1], view) {
+    Some(h) => print("sphere: {h.kind} {h.item} (added as {b}), depth near 4.6: {abs(h.depth - 4.6) < 0.03}")
+    None => print("sphere: nothing")
+}
+// two pixels beside the middle point of the cloud: still that point
+let pp = pixel_of(vp, [0.3, 1.2, 0.0])
+match sc.pick(pp[0] + 2.0, pp[1] - 1.0, view) {
+    Some(h) => print("near a point: {h.kind} {h.item}, point {h.index}, depth {r3(h.depth)} (5.0)")
+    None => print("point: nothing")
+}
+// beside the cube but not on it (2 px off its edge): nothing, meshes are found under the cursor only
+let pe = pixel_of(vp, [-1.5, 0.0, 0.5])
+match sc.pick(pe[0] - 2.0, pe[1], view) {
+    Some(h) => print("beside the cube: {h.kind}")
+    None => print("beside the cube: nothing")
+}
+match sc.pick(60.0, 60.0, view) {
+    Some(h) => print("empty corner: {h.kind}")
+    None => print("empty corner: nothing")
+}
+// the picture drawn is unchanged by picking
+print("drawn picture: cube pixel red {s.read()[pc[1] as i64, pc[0] as i64, 0].item() > 150}")
+
+// a World at the Earth's radius: two aircraft 30 m apart seen from 2 km, and a tower
+let R = 6378137.0
+let base = [R, 0.0, 0.0]
+let s2 = gfx.surface(width: 64, height: 64, depth: "reversed")
+var w = World.new(s2, near: 1.0)
+let tower = w.add(cube(), at: [R + 50.0, 0.0, 300.0], size: 40.0, color: [0.8, 0.8, 0.8])
+let jets = w.points([R + 1000.0, 15.0, 0.0, R + 1000.0, -15.0, 0.0], [1.0, 1.0, 0.0, 0.0, 1.0, 1.0])
+// the camera 2 km above the ground looking down, north up
+let eye = [R + 2000.0, 0.0, 0.0]
+let rot = view_rotation([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+s2.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> w.draw(f, eye, rot, aspect: 1.0) }
+// project a world point (relative to the eye) to a pixel
+let wvp = w.view_proj(rot, 1.0)
+let j0 = pixel_of(wvp, [-1000.0, 15.0, 0.0])
+match w.pick(j0[0] + 1.0, j0[1], eye, rot) {
+    Some(h) => print("aircraft: {h.kind} {h.item} (cloud {jets}), point {h.index}, {r3(h.depth)} m away (1000), {(h.position[0] - R).round()} m above the ground")
+    None => print("aircraft: nothing")
+}
+let j1 = pixel_of(wvp, [-1000.0, -15.0, 0.0])
+match w.pick(j1[0], j1[1], eye, rot) {
+    Some(h) => print("the other: point {h.index}")
+    None => print("the other: nothing")
+}
+let t0 = pixel_of(wvp, [70.0 - 2000.0, 0.0, 300.0])
+match w.pick(t0[0], t0[1], eye, rot) {
+    Some(h) => print("tower top: {h.kind} {h.item} (added as {tower}), {h.depth.round()} m away (1930), within 1 m of where it was hit: {abs(h.position[0] - (R + 70.0)) < 1.0}")
+    None => print("tower: nothing")
+}

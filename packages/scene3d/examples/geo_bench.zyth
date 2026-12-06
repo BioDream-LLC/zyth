@@ -1,0 +1,155 @@
+// Timings for the globe, terrain, vector data and the geo maths (STATUS items 36, 38, 45, 53,
+// 54), on made-up tiles at 1280 x 720 off screen. A frame time is the mean of 60 frames ended by
+// one read-back (so the GPU has finished them), the read-back of an empty frame taken off.
+//   zyth run examples/geo_bench.zyth
+use zyth.gfx
+use geo.{to_ecef, from_ecef}
+use geo.geodesic.{inverse}
+use geo.earcut.{earcut}
+use geo.geojson.{Feature}
+use geo.tiles.{row_lat}
+use geo.proj.{lambert_conformal}
+use scene3d.globe.{Globe, made_tiles, elevation, terrain_rgb, camera_at}
+use scene3d.vector.{VectorLayer, rules}
+
+const W: i64 = 1280
+const H: i64 = 720
+
+fn tile(z: i64, x: i64, y: i64) -> any {
+    let c = [0.15 + 0.035 * (z as f32), if (x + y) % 2 == 0 { 0.55 } else { 0.4 }, 0.3]
+    return tensor.stack([tensor.ones(256, 256) * c[0], tensor.ones(256, 256) * c[1], tensor.ones(256, 256) * c[2]], axis: 2)
+}
+
+fn mountain(z: i64, x: i64, y: i64) -> any {
+    let n = (1 << z) as f32
+    let i = (tensor.arange(256).to(f32) + 0.5) / 256.0
+    let lon = (i + (x as f32)) / n * 360.0 - 180.0
+    var rows: f64[] = []
+    for r in 0..256 { rows.push(row_lat((y as f64) + ((r as f64) + 0.5) / 256.0, z)) }
+    let dx = (lon - 7.0) * 77330.0
+    let dy = (tensor.from(rows) - 46.0) * 111150.0
+    let d2 = dy.reshape(256, 1) ** 2.0 + dx.reshape(1, 256) ** 2.0
+    return terrain_rgb((d2 / (-2.0 * 5000.0 * 5000.0)).exp() * 4000.0)
+}
+
+let s = gfx.surface(width: W, height: H)
+
+fn empty_read(s: any) -> f64 {
+    var best = 1e9
+    for i in 0..5 {
+        s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> }
+        let t0 = clock()
+        let _ = s.read()
+        best = min(best, clock() - t0)
+    }
+    return best
+}
+let read_s = empty_read(s)
+
+/// (frames to settle, seconds to settle)
+fn settle(globe: mut Globe, s: any, cam: any) -> (i64, f64) {
+    let t0 = clock()
+    var n = 0
+    for i in 0..2000 {
+        globe.update(cam, W, H)
+        s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> globe.draw(f, cam) }
+        n += 1
+        if globe.settled() { break }
+    }
+    let _ = s.read()
+    return (n, clock() - t0)
+}
+
+/// milliseconds per frame once settled (update and draw, with vector layers), and of that the
+/// time in `update` (choosing tiles, on the CPU)
+fn frame_ms(globe: mut Globe, s: any, cam: any, layers: VectorLayer[], read_s: f64) -> str {
+    let _ = s.read()
+    let t0 = clock()
+    var up = 0.0
+    for i in 0..60 {
+        let tu = clock()
+        globe.update(cam, W, H)
+        up += clock() - tu
+        s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+            globe.draw(f, cam)
+            for l in layers { l.draw(f, cam, globe) }
+        }
+    }
+    let _ = s.read()
+    let all = (clock() - t0 - read_s) / 60.0 * 1000.0
+    return "{all:.2f} ms a frame ({up / 60.0 * 1000.0:.2f} in update)"
+}
+
+print("{W} x {H}, read-back {read_s * 1000.0:.1f} ms")
+var globe = Globe.new(s, made_tiles(tile))
+for (name, alt, pitch) in [("orbit", 20000000.0, -90.0), ("country", 1000000.0, -60.0), ("city", 10000.0, -45.0), ("street", 300.0, -20.0)] {
+    let cam = camera_at(48.8584, 2.2945, alt, heading: 30.0, pitch: pitch)
+    let (n, t) = settle(globe, s, cam)
+    let ms = frame_ms(globe, s, cam, [], read_s)
+    print("globe, {name}: settled in {n} frames, {t:.2f} s; {globe.stats.tiles} tiles (zoom {globe.stats.min_zoom}-{globe.stats.max_zoom}); {ms}")
+}
+
+var hills = Globe.new(s, made_tiles(tile), terrain: Some(elevation(made_tiles(mountain, max_zoom: 12))))
+hills.shading = 1.0
+let hcam = camera_at(45.75, 6.8, 3000.0, heading: 30.0, pitch: -5.0)
+let (hn, ht) = settle(hills, s, hcam)
+print("terrain (a 4000 m mountain, near the ground): settled in {hn} frames, {ht:.2f} s; {hills.stats.tiles} tiles; {frame_ms(hills, s, hcam, [], read_s)}")
+let t_los = clock()
+for i in 0..100 { let _ = hills.line_of_sight([45.9, 7.0, 1500.0], [46.1, 7.0, 1500.0]) }
+print("line of sight over 22 km (200 steps): {(clock() - t_los) * 10.0:.2f} ms each")
+
+// 400 polygons of 64 points with a hole each, over Europe
+var fs: Feature[] = []
+for i in 0..20 {
+    for j in 0..20 {
+        let clat = 36.0 + (i as f64) * 1.2
+        let clon = -10.0 + (j as f64) * 2.0
+        var outer: f64[][] = []
+        var hole: f64[][] = []
+        for k in 0..64 {
+            let a = 2.0 * PI * (k as f64) / 64.0
+            outer.push([clon + 0.8 * cos(a), clat + 0.5 * sin(a)])
+            hole.push([clon + 0.3 * cos(-a), clat + 0.2 * sin(-a)])
+        }
+        outer.push(outer[0])
+        hole.push(hole[0])
+        fs.push(Feature { kind: "Polygon", polygons: [[outer, hole]], properties: { "n": i * 20 + j } })
+    }
+}
+let tv = clock()
+var vl = VectorLayer.new(s)
+vl.add(fs, globe, rules([{ fill: [1.0, 0.3, 0.1, 0.5], stroke: [1.0, 1.0, 1.0, 1.0] }]))
+print("vector: 400 polygons (64 points and a 64-point hole each) cut and placed in {clock() - tv:.2f} s: {vl.triangles} triangles, {vl.segments} line segments")
+let vcam = camera_at(46.0, 2.0, 3000000.0)
+let _ = settle(globe, s, vcam)
+let without = frame_ms(globe, s, vcam, [], read_s)
+let with = frame_ms(globe, s, vcam, [vl], read_s)
+print("vector over the globe from 3000 km: without {without}; with {with}")
+globe.set_projection(lambert_conformal(40.0, 50.0, 46.0, 2.0))
+globe.morph = 1.0
+let mcam = globe.camera_at(46.0, 2.0, 3000000.0)
+let _ = settle(globe, s, mcam)
+print("the same on a Lambert conformal conic map: {frame_ms(globe, s, mcam, [vl], read_s)}")
+
+// the maths
+let t1 = clock()
+var acc = 0.0
+for i in 0..10000 {
+    let p = to_ecef(-80.0 + (i as f64) * 0.016, (i as f64) * 0.036 - 180.0, (i as f64) * 3.0)
+    acc += from_ecef(p)[2]
+}
+print("geo: 10,000 to_ecef + from_ecef round trips {(clock() - t1) * 1000.0:.1f} ms")
+let t2 = clock()
+for i in 0..1000 { acc += inverse(10.0 + (i as f64) * 0.01, 20.0, -30.0, 100.0 + (i as f64) * 0.05).distance }
+print("geo: 1,000 Karney inverse geodesics {(clock() - t2) * 1000.0:.1f} ms")
+var ring: f64[] = []
+for k in 0..1000 {
+    let a = 2.0 * PI * (k as f64) / 1000.0
+    let r = 1.0 + 0.3 * sin(a * 17.0)
+    ring.push(r * cos(a))
+    ring.push(r * sin(a))
+}
+let t3 = clock()
+let tris = earcut(ring)
+print("earcut: a 1,000-point star into {tris.len() / 3} triangles in {(clock() - t3) * 1000.0:.1f} ms")
+let _ = acc

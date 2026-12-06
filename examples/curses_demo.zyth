@@ -1,0 +1,88 @@
+// A full-screen terminal program with zyth.curses: a menu in a box, a form for the choice,
+// colors, and the mouse. Arrow keys or a click choose, Enter opens the form, q quits.
+use zyth.curses
+
+curses.wrapper(fn(scr) {
+    curses.use_default_colors()
+    curses.init_pair(1, curses.COLOR_CYAN, -1)
+    curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
+    curses.mousemask(curses.ALL_MOUSE_EVENTS)
+    curses.curs_set(0)
+    scr.addstr(0, 2, "zyth.curses demo", curses.color_pair(1) | curses.A_BOLD)
+    scr.addstr(curses.LINES - 1, 2, "arrows or click: choose   Enter: open   q: quit", curses.A_DIM)
+    scr.refresh()
+
+    let names = ["Coffee", "Tea", "Cocoa", "Water", "Juice", "Lemonade"]
+    let notes = ["hot, black", "green or black", "with milk", "still", "orange", "fresh"]
+    var items = []
+    for i in 0..names.len() {
+        items.push(curses.new_item(names[i], notes[i]))
+    }
+    let menu = curses.new_menu(items)
+    let win = curses.newwin(9, 34, 2, 2)
+    win.keypad(true)
+    win.box()
+    win.addstr(0, 2, " Drinks ")
+    menu.set_win(win)
+    menu.set_sub(win.derwin(6, 30, 2, 2))
+    menu.set_format(6, 1)
+    menu.set_mark("> ")
+    menu.set_fore(curses.color_pair(2))
+    menu.post()
+    win.refresh()
+
+    loop {
+        let k = win.getch()
+        if k == 113 {
+            break
+        } else if k == curses.KEY_DOWN {
+            menu.driver(curses.REQ_DOWN_ITEM)
+        } else if k == curses.KEY_UP {
+            menu.driver(curses.REQ_UP_ITEM)
+        } else if k == curses.KEY_MOUSE {
+            menu.driver(k)
+        } else if k == 10 {
+            let name = menu.current()?.name()
+            // a small form: how many, checked as a number from 1 to 9
+            let fw = curses.newwin(5, 34, 12, 2)
+            fw.keypad(true)
+            fw.box()
+            fw.addstr(0, 2, " {name} ")
+            fw.addstr(2, 2, "How many (1-9):")
+            let count = curses.new_field(1, 2, 0, 0)
+            count.set_back(curses.A_UNDERLINE)
+            count.set_type(curses.TYPE_INTEGER(0, 1, 9))
+            let form = curses.new_form([count])
+            form.set_win(fw)
+            form.set_sub(fw.derwin(1, 2, 2, 18))
+            form.post()
+            curses.curs_set(1)
+            fw.refresh()
+            loop {
+                let c = fw.getch()
+                if c == 10 {
+                    if form.driver(curses.REQ_VALIDATION) == curses.E_OK {
+                        break
+                    }
+                    curses.beep()
+                } else if c == curses.KEY_BACKSPACE || c == 127 {
+                    form.driver(curses.REQ_DEL_PREV)
+                } else {
+                    form.driver(c)
+                }
+                fw.refresh()
+            }
+            curses.curs_set(0)
+            let n = count.value()
+            form.unpost()
+            fw.erase()
+            fw.refresh()
+            scr.addstr(12, 2, "Ordered: {n} x {name}")
+            scr.clrtoeol()
+            scr.refresh()
+        } else {
+            menu.driver(k)
+        }
+        win.refresh()
+    }
+})

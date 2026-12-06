@@ -1,0 +1,25 @@
+//! Pictures larger than the window (STATUS item 58; gfx-pass): `s.save_tiled(path, width:,
+//! height:) { f -> ... }` draws the picture one surface-sized tile at a time, and each tile's
+//! frame says which part it is (`f.tile`). `tiled(f, proj)` turns a projection into the one for
+//! the frame's tile (the same projection outside `save_tiled`), so a scene draws its tiles
+//! without knowing it. Scene and World use it; use it in your own drawing as
+//! `tiled(f, perspective(fov, f.aspect, near, far))` (`f.aspect` is the whole picture's).
+
+/// `proj` for frame `f`: moved and scaled onto the tile being drawn, if any.
+pub fn tiled(f: any, proj: f64[]) -> f64[] {
+    if let Some(t) = f.tile {
+        let m: f64[] = t["matrix"]
+        var out: f64[] = []
+        for c in 0..4 {
+            for r in 0..4 {
+                var s = 0.0
+                for k in 0..4 {
+                    s += m[k * 4 + r] * proj[c * 4 + k]
+                }
+                out.push(s)
+            }
+        }
+        return out
+    }
+    return proj
+}

@@ -1,0 +1,43 @@
+// Signing requests to an exchange's private REST API with zyth.crypto.
+//
+// Three common schemes, each checked against the example its exchange publishes:
+//  - HMAC-SHA256 over timestamp + method + path + body, hex or base64 (Coinbase-style, many others)
+//  - HMAC-SHA256 of the query string, hex (Binance)
+//  - HMAC-SHA512 of path + SHA-256(nonce + body), with a base64 secret (Kraken)
+// The secret never goes over the network; only the signature does.
+use zyth.crypto
+
+// Headers for a request signed over timestamp + method + path + body.
+fn sign_request(key: str, secret: str, method: str, path: str, body: str, timestamp: str) -> map<str, str> {
+    let payload = timestamp + method.upper() + path + body
+    return {
+        "API-KEY": key,
+        "API-TIMESTAMP": timestamp,
+        "API-SIGNATURE": crypto.hmac(secret, payload),
+    }
+}
+
+// Binance: the signature is HMAC-SHA256 (hex) of the whole query string.
+fn binance_signature(secret: str, query: str) -> str = crypto.hmac(secret, query)
+
+// Kraken: HMAC-SHA512 of the URI path followed by the raw SHA-256 of nonce + POST data,
+// keyed with the base64-decoded secret, sent as base64.
+fn kraken_signature(secret_b64: str, path: str, nonce: str, post: str) -> str {
+    let secret = base64_decode(secret_b64).unwrap()
+    let inner = crypto.sha256(nonce + post, out: "bytes")
+    return crypto.hmac(secret, path.bytes() + inner, hash: "sha512", out: "base64")
+}
+
+// A server checks a signature by computing it again and comparing in constant time.
+fn signature_ok(secret: str, payload: str, given: str) -> bool = crypto.equal(crypto.hmac(secret, payload), given)
+
+let h = sign_request("my-key", "my-secret", "post", "/api/v1/orders", "{\"pair\":\"BTC-USD\",\"size\":\"0.01\"}", "1700000000")
+for (k, v) in h.items() {
+    print("{k}: {v}")
+}
+print("server accepts:", signature_ok("my-secret", "1700000000POST/api/v1/orders{\"pair\":\"BTC-USD\",\"size\":\"0.01\"}", h["API-SIGNATURE"]))
+print("server refuses a changed body:", signature_ok("my-secret", "1700000000POST/api/v1/orders{\"pair\":\"BTC-USD\",\"size\":\"9.99\"}", h["API-SIGNATURE"]))
+
+// the examples from the exchanges' own documentation
+print("binance:", binance_signature("NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j", "symbol=LTCBTC&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=0.1&recvWindow=5000&timestamp=1499827319559"))
+print("kraken:", kraken_signature("kQH5HW/8p1uGOVjbgWA7FunAmGO8lsSUXNsu3eow76sz84Q18fWxnyRzBHCd3pd5nE9qa99HAZtuZuj6F1huXg==", "/0/private/AddOrder", "1616492376594", "nonce=1616492376594&ordertype=limit&pair=XBTUSD&price=37500&type=buy&volume=1.25"))

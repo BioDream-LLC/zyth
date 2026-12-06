@@ -1,0 +1,192 @@
+// Effects after drawing (item 52): tone mapping curves against their formulas, bloom around a
+// bright spot only, FXAA on a hard edge, outlines around a mask, and TAA against a
+// supersampled picture (a still view converging, and no ghost after the view moves).
+use zyth.gfx
+use scene3d.{mul, translate, scale}
+use scene3d.mat.{quat_axis_angle, trs}
+use scene3d.pbr.{Renderer, Camera, Environment, Material, geometry}
+use scene3d.post.{Post, halton}
+
+let W = 64
+let out = gfx.surface(width: W, height: W, format: "rgba8")
+var post = Post.new(out)
+fn painter(s: any, body: str) -> any = s.pipeline(gfx.shader(r"""
+struct VO { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: VO;
+    v.pos = vec4f(p[i], 0.0, 1.0);
+    v.uv = vec2f(p[i].x * 0.5 + 0.5, 0.5 - p[i].y * 0.5);
+    return v;
+}
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let x = floor(v.pos.x);
+    let y = floor(v.pos.y);
+""" + body + "\n}"))
+fn paint(s: any, body: str) {
+    let p = painter(s, body)
+    s.frame { f -> f.draw(p, count: 3) }
+}
+fn run(mut post: Post, out: any, mask: any = None) -> any {
+    out.frame { f -> post.apply(f, mask: mask) }
+    return out.read()
+}
+
+// 1. tone mapping: grey levels 0 to 7.875 across the picture, against each curve's formula
+paint(post.hdr, r"return vec4f(vec3f(x / 8.0), 1.0);")
+fn neutral(c: f64) -> f64 {
+    let off = if c < 0.08 { c - 6.25 * c * c } else { 0.04 }
+    let y = c - off
+    let start = 0.76
+    if y < start { return y }
+    let d = 0.24
+    let np = 1.0 - d * d / (y + d - start)
+    let g = 1.0 - 1.0 / (0.15 * (y - np) + 1.0)
+    return y * (np / y) * (1.0 - g) + np * g
+}
+fn aces(c: f64) -> f64 = (c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14)).clamp(0.0, 1.0)
+fn reinhard(c: f64) -> f64 = c / (1.0 + c)
+var curves: str[] = []
+for name in ["neutral", "aces", "reinhard", "none"] {
+    post.tonemap = name
+    post.exposure = 1.0
+    let px = run(post, out)
+    var worst = 0.0
+    for x in 0..64 {
+        let c = (x as f64) / 8.0
+        let want = match name {
+            "neutral" => neutral(c),
+            "aces" => aces(c),
+            "reinhard" => reinhard(c),
+            _ => min(c, 1.0),
+        }
+        worst = max(worst, abs((px[10, x, 0].item() as f64) / 255.0 - want.clamp(0.0, 1.0)))
+    }
+    curves.push("{name} {worst < 1.0 / 255.0 + 1e-9}")
+}
+post.tonemap = "none"
+post.exposure = 0.5
+let half = run(post, out)
+// (half of 255 is 127.5, which GPUs round either way: 127 is shown as 128)
+let halved = if half[10, 8, 0].item() == 127 { 128 } else { half[10, 8, 0].item() }
+print("tone mapping within 1/255 of the formula: {curves.join(", ")}; exposure 0.5 halves: {halved} (128 or 127)")
+
+// 2. bloom: a 4 x 4 spot of 50 glows, fading with distance; a dim patch of 0.5 (below the
+// threshold of 1) does not
+post.exposure = 1.0
+post.bloom = 0.04
+post.bloom_threshold = 1.0
+paint(post.hdr, r"if (x >= 30.0 && x < 34.0 && y >= 14.0 && y < 18.0) { return vec4f(50.0, 50.0, 50.0, 1.0); } return vec4f(0.0, 0.0, 0.0, 1.0);")
+let b = run(post, out)
+let g6 = b[16, 38, 0].item() as f64
+let g12 = b[16, 44, 0].item() as f64
+let g24 = b[16, 56, 0].item() as f64
+paint(post.hdr, r"if (x >= 8.0 && x < 24.0 && y >= 40.0 && y < 56.0) { return vec4f(0.5, 0.5, 0.5, 1.0); } return vec4f(0.0, 0.0, 0.0, 1.0);")
+let dim = run(post, out)
+post.bloom = 0.0
+let dim0 = run(post, out)
+var same = true
+for y in 0..64 {
+    for x in 0..64 {
+        if dim[y, x, 0].item() != dim0[y, x, 0].item() { same = false }
+    }
+}
+print("bloom: 6 px from the spot {g6 > 0.0}, brighter than at 12 px {g6 > g12}, at 12 px brighter than at 24 px {g12 > g24}; the dim patch's picture unchanged {same}")
+
+// 3. FXAA on a hard slanted edge: edge pixels become in-between, flat parts stay as they were
+paint(post.hdr, r"if (x > 20.0 + y * 0.37) { return vec4f(1.0, 1.0, 1.0, 1.0); } return vec4f(0.0, 0.0, 0.0, 1.0);")
+let hard = run(post, out)
+post.fxaa = true
+let soft = run(post, out)
+post.fxaa = false
+var between0 = 0
+var between1 = 0
+var flat_same = true
+for y in 0..64 {
+    for x in 0..64 {
+        let a = hard[y, x, 0].item() as i64
+        let c = soft[y, x, 0].item() as i64
+        if a > 0 && a < 255 { between0 += 1 }
+        if c > 8 && c < 247 { between1 += 1 }
+        let edge = (x as f64) - 20.0 - (y as f64) * 0.37
+        if abs(edge) > 4.0 && a != c { flat_same = false }
+    }
+}
+print("FXAA: in-between pixels {between0} before, more than 40 after {between1 > 40}; away from the edge unchanged {flat_same}")
+
+// 4. outlines: 2 px around a masked square, in the outline colour
+paint(post.hdr, r"return vec4f(0.0, 0.0, 0.0, 1.0);")
+let mask = gfx.surface(width: W, height: W, format: "rgba8")
+paint(mask, r"if (x >= 20.0 && x < 44.0 && y >= 20.0 && y < 44.0) { return vec4f(1.0); } return vec4f(0.0, 0.0, 0.0, 1.0);")
+post.outline_color = [1.0, 0.5, 0.0]
+post.outline_width = 2.0
+let o = run(post, out, mask: mask)
+// (halves are 127.5 of 255, which GPUs round either way: 127 is shown as 128)
+fn px(o: tensor, y: i64, x: i64) -> i64[] = o[y, x].tolist().map(|v| if v == 127 { 128 } else { v })
+print("outline: 1 px out {px(o, 32, 19)}, 2 px out (half covered) {px(o, 32, 18)}, inside {px(o, 32, 30)}, 5 px out {px(o, 32, 14)}")
+
+// 5. TAA: a white square turned 20 degrees, on black, unlit; 16 jittered frames against an
+// 8 x 8 supersampled picture
+let quad = geometry([-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0], [0, 1, 2, 0, 2, 3], normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+var white = Material { base_color: [1.0, 1.0, 1.0, 1.0], unlit: true }
+let turned = trs([0.0, 0.0, 0.0], quat_axis_angle([0.0, 0.0, 1.0], 0.349), [1.0, 1.0, 1.0])
+fn camera_at(x: f64) -> Camera = Camera { eye: [x, 0.0, 3.0], target: [x, 0.0, 0.0], fov: 0.9, width: 64.0, height: 64.0 }
+// the reference: drawn at 512 x 512 and averaged in blocks of 8 x 8
+let big = gfx.surface(width: 512, height: 512, format: "rgba16f")
+var rb = Renderer.new(big, cascades: 0)
+rb.add(quad, white, model: turned)
+rb.prepare(camera_at(0.0))
+big.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rb.draw(f) }
+// (ranges written out: open ones lose their last element in the browser before gfx-tex's fix)
+let ss = big.read()[0..512, 0..512, 0].reshape(64, 8, 64, 8).mean(dim: 3).mean(dim: 1)
+var r = Renderer.new(post.hdr, cascades: 0)
+r.add(quad, white, model: turned)
+post.tonemap = "none"
+post.exposure = 1.0
+fn frame(mut post: Post, mut r: Renderer, out: any, cam0: Camera) -> any {
+    var cam = cam0
+    cam.jitter = post.jitter()
+    r.prepare(cam)
+    post.hdr.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+    let d = r.depth()
+    out.frame { f -> post.apply(f, cam, depth: d) }
+    return out.read()
+}
+fn err(px: any, ss: any) -> f64 {
+    var e = 0.0
+    for y in 0..64 {
+        for x in 0..64 { e += abs((px[y, x, 0].item() as f64) / 255.0 - (ss[y, x].item() as f64)) }
+    }
+    return e
+}
+let plain = frame(mut post, mut r, out, camera_at(0.0))
+let e_plain = err(plain, ss)
+post.taa = true
+var acc = plain
+for _ in 0..16 { acc = frame(mut post, mut r, out, camera_at(0.0)) }
+let e_taa = err(acc, ss)
+print("TAA: error against 64 samples a pixel {round(e_taa / e_plain, 1)} of the plain picture's (below 0.5: {e_taa < 0.5 * e_plain}); jitter starts {[halton(1, 2), halton(1, 3)]}")
+// the view moves 0.3 units right (6.6 pixels): one frame later the history has moved with it
+// and is clamped, so where the square was and is no more the picture is black
+let moved = frame(mut post, mut r, out, camera_at(0.3))
+post.taa = false
+let fresh = frame(mut post, mut r, out, camera_at(0.3))
+var ghost = 0
+var away = 0
+for y in 2..62 {
+    for x in 2..62 {
+        // (pixels with no part of the square within 2 pixels in the new view: the jitter moves
+        // edges by up to half a pixel)
+        var empty = true
+        for dy in -2..3 {
+            for dx in -2..3 {
+                if fresh[y + dy, x + dx, 0].item() != 0 { empty = false }
+            }
+        }
+        if empty {
+            away += 1
+            if moved[y, x, 0].item() as i64 > 8 { ghost += 1 }
+        }
+    }
+}
+print("TAA after a move: ghost pixels {ghost} of {away} where the square is not")

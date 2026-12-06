@@ -1,0 +1,34 @@
+// zyth.term's keys, links, terminal questions, grapheme clusters, cursor and motion
+// (ZYTH-SPEC.md section 19.8). Run it in a terminal: `zyth run examples/term_keys_demo.zyth`.
+use zyth.term
+
+let c = term.caps()
+print("terminal: {c["name"]}  answers: {c["answers"]}  kitty keys: {c["kitty_keys"]}  truecolor: {c["truecolor"]}")
+print("background {c["bg"] ?? "unknown"}: a {if term.is_dark() { "dark" } else { "light" }} theme fits")
+print("Read the " + term.link("Zyth documentation", "https://zyth.io/docs") + " (a link you can click)")
+print(term.paint("speling", "curly underline_color red") + " " + term.paint("dotted", "dotted") + " " + term.paint("over", "overline"))
+let family = "\u{1F468}\u{200d}\u{1F469}\u{200d}\u{1F467}"
+print("{family} is {term.width(family)} columns, one unit for the cursor and Backspace")
+
+term.start("keys demo")
+term.cursor(shape: "bar", blink: false)
+term.spin("Getting ready", look: "dots")
+term.progress_mark("busy")
+term.spin("")
+term.progress_mark(None)
+print("Press keys (Shift+Enter, Ctrl+I, Tab, a release in kitty...); q ends.")
+loop {
+    match term.key(timeout: 10.0) {
+        Some(k) => {
+            print("  {k["key"]} {k["mods"]} {k["kind"]} {k["text"]}")
+            if k["key"] == "q" {
+                break
+            }
+        }
+        None => break,
+    }
+}
+let line = term.read_line("Type, Shift+Enter for a new line> ")
+term.stop()
+term.notify("keys demo", "done")
+print("You typed: {line ?? ""}")

@@ -1,0 +1,23 @@
+//! Made-up storms (gfx-vol): grids of radar reflectivity in dBZ for tests and examples of
+//! `scene3d.volume` and `scene3d.iso`, made with tensor operations (no GPU needed).
+
+/// A made-up storm for tests and examples: a grid [d, h, w] of dBZ over a box 1 unit on a
+/// side, with convective cells `cells` (each [x, y, top, peak, radius]: centre in 0..1, top
+/// height in 0..1, peak dBZ, radius in box units), each a column whose reflectivity falls off
+/// with distance from its axis and with height, plus a weak stratiform layer below `melt`.
+pub fn storm(w: i64, h: i64, d: i64, cells: f64[][] = [[0.35, 0.6, 0.85, 68.0, 0.12], [0.7, 0.3, 0.6, 52.0, 0.09]], melt: f64 = 0.25) -> tensor {
+    let X = ((tensor.arange(w).to(f32) + 0.5) / (w as f64)).reshape([1, 1, w])
+    let Y = ((tensor.arange(h).to(f32) + 0.5) / (h as f64)).reshape([1, h, 1])
+    let Z = ((tensor.arange(d).to(f32) + 0.5) / (d as f64)).reshape([d, 1, 1])
+    // stratiform rain: 22 dBZ near the ground, gone above the melting layer
+    var v = (Z * -1.0 / melt + 1.0).clamp(0.0, 1.0) * 22.0 + X * 0.0 + Y * 0.0
+    for c in cells {
+        // the core leans a little with height (wind shear)
+        let lean = (X - c[0] - Z * 0.08) * (X - c[0] - Z * 0.08) + (Y - c[1]) * (Y - c[1])
+        let radial = (lean * (-1.0 / (c[4] * c[4]))).exp()
+        let vertical = (Z * (-1.0 / c[2]) + 1.0).clamp(0.0, 1.0).sqrt()
+        let cell = radial * vertical * c[3]
+        v = v.maximum(cell)
+    }
+    return v
+}

@@ -1,0 +1,80 @@
+// geo.geojson and geo.mvt (item 54). The vector tile was encoded by python mapbox-vector-tile
+// 2.2 and its decoding there is the reference (reference.zyth; the tile is also in data/sample.mvt).
+use geo.geojson.{Feature, parse, features, bbox}
+use geo.mvt.{decode, to_lonlat, f32_from_bits, f64_from_halves}
+use geo.tiles.{Tile, tile_bounds}
+use geo.tests.reference.{DATA}
+
+fn same_feature(a: Feature, b: Feature) -> bool {
+    return a.points == b.points && a.lines == b.lines && a.polygons == b.polygons && a.properties == b.properties && a.id == b.id
+}
+
+@test
+fn geojson_geometries() {
+    let text = r"""{"type": "FeatureCollection", "features": [
+      {"type": "Feature", "id": "a", "properties": {"name": "spot", "n": 3}, "geometry": {"type": "Point", "coordinates": [2.35, 48.85]}},
+      {"type": "Feature", "properties": null, "geometry": {"type": "MultiLineString", "coordinates": [[[0, 0], [1, 1]], [[2, 2], [3, 3], [4, 2]]]}},
+      {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]], [[2, 2], [2, 4], [4, 4], [2, 2]]]}},
+      {"type": "Feature", "properties": {"k": true}, "geometry": {"type": "GeometryCollection", "geometries": [
+          {"type": "MultiPoint", "coordinates": [[5, 5, 120], [6, 6]]},
+          {"type": "MultiPolygon", "coordinates": [[[[20, 20], [21, 20], [21, 21], [20, 20]]], [[[30, 30], [31, 30], [31, 31], [30, 30]]]]}]}},
+      {"type": "Feature", "properties": {}, "geometry": null}
+    ]}"""
+    let fs = parse(text).unwrap()
+    assert(fs.len() == 5)
+    assert(fs[0].kind == "Point" && fs[0].points == [[2.35, 48.85]] && fs[0].properties["name"] == "spot" && fs[0].id == "a")
+    assert(fs[1].lines.len() == 2 && fs[1].lines[1].len() == 3 && fs[1].properties.len() == 0)
+    assert(fs[2].polygons.len() == 1 && fs[2].polygons[0].len() == 2)
+    assert(fs[3].points.len() == 2 && fs[3].points[0] == [5.0, 5.0, 120.0] && fs[3].polygons.len() == 2)
+    assert(fs[4].points.len() == 0 && fs[4].kind == "")
+    assert(bbox(fs) == [0.0, 0.0, 31.0, 48.85])
+    // a bare geometry, and errors
+    assert(features(json.parse(r"""{"type": "LineString", "coordinates": [[1, 2], [3, 4]]}""").unwrap()).unwrap()[0].lines.len() == 1)
+    assert(parse("[1, 2]").is_err() && parse(r"""{"type": "Circle", "coordinates": []}""").is_err() && parse("{").is_err())
+}
+
+@test
+fn vector_tile_matches_mapbox_vector_tile() {
+    let ref = json.parse(DATA).unwrap()["mvt"]
+    let bytes = base64_decode(ref["bytes"]).unwrap()
+    let layers = decode(bytes).unwrap()
+    let want = ref["decoded"]
+    assert(layers.len() == 3, "{layers.len()} layers")
+    var n = 0
+    for l in layers {
+        let w = want[l.name]
+        assert(l.extent == w["extent"] && l.version == w["version"], "{l.name} extent/version")
+        let wf = features(w).unwrap()
+        assert(l.features.len() == wf.len())
+        for (i, f) in l.features.enumerate() {
+            assert(same_feature(f, wf[i]), "{l.name} feature {i}: {f.points} {f.lines} {f.polygons} {f.properties} {f.id} vs {wf[i].points} {wf[i].lines} {wf[i].polygons} {wf[i].properties} {wf[i].id}")
+            n += 1
+        }
+    }
+    assert(n == 6)
+    let water = layers.filter(|l| l.name == "water")[0]
+    // the lake's hole stays with it; the pond's two parts are two polygons
+    assert(water.features[0].polygons.len() == 1 && water.features[0].polygons[0].len() == 2)
+    assert(water.features[1].polygons.len() == 2)
+    assert(layers[1].features[0].properties["name"] == "Rue de l'Église")
+}
+
+@test
+fn vector_tile_in_degrees() {
+    let bytes = base64_decode(json.parse(DATA).unwrap()["mvt"]["bytes"]).unwrap()
+    let ll = to_lonlat(decode(bytes).unwrap(), 10, 525, 340)
+    let b = tile_bounds(Tile { z: 10, x: 525, y: 340 })
+    let p = ll.filter(|l| l.name == "poi")[0].features[0].points[0]
+    // (2048, 1024) of 4096: halfway across, a quarter of the way down (in Mercator rows)
+    assert_close(p[0], (b[0] + b[2]) / 2.0, tol: 1e-9)
+    assert(p[1] < b[3] && p[1] > (b[1] + b[3]) / 2.0)
+}
+
+@test
+fn floats_from_bits() {
+    assert(f32_from_bits(0x40500000) == 3.25)
+    assert(f32_from_bits(0xC0000000) == -2.0)
+    assert(f64_from_halves(0x9999999A, 0x3FB99999) == 0.1)
+    assert(f64_from_halves(0, 0) == 0.0)
+    assert(decode([0x1f, 0x8b, 8, 0]).is_err())
+}

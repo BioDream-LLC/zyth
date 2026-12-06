@@ -1,0 +1,107 @@
+//! Web map tiles in the usual z/x/y scheme (the "slippy map" / XYZ scheme of OpenStreetMap,
+//! Google and Mapbox): Web Mercator split into 2^z x 2^z squares at zoom z, x growing east from
+//! 180 W and y growing south from 85.05 N. Checked against mercantile 1.2.
+use geo.{radians, degrees}
+use geo.proj.{MERCATOR_MAX_LAT}
+
+/// One tile: zoom `z`, column `x`, row `y`.
+pub struct Tile {
+    z: i64,
+    x: i64,
+    y: i64,
+}
+
+fn pow2(z: i64) -> f64 = (1 << z) as f64
+
+/// Where (lat, lon) falls at zoom z, in tiles (fractions kept): `[x, y]`.
+pub fn tile_frac(lat: f64, lon: f64, z: i64) -> f64[] {
+    let n = pow2(z)
+    let phi = radians(lat.clamp(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT))
+    let x = (lon + 180.0) / 360.0 * n
+    let y = (1.0 - log(tan(phi) + 1.0 / cos(phi)) / PI) / 2.0 * n
+    return [x, y]
+}
+
+/// The tile holding (lat, lon) at zoom z.
+pub fn tile_at(lat: f64, lon: f64, z: i64) -> Tile {
+    let f = tile_frac(lat, lon, z)
+    let m = (1 << z) - 1
+    let x = (f[0].floor() as i64).clamp(0, m)
+    let y = (f[1].floor() as i64).clamp(0, m)
+    return Tile { z: z, x: x, y: y }
+}
+
+/// The latitude (degrees) of the top edge of tile row `y` (row 2^z is the bottom edge of the map).
+pub fn row_lat(y: f64, z: i64) -> f64 = degrees(atan(sinh_(PI * (1.0 - 2.0 * y / pow2(z)))))
+
+/// The longitude of the left edge of column `x`.
+pub fn col_lon(x: f64, z: i64) -> f64 = x / pow2(z) * 360.0 - 180.0
+
+fn sinh_(v: f64) -> f64 = (exp(v) - exp(-v)) / 2.0
+
+/// A tile's edges: `[west, south, east, north]` in degrees.
+pub fn tile_bounds(t: Tile) -> f64[] = [col_lon(t.x as f64, t.z), row_lat((t.y + 1) as f64, t.z), col_lon((t.x + 1) as f64, t.z), row_lat(t.y as f64, t.z)]
+
+/// The tile one zoom out that holds `t` (itself at zoom 0).
+pub fn parent(t: Tile) -> Tile {
+    if t.z == 0 { return t }
+    return Tile { z: t.z - 1, x: t.x >> 1, y: t.y >> 1 }
+}
+
+/// The four tiles one zoom in: top left, top right, bottom left, bottom right.
+pub fn children(t: Tile) -> Tile[] {
+    let z = t.z + 1
+    let x = t.x * 2
+    let y = t.y * 2
+    return [Tile { z: z, x: x, y: y }, Tile { z: z, x: x + 1, y: y }, Tile { z: z, x: x, y: y + 1 }, Tile { z: z, x: x + 1, y: y + 1 }]
+}
+
+/// Bing's quadkey for a tile ("" at zoom 0).
+pub fn quadkey(t: Tile) -> str {
+    var q = ""
+    var i = t.z
+    while i > 0 {
+        let mask = 1 << (i - 1)
+        var d = 0
+        if (t.x & mask) != 0 { d += 1 }
+        if (t.y & mask) != 0 { d += 2 }
+        q = q + str(d)
+        i -= 1
+    }
+    return q
+}
+
+/// A tile's name as "z/x/y".
+pub fn tile_name(t: Tile) -> str = "{t.z}/{t.x}/{t.y}"
+
+/// A URL (or file path) for a tile from a template: `{z}`, `{x}`, `{y}`, `{-y}` (the TMS row,
+/// counted from the bottom), `{q}` (quadkey) and `{s}` (one of `subdomains`, chosen by the tile
+/// so the same tile always goes to the same server).
+pub fn tile_url(template: str, t: Tile, subdomains: str[] = ["a", "b", "c"]) -> str {
+    var u = template.replace(r"{z}", str(t.z)).replace(r"{x}", str(t.x)).replace(r"{y}", str(t.y))
+    u = u.replace(r"{-y}", str((1 << t.z) - 1 - t.y)).replace(r"{q}", quadkey(t))
+    if subdomains.len() > 0 {
+        u = u.replace(r"{s}", subdomains[(t.x + t.y) % subdomains.len()])
+    }
+    return u
+}
+
+/// The tiles at zoom z that cover a box `[west, south, east, north]` (degrees; west > east
+/// crosses the antimeridian).
+pub fn tiles_covering(bbox: f64[], z: i64) -> Tile[] {
+    if bbox[0] > bbox[2] {
+        return tiles_covering([bbox[0], bbox[1], 180.0, bbox[3]], z) + tiles_covering([-180.0, bbox[1], bbox[2], bbox[3]], z)
+    }
+    let a = tile_at(bbox[3], bbox[0], z)
+    let b = tile_at(bbox[1], bbox[2] - 1e-12, z)
+    var out: Tile[] = []
+    for y in a.y..(b.y + 1) {
+        for x in a.x..(b.x + 1) {
+            out.push(Tile { z: z, x: x, y: y })
+        }
+    }
+    return out
+}
+
+/// Metres on the ground per pixel at a latitude and zoom, for tiles of `size` pixels.
+pub fn ground_resolution(lat: f64, z: i64, size: i64 = 256) -> f64 = cos(radians(lat)) * 2.0 * PI * 6378137.0 / ((size as f64) * pow2(z))

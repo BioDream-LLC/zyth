@@ -1,0 +1,457 @@
+//! Evenly spaced streamlines and wind barbs (STATUS item 56).
+//!
+//!     use scene3d.wind.{WindField, ortho}
+//!     use scene3d.windmarks.{EvenStreamlines, Barbs}
+//!     let lines = EvenStreamlines.new(w, field, dsep: 2.0)      // Jobard and Lefer (1997)
+//!     let barbs = Barbs.new(w, field, nx: 20, ny: 10)           // WMO wind barbs, m/s to knots
+//!     w.run { f ->
+//!         lines.draw(f, ortho(field.bounds))
+//!         barbs.draw(f, ortho(field.bounds))
+//!     }
+//!
+//! Evenly spaced streamlines (`even_streamlines`): B. Jobard and W. Lefer, "Creating evenly-spaced
+//! streamlines of arbitrary density" (1997). A line is traced both ways from a seed (RK4 steps
+//! of `h` along the flow's direction) until it leaves the field, the flow stops, it comes closer
+//! than `dtest` to another line (or to an earlier part of itself), or it is `max_points` long.
+//! New seeds are tried `dsep` to either side of every point of the lines already made (in the
+//! order they were made), and one is used only when no line is closer than `dsep`; a last pass
+//! tries the middle of every empty cell of a `dsep` grid, so separate regions fill too.
+//! Distances are in field units; for geographic fields east-west degrees are shortened by
+//! cos(latitude), so the spacing is even on the globe. Lines of fields that go all the way round
+//! are cut where they cross the seam.
+//!
+//! Wind barbs follow the WMO's station model: the staff points to where the wind comes from, a
+//! flag is 50 knots, a full barb 10, a half barb 5, a circle below 2.5 knots (speeds rounded to
+//! the nearest 5 knots, ties to even as matplotlib does); the barbs are on the left of the wind
+//! (towards low pressure in the northern hemisphere) and on the right south of the equator for
+//! geographic fields. `barb_outline` gives the same outline, point for point, as matplotlib's
+//! `barbs` (its sizes: spacing 0.125, height 0.4, width 0.25 and circle 0.15 of the length).
+
+use zyth.gfx
+use scene3d.wind.{WindField, streamline, speed_stops}
+use scene3d.playback.{palette}
+
+// ------------------------------------------------------------------ distances
+
+/// The distance between two field points: east-west shortened by cos(latitude) for
+/// geographic fields, and the short way round for fields that go all the way round.
+pub fn field_distance(field: WindField, a: f64[], b: f64[]) -> f64 {
+    var dx = a[0] - b[0]
+    if field.wrap {
+        dx = dx - floor(dx / 360.0 + 0.5) * 360.0
+    }
+    if field.geographic {
+        dx = dx * cos((a[1] + b[1]) * 0.5 * PI / 180.0)
+    }
+    let dy = a[1] - b[1]
+    return sqrt(dx * dx + dy * dy)
+}
+
+/// Points of the lines, kept in cells of `size` for finding near ones quickly.
+struct Grid {
+    size: f64,
+    x0: f64,
+    y0: f64,
+    nx: i64,
+    ny: i64,
+    cells: map<str, f64[][]> = {},
+}
+
+impl Grid {
+    fn key(self, p: f64[]) -> (i64, i64) {
+        var i = floor((p[0] - self.x0) / self.size) as i64
+        if i >= self.nx { i = i % self.nx }
+        if i < 0 { i = ((i % self.nx) + self.nx) % self.nx }
+        let j = floor((p[1] - self.y0) / self.size) as i64
+        return (i, j)
+    }
+
+    fn add(mut self, p: f64[], line: i64) {
+        let (i, j) = self.key(p)
+        let k = "{i},{j}"
+        if !self.cells.contains_key(k) { self.cells[k] = [] }
+        self.cells[k].push([p[0], p[1], line as f64])
+    }
+
+    /// The distance to the nearest stored point within `r` of `p`, or `r` when there is none.
+    fn nearest(self, field: WindField, p: f64[], r: f64) -> f64 {
+        let (i, j) = self.key(p)
+        // east-west cells are narrower on the ground towards the poles
+        let c = if field.geographic { max(cos(min(abs(p[1]) + r, 89.0) * PI / 180.0), 0.02) } else { 1.0 }
+        let rx = min((r / (self.size * c)).ceil() as i64, self.nx)
+        let ry = (r / self.size).ceil() as i64
+        var best = r
+        for dj in -ry..(ry + 1) {
+            for di in -rx..(rx + 1) {
+                var ci = i + di
+                if field.wrap { ci = ((ci % self.nx) + self.nx) % self.nx }
+                let k = "{ci},{j + dj}"
+                if let Some(pts) = self.cells.get(k) {
+                    for q in pts {
+                        let d = field_distance(field, p, q)
+                        if d < best { best = d }
+                    }
+                }
+            }
+        }
+        return best
+    }
+}
+
+/// One step of arc length `h` (negative: against the flow) from `p`, or [] where the line
+/// must stop (out of the field, or where the flow is still).
+fn step_from(field: WindField, p: f64[], h: f64) -> f64[] {
+    let s = streamline(field, p, h, 1)
+    if s.len() < 2 { return [] }
+    return [field.wrapped(s[1][0]), s[1][1]]
+}
+
+/// Evenly spaced streamlines (Jobard and Lefer): lines of points [[x, y], ...] in field units,
+/// `dsep` apart (field units; degrees of latitude for geographic fields), none closer than
+/// `dtest` (half of `dsep` by default) to another. `h` is the step along a line (a tenth of
+/// `dsep`), `seed` the first seed (the middle of the field), `min_points` the shortest line
+/// kept. `split: false` keeps lines of a field that goes all the way round whole (their
+/// points then jump by 360 degrees where they cross the seam).
+pub fn even_streamlines(field: WindField, dsep: f64, dtest: f64 = 0.0, h: f64 = 0.0, seed: f64[] = [], max_points: i64 = 2000, min_points: i64 = 3, split: bool = true) -> f64[][][] {
+    let dt = if dtest > 0.0 { dtest } else { dsep * 0.5 }
+    let step = if h > 0.0 { h } else { dsep * 0.1 }
+    let b = field.bounds
+    let x1 = if field.wrap { b[0] + 360.0 } else { b[2] }
+    var grid = Grid { size: dsep, x0: b[0], y0: b[1], nx: max(((x1 - b[0]) / dsep).ceil() as i64, 1), ny: max(((b[3] - b[1]) / dsep).ceil() as i64, 1) }
+    var lines: f64[][][] = []
+    let first = if seed.len() == 2 { seed } else { [(b[0] + x1) * 0.5, (b[1] + b[3]) * 0.5] }
+    var queue: f64[][] = [first]
+    var qi = 0
+    var filled = false
+    while true {
+        if qi >= queue.len() {
+            if filled { break }
+            // the middle of every cell no line comes near yet
+            filled = true
+            for j in 0..grid.ny {
+                for i in 0..grid.nx {
+                    let c = [b[0] + ((i as f64) + 0.5) * dsep, b[1] + ((j as f64) + 0.5) * dsep]
+                    if c[0] <= x1 && c[1] <= b[3] { queue.push(c) }
+                }
+            }
+            if qi >= queue.len() { break }
+        }
+        let s = queue[qi]
+        qi += 1
+        if !field.inside(s[0], s[1]) || grid.nearest(field, s, dsep) < dsep { continue }
+        let line = trace(field, grid, s, step, dt, max_points)
+        if line.len() < min_points { continue }
+        let id = lines.len()
+        for p in line { grid.add(p, id) }
+        lines.push(line)
+        // seeds dsep to either side of every point (in the order the lines were made)
+        for k in 0..line.len() {
+            let p = line[k]
+            let q = line[min(k + 1, line.len() - 1)]
+            let o = line[max(k - 1, 0)]
+            var tx = q[0] - o[0]
+            if field.wrap { tx = tx - floor(tx / 360.0 + 0.5) * 360.0 }
+            let c = if field.geographic { max(cos(p[1] * PI / 180.0), 0.02) } else { 1.0 }
+            // the tangent on the ground, turned a quarter, back to field units
+            let gx = tx * c
+            let gy = q[1] - o[1]
+            let n = sqrt(gx * gx + gy * gy)
+            if !(n > 0.0) { continue }
+            for side in [1.0, -1.0] {
+                queue.push([field.wrapped(p[0] - side * gy / n * dsep / c), p[1] + side * gx / n * dsep])
+            }
+        }
+    }
+    return if split { split_at_seam(field, lines) } else { lines }
+}
+
+/// A line traced both ways from `s`, stopping near other lines (closer than `dt`) and near its
+/// own earlier points (closer than `dt`, ignoring the last few steps).
+fn trace(field: WindField, grid: Grid, s: f64[], h: f64, dt: f64, max_points: i64) -> f64[][] {
+    // own points this many steps back count (a line may not curl into itself)
+    let skip = ((dt * 2.0) / h).ceil() as i64 + 1
+    var halves: f64[][][] = []
+    var own = Grid { size: grid.size, x0: grid.x0, y0: grid.y0, nx: grid.nx, ny: grid.ny }
+    for dir in [1.0, -1.0] {
+        var pts: f64[][] = []
+        var recent: f64[][] = [s]
+        var p = s
+        while pts.len() + 1 < max_points / 2 {
+            let q = step_from(field, p, dir * h)
+            if q.len() == 0 { break }
+            if grid.nearest(field, q, dt) < dt { break }
+            if own.nearest(field, q, dt) < dt { break }
+            pts.push(q)
+            recent.push(q)
+            if recent.len() > skip {
+                own.add(recent[0], 0)
+                recent = recent[1..]
+            }
+            p = q
+        }
+        // (the other half may not come back into this one either)
+        for r in recent { own.add(r, 0) }
+        halves.push(pts)
+    }
+    var out: f64[][] = []
+    let back = halves[1]
+    for k in 0..back.len() { out.push(back[back.len() - 1 - k]) }
+    out.push(s)
+    for p in halves[0] { out.push(p) }
+    return out
+}
+
+/// Lines of a field that goes all the way round, cut where they jump across the seam.
+fn split_at_seam(field: WindField, lines: f64[][][]) -> f64[][][] {
+    if !field.wrap { return lines }
+    var out: f64[][][] = []
+    for l in lines {
+        var cur: f64[][] = [l[0]]
+        for k in 1..l.len() {
+            if abs(l[k][0] - l[k - 1][0]) > 180.0 {
+                if cur.len() >= 2 { out.push(cur) }
+                cur = []
+            }
+            cur.push(l[k])
+        }
+        if cur.len() >= 2 { out.push(cur) }
+    }
+    return out
+}
+
+// ------------------------------------------------------------------ drawing lines and shapes
+
+// view: m (field units to clip), s (lowest speed, highest speed, alpha, 0); per vertex x, y,
+// speed (negative: use the colour c instead), c (r, g, b) for single-coloured shapes
+const MARKS_WGSL: str = r"""
+struct View { m: mat4x4f, s: vec4f, c: vec4f }
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(1) var pal: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
+@vertex fn vs(@location(0) p: vec3f) -> V {
+    var v: V;
+    v.pos = view.m * vec4f(p.xy, 0.0, 1.0);
+    let x = clamp(i32(floor((p.z - view.s.x) / (view.s.y - view.s.x) * 256.0)), 0, 255);
+    let c = select(textureLoad(pal, vec2i(x, 0), 0).rgb, view.c.rgb, view.c.w > 0.5);
+    v.c = vec4f(c, view.s.z);
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return v.c; }
+"""
+
+/// Evenly spaced streamlines drawn as lines coloured by speed (or in `color`).
+pub struct EvenStreamlines {
+    lines: f64[][][],
+    pipe: any,
+    pal: any,
+    verts: any,
+    count: i64,
+    uniforms: any,
+    speeds: f64[],
+    color: f64[],
+    alpha: f64,
+}
+
+impl EvenStreamlines {
+    pub fn new(surface: any, field: WindField, dsep: f64, dtest: f64 = 0.0, h: f64 = 0.0, seed: f64[] = [], max_points: i64 = 2000, min_points: i64 = 3, alpha: f64 = 1.0, color: f64[] = [], speeds: f64[] = [], stops: f64[][] = []) -> EvenStreamlines {
+        let lines = even_streamlines(field, dsep, dtest: dtest, h: h, seed: seed, max_points: max_points, min_points: min_points)
+        var data: f64[] = []
+        for l in lines {
+            for k in 1..l.len() {
+                for p in [l[k - 1], l[k]] {
+                    let w = field.at(p[0], p[1])
+                    data = data + [p[0], p[1], sqrt(w[0] * w[0] + w[1] * w[1])]
+                }
+            }
+        }
+        let sp = if speeds.len() == 2 { speeds } else { [0.0, max(field.max_speed, 0.000001)] }
+        let pal = gfx.texture(palette(if stops.len() > 0 { stops } else { speed_stops(sp[1]) }, 0.0, sp[1], steps: false), format: "rgba8srgb")
+        let n = data.len() / 3
+        return EvenStreamlines { lines: lines, pipe: surface.pipeline(gfx.shader(MARKS_WGSL), buffers: [["f32x3"]], topology: "lines", blend: "alpha"), pal: pal, verts: gfx.buffer(if n > 0 { data } else { [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }), count: n, uniforms: gfx.buffer([0.0] * 24), speeds: sp, color: color, alpha: alpha }
+    }
+
+    pub fn draw(self, f: any, view: f64[]) {
+        if self.count == 0 { return }
+        let c = if self.color.len() >= 3 { [self.color[0], self.color[1], self.color[2], 1.0] } else { [0.0, 0.0, 0.0, 0.0] }
+        self.uniforms.write(view + [self.speeds[0], self.speeds[1], self.alpha, 0.0] + c)
+        f.draw(self.pipe, vertices: [self.verts], count: self.count, bind: [self.uniforms, self.pal])
+    }
+}
+
+// ------------------------------------------------------------------ wind barbs
+
+/// Round to the nearest whole number, ties to the even one (as numpy's `around`).
+fn round_even(x: f64) -> f64 {
+    let r = floor(x + 0.5)
+    if r - x == 0.5 && (r as i64) % 2 != 0 { return r - 1.0 }
+    return r
+}
+
+/// What a barb for `speed` (knots) shows: (flags, full barbs, a half barb, calm), with speeds
+/// rounded to the nearest `half` (`rounding: false` cuts them down instead).
+pub fn barb_parts(speed: f64, rounding: bool = true, half: f64 = 5.0, full: f64 = 10.0, flag: f64 = 50.0) -> (i64, i64, bool, bool) {
+    let m0 = if rounding { half * round_even(speed / half) } else { speed }
+    let flags = floor(m0 / flag)
+    let m1 = m0 - flags * flag
+    let barbs = floor(m1 / full)
+    let rest = m1 - barbs * full
+    let h = rest >= half
+    return (flags as i64, barbs as i64, h, !(h || flags > 0.0 || barbs > 0.0))
+}
+
+/// The outline of a barb for wind (u, v) in knots, as matplotlib's `barbs` makes it (staff
+/// `length` long from the point it is planted at, `pivot` "tip" or "middle"): the points of its
+/// polygon, closed (the first point again at the end), or the 20 corners of the calm circle.
+pub fn barb_outline(u: f64, v: f64, length: f64 = 7.0, pivot: str = "tip", flip: bool = false, rounding: bool = true, spacing: f64 = 0.125, height: f64 = 0.4, width: f64 = 0.25, empty: f64 = 0.15) -> f64[][] {
+    let (nf, nb, hb, calm) = barb_parts(sqrt(u * u + v * v), rounding: rounding)
+    let sp = length * spacing
+    let fh = length * height
+    let fw = length * width
+    if calm {
+        var c: f64[][] = []
+        for k in 0..20 {
+            // (matplotlib's CirclePolygon: 20 corners from straight up)
+            let a = 2.0 * PI * (k as f64) / 20.0
+            c.push([-length * empty * sin(a), length * empty * cos(a)])
+        }
+        return c
+    }
+    let ey = if pivot == "middle" { -length / 2.0 } else { 0.0 }
+    let bh = if flip { -fh } else { fh }
+    var pts: f64[][] = [[0.0, ey]]
+    var off = length
+    for i in 0..nf {
+        if off != length { off += sp / 2.0 }
+        pts = pts + [[0.0, ey + off], [bh, ey - fw / 2.0 + off], [0.0, ey - fw + off]]
+        off -= fw + sp
+    }
+    for i in 0..nb {
+        pts = pts + [[0.0, ey + off], [bh, ey + off + fw / 2.0], [0.0, ey + off]]
+        off -= sp
+    }
+    if hb {
+        if off == length {
+            pts.push([0.0, ey + off])
+            off -= 1.5 * sp
+        }
+        pts = pts + [[0.0, ey + off], [bh / 2.0, ey + off + fw / 4.0], [0.0, ey + off]]
+    }
+    // turned so the staff points to where the wind comes from
+    let a = atan2(v, u) + PI / 2.0
+    let c = cos(a)
+    let s = sin(a)
+    var out: f64[][] = []
+    // (closed back to where it started, as matplotlib's path is)
+    for p in pts + [pts[0]] {
+        out.push([p[0] * c - p[1] * s, p[0] * s + p[1] * c])
+    }
+    return out
+}
+
+/// Triangles (x, y pairs, 3 per triangle) of a barb for wind (u, v) knots, in a frame where the
+/// staff is `length` long: the staff and barbs as strips `line` wide, flags filled, the calm
+/// circle as a ring. Not turned yet (staff along +y, barbs towards +x, or -x with `flip`).
+fn barb_triangles(u: f64, v: f64, length: f64, line: f64, flip: bool) -> f64[][] {
+    let (nf, nb, hb, calm) = barb_parts(sqrt(u * u + v * v))
+    var tris: f64[][] = []
+    let seg = |a: f64[], b: f64[]| {
+        let dx = b[0] - a[0]
+        let dy = b[1] - a[1]
+        let n = max(sqrt(dx * dx + dy * dy), 0.000000001)
+        let ox = -dy / n * line * 0.5
+        let oy = dx / n * line * 0.5
+        return [[a[0] + ox, a[1] + oy], [a[0] - ox, a[1] - oy], [b[0] + ox, b[1] + oy], [b[0] + ox, b[1] + oy], [a[0] - ox, a[1] - oy], [b[0] - ox, b[1] - oy]]
+    }
+    if calm {
+        let r = length * 0.15
+        for k in 0..20 {
+            let a0 = 2.0 * PI * (k as f64) / 20.0
+            let a1 = 2.0 * PI * ((k + 1) as f64) / 20.0
+            tris = tris + seg([r * cos(a0), r * sin(a0)], [r * cos(a1), r * sin(a1)])
+        }
+        return tris
+    }
+    let sp = length * 0.125
+    let fh = if flip { -length * 0.4 } else { length * 0.4 }
+    let fw = length * 0.25
+    tris = tris + seg([0.0, 0.0], [0.0, length])
+    var off = length
+    for i in 0..nf {
+        if off != length { off += sp / 2.0 }
+        tris = tris + [[0.0, off], [fh, off - fw / 2.0], [0.0, off - fw]]
+        off -= fw + sp
+    }
+    for i in 0..nb {
+        tris = tris + seg([0.0, off], [fh, off + fw / 2.0])
+        off -= sp
+    }
+    if hb {
+        if off == length { off -= 1.5 * sp }
+        tris = tris + seg([0.0, off], [fh / 2.0, off + fw / 4.0])
+    }
+    return tris
+}
+
+/// WMO wind barbs on an `nx` x `ny` grid over the field (or at `at` points), `length` field
+/// units long (a third of a cell by default; degrees of latitude for geographic fields, where
+/// east-west is stretched by 1 / cos(latitude) so they look right on the globe), lines `line`
+/// wide (a twentieth of the length). `knots` converts the field's units (m/s by default).
+pub struct Barbs {
+    pipe: any,
+    pal: any,
+    verts: any,
+    count: i64,
+    uniforms: any,
+    color: f64[],
+    alpha: f64,
+    /// where each barb is planted, and its speed in knots
+    places: f64[][],
+}
+
+/// Knots in one metre per second.
+pub const KNOTS_PER_MS: f64 = 1.9438444924406046
+
+impl Barbs {
+    pub fn new(surface: any, field: WindField, nx: i64 = 16, ny: i64 = 8, at: f64[][] = [], length: f64 = 0.0, line: f64 = 0.0, knots: f64 = KNOTS_PER_MS, color: f64[] = [0.05, 0.05, 0.1], alpha: f64 = 1.0, flip: ?bool = None) -> Barbs {
+        let b = field.bounds
+        var places: f64[][] = []
+        if at.len() > 0 {
+            places = at
+        } else {
+            for j in 0..ny {
+                for i in 0..nx {
+                    places.push([b[0] + (b[2] - b[0]) * ((i as f64) + 0.5) / (nx as f64), b[1] + (b[3] - b[1]) * ((j as f64) + 0.5) / (ny as f64)])
+                }
+            }
+        }
+        let cell = min((b[2] - b[0]) / (nx as f64), (b[3] - b[1]) / (ny as f64))
+        let len = if length > 0.0 { length } else { cell * 0.45 }
+        let lw = if line > 0.0 { line } else { len * 0.05 }
+        var data: f64[] = []
+        var out: f64[][] = []
+        for p in places {
+            let w = field.at(p[0], p[1])
+            if w[0] != w[0] || w[1] != w[1] { continue }
+            let u = w[0] * knots
+            let v = w[1] * knots
+            let fl = flip ?? (field.geographic && p[1] < 0.0)
+            let a = atan2(v, u) + PI / 2.0
+            let c = cos(a)
+            let s = sin(a)
+            let k = if field.geographic { 1.0 / max(cos(p[1] * PI / 180.0), 0.02) } else { 1.0 }
+            for q in barb_triangles(u, v, len, lw, fl) {
+                data = data + [p[0] + (q[0] * c - q[1] * s) * k, p[1] + q[0] * s + q[1] * c, -1.0]
+            }
+            out.push([p[0], p[1], sqrt(u * u + v * v)])
+        }
+        let pal = gfx.texture(tensor.zeros(1, 256, 4).to(i64), format: "rgba8srgb")
+        let n = data.len() / 3
+        return Barbs { pipe: surface.pipeline(gfx.shader(MARKS_WGSL), buffers: [["f32x3"]], blend: "alpha", cull: "none"), pal: pal, verts: gfx.buffer(if n > 0 { data } else { [0.0] * 9 }), count: n, uniforms: gfx.buffer([0.0] * 24), color: color, alpha: alpha, places: out }
+    }
+
+    pub fn draw(self, f: any, view: f64[]) {
+        if self.count == 0 { return }
+        self.uniforms.write(view + [0.0, 1.0, self.alpha, 0.0, self.color[0], self.color[1], self.color[2], 1.0])
+        f.draw(self.pipe, vertices: [self.verts], count: self.count, bind: [self.uniforms, self.pal])
+    }
+}

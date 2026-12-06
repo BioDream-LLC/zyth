@@ -1,0 +1,776 @@
+// The solar system, drawn live by Zyth on the GPU with zyth.gfx (WebGPU in browsers; Metal,
+// Vulkan or DX12 natively). The Sun, the planets, Saturn's rings and the sky are shaded on the
+// GPU; 24,000 asteroids move as tensors on the GPU every frame and are drawn from the same GPU
+// memory; the picture goes through a glow (bloom) pass before it reaches the screen.
+//
+// Drag to turn, the wheel to zoom, keys 1-8 fly to a planet, 0 back to the Sun, space pauses.
+//
+//   zyth build --target web solar.zyth -o site     a page (the canvas size comes from the page)
+//   zyth run solar.zyth --window                   a window
+//   zyth run solar.zyth --png out.png [t] [planet] one picture at t seconds, looking at a planet
+//   zyth run solar.zyth --video DIR [seconds]      a scripted flight as DIR/f00000.png ... (30 a second)
+// Add --asteroids N to any of them (a page takes it from ?asteroids=N), --size WxH to --video
+// (1280x720 by default). scripts/solar-video.sh makes an MP4 from it in one step.
+use zyth.gfx
+use zyth.web.dom
+
+var a = args()
+var n_ast = 24000
+let ai = a.find("--asteroids") ?? -1
+if ai >= 0 && ai + 1 < a.len() {
+    n_ast = a[ai + 1].parse_int() ?? n_ast
+    a = a[0:ai] + a[ai + 2:]
+}
+var video_w = 1280
+var video_h = 720
+let si = a.find("--size") ?? -1
+if si >= 0 && si + 1 < a.len() {
+    match a[si + 1].split_once("x") {
+        Some((w, h)) => {
+            video_w = w.parse_int() ?? 1280
+            video_h = h.parse_int() ?? 720
+        }
+        None => {}
+    }
+    a = a[0:si] + a[si + 2:]
+}
+let native = a.len() >= 1 && (a[0] == "--png" || a[0] == "--window" || a[0] == "--video")
+let png = if a.len() >= 2 && a[0] == "--png" { Some(a[1]) } else { None }
+let video = if a.len() >= 2 && a[0] == "--video" { Some(a[1]) } else { None }
+let video_s = if video != None && a.len() >= 3 { a[2].parse_float() ?? 18.0 } else { 18.0 }
+let start_t = if png != None && a.len() >= 3 { a[2].parse_float() ?? 0.0 } else { 0.0 }
+let start_focus = if png != None && a.len() >= 4 { a[3].parse_int() ?? 0 } else { 0 }
+
+// the canvas size: the page puts it on #zyth-gfx (its width in device pixels, capped)
+var W = 1600
+var H = 900
+if !native {
+    W = dom.attr("#zyth-gfx", "data-w").parse_int() ?? 1600
+    H = dom.attr("#zyth-gfx", "data-h").parse_int() ?? 900
+    n_ast = (dom.attr("#zyth-gfx", "data-n").parse_int() ?? n_ast).clamp(0, 4000000)
+}
+if video != None {
+    W = video_w
+    H = video_h
+}
+if png != None {
+    W = 1920
+    H = 1080
+}
+
+// ------------------------------------------------------------------ the bodies
+// Not to scale (nothing would be visible): distances are squeezed, sizes enlarged.
+struct Body { name: str, kind: i64, orbit: f64, radius: f64, year: f64, day: f64, tilt: f64, phase: f64 }
+
+let sun_r = 3.2
+let bodies = [
+    Body { name: "Mercury", kind: 0, orbit: 6.5, radius: 0.32, year: 0.24, day: 9.0, tilt: 0.0, phase: 0.8 },
+    Body { name: "Venus", kind: 1, orbit: 9.0, radius: 0.62, year: 0.62, day: -14.0, tilt: 0.05, phase: 2.4 },
+    Body { name: "Earth", kind: 2, orbit: 12.5, radius: 0.66, year: 1.0, day: 6.0, tilt: 0.41, phase: 4.1 },
+    Body { name: "Mars", kind: 3, orbit: 16.0, radius: 0.46, year: 1.88, day: 6.2, tilt: 0.44, phase: 5.5 },
+    Body { name: "Jupiter", kind: 4, orbit: 29.0, radius: 2.1, year: 11.9, day: 3.5, tilt: 0.05, phase: 1.2 },
+    Body { name: "Saturn", kind: 5, orbit: 39.0, radius: 1.75, year: 29.4, day: 3.8, tilt: 0.47, phase: 3.3 },
+    Body { name: "Uranus", kind: 6, orbit: 48.0, radius: 1.15, year: 84.0, day: -5.0, tilt: 1.71, phase: 0.2 },
+    Body { name: "Neptune", kind: 7, orbit: 56.0, radius: 1.1, year: 165.0, day: 5.2, tilt: 0.49, phase: 2.0 },
+]
+let earth_year = 50.0   // seconds of animation per Earth year
+let tau = 6.283185307179586
+
+fn spot(b: Body, t: f64, ey: f64) -> f64[] {
+    let ang = b.phase + 6.283185307179586 * t / (ey * b.year)
+    return [b.orbit * cos(ang), 0.0, -b.orbit * sin(ang)]
+}
+
+// ------------------------------------------------------------------ meshes
+
+// a unit sphere with an index buffer: (rings + 1) x (segments + 1) vertices
+fn sphere(rings: i64, segments: i64) -> (f64[], i64[]) {
+    var v: f64[] = []
+    for i in 0..=rings {
+        let th = 3.141592653589793 * (i as f64) / (rings as f64)
+        for j in 0..=segments {
+            let ph = 6.283185307179586 * (j as f64) / (segments as f64)
+            v.push(sin(th) * cos(ph))
+            v.push(cos(th))
+            v.push(sin(th) * sin(ph))
+        }
+    }
+    var ix: i64[] = []
+    let row = segments + 1
+    for i in 0..rings {
+        for j in 0..segments {
+            let p = i * row + j
+            ix.push(p)
+            ix.push(p + row)
+            ix.push(p + row + 1)
+            ix.push(p)
+            ix.push(p + row + 1)
+            ix.push(p + 1)
+        }
+    }
+    return (v, ix)
+}
+
+// the orbits, as line segments
+fn orbit_lines(bodies: Body[]) -> f64[] {
+    var d: f64[] = []
+    let n = 256
+    for b in bodies {
+        for i in 0..n {
+            for k in [i, i + 1] {
+                let ang = 6.283185307179586 * (k as f64) / (n as f64)
+                d.push(b.orbit * cos(ang))
+                d.push(0.0)
+                d.push(b.orbit * sin(ang))
+            }
+        }
+    }
+    return d
+}
+
+// ------------------------------------------------------------------ the asteroid belt, as tensors
+// Each asteroid keeps its distance r, its starting angle and its height; every frame its angle
+// moves by Kepler's third law (angular speed ~ r^-1.5) and its position is computed on the GPU.
+let u1 = tensor.rand(n_ast)
+let ast_r = (tensor.randn(n_ast) * 1.6 + 21.5).clamp(18.5, 25.5) on gpu
+let ast_phase = tensor.rand(n_ast) * tau on gpu
+let ast_y = tensor.randn(n_ast) * 0.35 on gpu
+let ast_speed = (ast_r / 12.5) ** -1.5 * (tau / earth_year) on gpu
+let ast_look = tensor.stack([(u1 ** 6.0) * 0.032 + 0.009, tensor.rand(n_ast)], axis: 1) on gpu
+
+// ------------------------------------------------------------------ surfaces
+
+let screen = match (png, video) {
+    (Some(_), _) => gfx.surface(width: W, height: H),
+    (_, Some(_)) => gfx.surface(width: W, height: H),
+    _ => gfx.window(title: "The solar system, drawn by Zyth on the GPU", width: W, height: H),
+}
+// the scene is drawn into its own picture (4 samples per pixel), then glows are made from its
+// bright parts at a half and a quarter of the size, and all of it is put on the screen
+let scene = gfx.surface(width: W, height: H, samples: 4)
+let bright = gfx.surface(width: W / 2, height: H / 2)
+let glow1 = gfx.surface(width: W / 4, height: H / 4)
+let glow2 = gfx.surface(width: W / 8, height: H / 8)
+
+// ------------------------------------------------------------------ shaders
+
+const COMMON: str = r"""
+struct U { vp: mat4x4f, cam: vec4f, right: vec4f, up: vec4f, fwd: vec4f, p: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+fn hash3(p0: vec3f) -> f32 {
+    var p = fract(p0 * 0.3183099 + vec3f(0.71, 0.113, 0.419));
+    p *= 17.0;
+    return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+fn noise3(x: vec3f) -> f32 {
+    let i = floor(x);
+    let f = fract(x);
+    let w = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash3(i), hash3(i + vec3f(1.0, 0.0, 0.0)), w.x),
+                   mix(hash3(i + vec3f(0.0, 1.0, 0.0)), hash3(i + vec3f(1.0, 1.0, 0.0)), w.x), w.y),
+               mix(mix(hash3(i + vec3f(0.0, 0.0, 1.0)), hash3(i + vec3f(1.0, 0.0, 1.0)), w.x),
+                   mix(hash3(i + vec3f(0.0, 1.0, 1.0)), hash3(i + vec3f(1.0, 1.0, 1.0)), w.x), w.y), w.z);
+}
+fn fbm(p0: vec3f, oct: i32) -> f32 {
+    var p = p0;
+    var a = 0.5;
+    var s = 0.0;
+    for (var i = 0; i < oct; i++) {
+        s += a * noise3(p);
+        p = p * 2.03 + vec3f(1.7, 9.2, 3.1);
+        a *= 0.5;
+    }
+    return s;
+}
+fn rot_y(v: vec3f, a: f32) -> vec3f { let c = cos(a); let s = sin(a); return vec3f(c * v.x + s * v.z, v.y, -s * v.x + c * v.z); }
+fn rot_z(v: vec3f, a: f32) -> vec3f { let c = cos(a); let s = sin(a); return vec3f(c * v.x - s * v.y, s * v.x + c * v.y, v.z); }
+// Saturn's rings: how much light they stop at r planet radii
+fn ring_density(r: f32) -> f32 {
+    if (r < 1.24 || r > 2.27) { return 0.0; }
+    var d = 0.7 + 0.3 * sin(r * 61.0) * sin(r * 23.0 + 1.0);
+    d *= 0.6 + 0.8 * noise3(vec3f(r * 90.0, 0.5, 0.5));
+    d *= smoothstep(1.24, 1.5, r);                // the faint inner C ring
+    d *= 1.0 - 0.9 * smoothstep(1.93, 1.95, r) * (1.0 - smoothstep(2.0, 2.02, r));   // the Cassini division
+    d *= 1.0 - smoothstep(2.18, 2.27, r);
+    return clamp(d, 0.0, 1.0);
+}
+"""
+
+const SKY: str = r"""
+struct O { @builtin(position) pos: vec4f, @location(0) ndc: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var o: O;
+    o.pos = vec4f(p[i], 1.0, 1.0);
+    o.ndc = p[i];
+    return o;
+}
+fn stars(d: vec3f, scale: f32, chance: f32, seed: f32) -> vec3f {
+    let q = d * scale;
+    let c = floor(q);
+    let h = hash3(c + seed);
+    if (h > chance) { return vec3f(0.0); }
+    let sp = normalize(c + vec3f(hash3(c + 1.3 + seed), hash3(c + 2.7 + seed), hash3(c + 5.1 + seed))) * scale;
+    let px = 2.0 * u.fwd.w / u.p.w;                 // the angle of one pixel
+    let dpx = length(q - sp) / scale / px;
+    let mag = pow(hash3(c + 9.7 + seed), 8.0) * 2.0 + 0.05;
+    let temp = hash3(c + 4.4 + seed);
+    let col = mix(vec3f(1.0, 0.72, 0.5), vec3f(0.65, 0.8, 1.0), temp);
+    return col * mag * exp(-dpx * dpx * 0.9);
+}
+@fragment fn fs(o: O) -> @location(0) vec4f {
+    let t = u.fwd.w;
+    let d = normalize(u.fwd.xyz + o.ndc.x * t * u.p.y * u.right.xyz + o.ndc.y * t * u.up.xyz);
+    // the Milky Way: a band of light and dust around a great circle
+    let gn = normalize(vec3f(0.35, 1.0, 0.25));
+    let b = dot(d, gn);
+    let core = normalize(vec3f(0.8, -0.28, 0.5));
+    let toward = max(dot(d, core), 0.0);
+    let band = exp(-b * b * 22.0) * (0.35 + 0.65 * pow(toward, 3.0));
+    let cloud = fbm(d * 5.0, 6);
+    let dust = smoothstep(0.45, 0.75, fbm(d * 11.0 + vec3f(3.0), 5));
+    var col = vec3f(0.55, 0.6, 0.85) * band * cloud * 0.22 * (1.0 - 0.8 * dust * exp(-b * b * 60.0));
+    col += vec3f(1.0, 0.75, 0.5) * exp(-b * b * 70.0) * pow(toward, 6.0) * cloud * 0.25;
+    // faint coloured gas far off
+    let neb = fbm(d * 2.2 + vec3f(7.0), 5);
+    col += vec3f(0.35, 0.12, 0.45) * smoothstep(0.55, 0.85, neb) * 0.05;
+    col += vec3f(0.05, 0.2, 0.35) * smoothstep(0.6, 0.9, fbm(d * 1.7 + vec3f(19.0), 4)) * 0.05;
+    // stars: more of them in the band
+    let more = band * 0.03;
+    col += stars(d, 160.0, 0.010 + more * 0.3, 0.0);
+    col += stars(d, 330.0, 0.008 + more, 17.0) * 0.55;
+    col += stars(d, 700.0, 0.006 + more * 2.0, 31.0) * 0.3;
+    return vec4f(col, 1.0);
+}
+"""
+
+const CORONA: str = r"""
+struct O { @builtin(position) pos: vec4f, @location(0) q: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O {
+    let c = array(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
+    let s = u.p.z * 7.0;                            // p.z: the Sun's radius
+    let w = (u.right.xyz * c[i].x + u.up.xyz * c[i].y) * s;
+    var o: O;
+    o.pos = u.vp * vec4f(w, 1.0);
+    o.q = c[i] * 7.0;
+    return o;
+}
+@fragment fn fs(o: O) -> @location(0) vec4f {
+    let r = length(o.q);
+    if (r < 0.98) { discard; }
+    let a = atan2(o.q.y, o.q.x);
+    let tm = u.p.x;
+    let rays = fbm(vec3f(cos(a) * 3.0, sin(a) * 3.0, r * 0.35 - tm * 0.08), 5);
+    let glow = exp(-(r - 1.0) * 2.4) * 0.9 + exp(-(r - 1.0) * 1.1) * 0.12;
+    let streak = pow(rays, 3.0) * exp(-(r - 1.0) * 0.9) * 1.6;
+    let fade = 1.0 - smoothstep(3.5, 7.0, r);
+    let col = vec3f(1.0, 0.55, 0.22) * (glow * 0.7 + streak * 0.6) * fade;
+    return vec4f(col, 1.0);
+}
+"""
+
+const BODY: str = r"""
+struct O {
+    @builtin(position) pos: vec4f,
+    @location(0) wp: vec3f,
+    @location(1) n: vec3f,
+    @location(2) op: vec3f,
+    @location(3) @interpolate(flat) k: vec4f,
+    @location(4) @interpolate(flat) c: vec4f,
+}
+@vertex fn vs(@location(0) p: vec3f, @location(1) c: vec4f, @location(2) k: vec4f) -> O {
+    let n = rot_z(rot_y(p, k.y), k.z);              // k: kind, spin, tilt
+    let w = c.xyz + n * c.w;                        // c: centre, radius
+    var o: O;
+    o.pos = u.vp * vec4f(w, 1.0);
+    o.wp = w;
+    o.n = n;
+    o.op = p;
+    o.k = k;
+    o.c = c;
+    return o;
+}
+
+fn sun(o: O, n: vec3f, v: vec3f) -> vec3f {
+    let tm = u.p.x;
+    let mu = max(dot(n, v), 0.0);
+    let q = o.op * 6.0;
+    let g = fbm(q + vec3f(tm * 0.05, -tm * 0.03, tm * 0.04), 6);
+    let cells = noise3(o.op * 40.0 + vec3f(tm * 0.3));
+    let spots = smoothstep(0.72, 0.8, fbm(o.op * 3.0 + vec3f(5.0), 4));
+    var col = mix(vec3f(1.0, 0.36, 0.04), vec3f(1.0, 0.86, 0.5), g * 0.9 + cells * 0.25);
+    col *= 1.0 - 0.75 * spots;
+    col *= 0.45 + 0.75 * pow(mu, 0.45);              // darker at the edge
+    return col * 1.05;
+}
+
+fn surface(kind: i32, p: vec3f, tm: f32) -> vec3f {
+    let lat = p.y;
+    if (kind == 0) {                                 // Mercury
+        let c = fbm(p * 5.0, 6);
+        let crater = smoothstep(0.62, 0.7, noise3(p * 18.0)) * 0.25;
+        return vec3f(0.42, 0.39, 0.37) * (0.55 + 0.8 * c) + crater;
+    }
+    if (kind == 1) {                                 // Venus: thick yellow cloud
+        let sw = fbm(p * 2.0 + vec3f(fbm(p * 3.0 + vec3f(tm * 0.02), 4) * 2.0), 5);
+        return mix(vec3f(0.82, 0.62, 0.32), vec3f(0.98, 0.88, 0.62), sw);
+    }
+    if (kind == 2) {                                 // Earth
+        let h = fbm(p * 2.1 + vec3f(3.0), 7);
+        let ocean = mix(vec3f(0.005, 0.03, 0.12), vec3f(0.02, 0.12, 0.3), smoothstep(0.3, 0.5, h));
+        let dry = smoothstep(0.15, 0.45, 1.0 - abs(lat) * 2.4) * fbm(p * 6.0, 4);
+        var land = mix(vec3f(0.07, 0.2, 0.05), vec3f(0.5, 0.4, 0.24), dry);
+        land *= 0.75 + 0.5 * fbm(p * 14.0, 4);
+        land = mix(land, vec3f(0.36, 0.33, 0.3), smoothstep(0.62, 0.7, h));
+        var col = mix(ocean, land, smoothstep(0.495, 0.505, h));
+        let ice = smoothstep(0.78, 0.84, abs(lat) + 0.08 * fbm(p * 8.0, 3));
+        col = mix(col, vec3f(0.92, 0.95, 1.0), ice);
+        return col;
+    }
+    if (kind == 3) {                                 // Mars
+        let h = fbm(p * 2.5 + vec3f(11.0), 6);
+        var col = mix(vec3f(0.42, 0.14, 0.05), vec3f(0.78, 0.38, 0.16), h);
+        col = mix(col, vec3f(0.28, 0.12, 0.08), smoothstep(0.55, 0.62, fbm(p * 1.5 + vec3f(2.0), 4)) * 0.6);
+        let ice = smoothstep(0.88, 0.92, abs(lat) + 0.05 * noise3(p * 10.0));
+        return mix(col, vec3f(0.95, 0.92, 0.9), ice);
+    }
+    if (kind == 4 || kind == 5) {                    // Jupiter and Saturn: bands of cloud
+        let warp = fbm(p * vec3f(2.0, 7.0, 2.0) + vec3f(tm * 0.03, 0.0, 0.0), 5) + 0.6 * fbm(p * vec3f(6.0, 20.0, 6.0), 4);
+        let bands = sin(lat * select(16.0, 12.0, kind == 5) + warp * 3.2);
+        let fine = fbm(p * vec3f(3.0, 26.0, 3.0), 4);
+        var col: vec3f;
+        if (kind == 4) {
+            col = mix(vec3f(0.42, 0.24, 0.13), vec3f(0.9, 0.82, 0.68), smoothstep(-0.6, 0.6, bands));
+            col = mix(col, vec3f(0.75, 0.5, 0.32), smoothstep(0.55, 0.7, fine) * 0.5);
+            col *= 0.7 + 0.45 * fine;
+            // the Great Red Spot
+            let lon = atan2(p.z, p.x);
+            let e = vec2f((lon - 1.2) * 1.1, (lat + 0.38) * 3.4);
+            let r = length(e);
+            let swirl = fbm(vec3f(e * 3.0, r * 4.0), 4);
+            col = mix(col, vec3f(0.72, 0.28, 0.14) * (0.8 + 0.4 * swirl), (1.0 - smoothstep(0.22, 0.3, r)));
+        } else {
+            col = mix(vec3f(0.6, 0.46, 0.26), vec3f(0.9, 0.8, 0.56), smoothstep(-0.8, 0.8, bands));
+            col *= 0.88 + 0.2 * fine;
+        }
+        return col;
+    }
+    if (kind == 6) {                                 // Uranus
+        return mix(vec3f(0.33, 0.6, 0.66), vec3f(0.45, 0.72, 0.76), 0.5 + 0.5 * sin(lat * 9.0 + fbm(p * 3.0, 3)));
+    }
+    if (kind == 7) {                                 // Neptune
+        var col = mix(vec3f(0.12, 0.25, 0.75), vec3f(0.28, 0.48, 0.95), 0.5 + 0.5 * sin(lat * 11.0 + fbm(p * 4.0, 4) * 2.5));
+        let e = vec2f((atan2(p.z, p.x) + 0.6) * 1.3, (lat + 0.3) * 4.0);
+        col = mix(col, vec3f(0.05, 0.1, 0.35), 1.0 - smoothstep(0.15, 0.24, length(e)));
+        col += vec3f(0.9) * smoothstep(0.7, 0.8, fbm(p * vec3f(3.0, 18.0, 3.0) + vec3f(tm * 0.05), 4)) * 0.4;
+        return col;
+    }
+    // the Moon
+    let m = fbm(p * 3.0 + vec3f(21.0), 6);
+    return vec3f(0.5, 0.49, 0.47) * (0.5 + 0.7 * smoothstep(0.35, 0.6, m)) + smoothstep(0.66, 0.7, noise3(p * 22.0)) * 0.15;
+}
+
+@fragment fn fs(o: O) -> @location(0) vec4f {
+    let kind = i32(o.k.x + 0.5);
+    let n = normalize(o.n);
+    let v = normalize(u.cam.xyz - o.wp);
+    if (kind == 9) { return vec4f(sun(o, n, v), 1.0); }
+    let tm = u.p.x;
+    let l = normalize(-o.wp);                        // the Sun is at the centre
+    let ndl = dot(n, l);
+    var albedo = surface(kind, o.op, tm);
+    let gas = kind == 4 || kind == 5 || kind == 6 || kind == 7;
+    var light = select(max(ndl, 0.0), max((ndl + 0.15) / 1.15, 0.0), gas || kind == 1);
+    // Saturn: the shadow of its rings
+    if (kind == 5) {
+        let rn = rot_z(vec3f(0.0, 1.0, 0.0), o.k.z);
+        let dn = dot(l, rn);
+        if (abs(dn) > 1e-4) {
+            let t = dot(o.c.xyz - o.wp, rn) / dn;
+            if (t > 0.0) {
+                let hit = o.wp + l * t;
+                light *= 1.0 - 0.85 * ring_density(length(hit - o.c.xyz) / o.c.w);
+            }
+        }
+    }
+    var col = albedo * light * 0.85;
+    if (kind == 2) {
+        // night lights, clouds and the shine of the sea
+        let h = fbm(o.op * 2.1 + vec3f(3.0), 7);
+        let city = smoothstep(0.72, 0.9, noise3(o.op * 70.0)) * smoothstep(0.2, 0.6, fbm(o.op * 9.0, 3));
+        let night = smoothstep(0.05, -0.2, ndl);
+        col += vec3f(1.0, 0.68, 0.32) * city * night * select(0.0, 1.4, h > 0.51 && abs(o.op.y) < 0.75);
+        let sea = select(1.0, 0.0, h > 0.5);
+        let rf = reflect(-l, n);
+        col += vec3f(1.0, 0.9, 0.75) * pow(max(dot(rf, v), 0.0), 60.0) * sea * 0.8 * step(0.0, ndl);
+        let cp = rot_y(o.op, tm * 0.02);
+        let cl = 0.75 * smoothstep(0.56, 0.74, fbm(cp * 3.2 + vec3f(fbm(cp * 2.0, 3)), 6));
+        col = mix(col, vec3f(1.0) * light, cl * 0.9);
+    }
+    // the air at the edge, lit from the Sun's side
+    let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+    var air = vec3f(0.0);
+    if (kind == 1) { air = vec3f(1.0, 0.8, 0.45) * 0.6; }
+    if (kind == 2) { air = vec3f(0.25, 0.5, 1.0) * 0.8; }
+    if (kind == 3) { air = vec3f(1.0, 0.55, 0.3) * 0.35; }
+    if (kind == 4 || kind == 5) { air = vec3f(1.0, 0.85, 0.6) * 0.35; }
+    if (kind == 6 || kind == 7) { air = vec3f(0.4, 0.7, 1.0) * 0.6; }
+    col += air * rim * smoothstep(-0.25, 0.4, ndl);
+    col += albedo * 0.012;                           // a little starlight on the dark side
+    return vec4f(col, 1.0);
+}
+"""
+
+const RING: str = r"""
+struct O { @builtin(position) pos: vec4f, @location(0) wp: vec3f, @location(1) q: vec2f, @location(2) @interpolate(flat) c: vec4f, @location(3) @interpolate(flat) k: vec4f }
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) c: vec4f, @location(1) k: vec4f) -> O {
+    let s = array(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
+    let q = s[i] * 2.3;
+    let w = c.xyz + rot_z(vec3f(q.x, 0.0, q.y), k.z) * c.w;
+    var o: O;
+    o.pos = u.vp * vec4f(w, 1.0);
+    o.wp = w;
+    o.q = q;
+    o.c = c;
+    o.k = k;
+    return o;
+}
+@fragment fn fs(o: O) -> @location(0) vec4f {
+    let r = length(o.q);
+    let d = ring_density(r);
+    if (d < 0.01) { discard; }
+    let l = normalize(-o.wp);
+    let rn = rot_z(vec3f(0.0, 1.0, 0.0), o.k.z);
+    var lit = 0.35 + 0.65 * abs(dot(rn, l));
+    // the planet's shadow on the rings
+    let oc = o.wp - o.c.xyz;
+    let b = dot(oc, l);
+    let cc = dot(oc, oc) - o.c.w * o.c.w;
+    if (b < 0.0 && b * b - cc > 0.0) { lit *= 0.08; }
+    let tint = mix(vec3f(0.62, 0.52, 0.4), vec3f(0.95, 0.86, 0.7), noise3(vec3f(r * 30.0, 1.0, 1.0)));
+    return vec4f(tint * lit, d * 0.9);
+}
+"""
+
+const ROCKS: str = r"""
+struct O { @builtin(position) pos: vec4f, @location(0) q: vec2f, @location(1) @interpolate(flat) w: vec3f, @location(2) @interpolate(flat) s: f32, @location(3) @interpolate(flat) dim: f32 }
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) p: vec3f, @location(1) look: vec2f) -> O {
+    let c = array(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
+    // at least about a pixel across, dimmed by how much it was enlarged
+    let px = length(p - u.cam.xyz) * 2.0 * u.fwd.w / u.p.w;
+    let size = max(look.x, px * 0.9);
+    let w = p + (u.right.xyz * c[i].x + u.up.xyz * c[i].y) * size;
+    var o: O;
+    o.pos = u.vp * vec4f(w, 1.0);
+    o.q = c[i];
+    o.w = p;
+    o.s = look.y;
+    o.dim = clamp(look.x / size, 0.35, 1.0);
+    return o;
+}
+@fragment fn fs(o: O) -> @location(0) vec4f {
+    let r2 = dot(o.q, o.q);
+    if (r2 > 1.0) { discard; }
+    let n = u.right.xyz * o.q.x + u.up.xyz * o.q.y - u.fwd.xyz * sqrt(1.0 - r2);
+    let l = normalize(-o.w);
+    let lit = max(dot(n, l), 0.0) * 0.9 + 0.04;
+    let col = mix(vec3f(0.42, 0.36, 0.3), vec3f(0.62, 0.58, 0.52), o.s);
+    return vec4f(col * lit * o.dim, 1.0);
+}
+"""
+
+const LINES: str = r"""
+@vertex fn vs(@location(0) p: vec3f) -> @builtin(position) vec4f { return u.vp * vec4f(p, 1.0); }
+@fragment fn fs() -> @location(0) vec4f { return vec4f(0.35, 0.55, 0.95, 0.07); }
+"""
+
+// post: a triangle over the whole picture, with texture coordinates
+const FULL: str = r"""
+struct O { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var o: O;
+    o.pos = vec4f(p[i], 0.0, 1.0);
+    o.uv = vec2f(p[i].x * 0.5 + 0.5, 0.5 - p[i].y * 0.5);
+    return o;
+}
+"""
+
+const BRIGHT: str = r"""
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var<uniform> px: vec4f;
+@fragment fn fs(o: O) -> @location(0) vec4f {
+    var c = vec3f(0.0);
+    for (var i = 0; i < 4; i++) {
+        let d = vec2f(f32(i & 1) - 0.5, f32(i >> 1) - 0.5) * px.xy;
+        c += textureSample(src, smp, o.uv + d).rgb;
+    }
+    c *= 0.25;
+    let l = max(c.r, max(c.g, c.b));
+    return vec4f(c * smoothstep(0.8, 1.0, l), 1.0);
+}
+"""
+
+const BLUR: str = r"""
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var<uniform> px: vec4f;      // texel size, radius in texels
+@fragment fn fs(o: O) -> @location(0) vec4f {
+    var c = vec3f(0.0);
+    var wsum = 0.0;
+    for (var i = 0; i < 32; i++) {
+        let fi = f32(i);
+        let r = sqrt((fi + 0.5) / 32.0);
+        let a = fi * 2.39996;
+        let w = exp(-r * r * 2.5);
+        c += textureSample(src, smp, o.uv + vec2f(cos(a), sin(a)) * r * px.z * px.xy).rgb * w;
+        wsum += w;
+    }
+    return vec4f(c / wsum, 1.0);
+}
+"""
+
+const COMPOSE: str = r"""
+@group(0) @binding(0) var sc: texture_2d<f32>;
+@group(0) @binding(1) var b0: texture_2d<f32>;
+@group(0) @binding(2) var b1: texture_2d<f32>;
+@group(0) @binding(3) var b2: texture_2d<f32>;
+@group(0) @binding(4) var smp: sampler;
+@group(0) @binding(5) var<uniform> k: vec4f;       // time
+fn aces(x: vec3f) -> vec3f { return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0)); }
+@fragment fn fs(o: O) -> @location(0) vec4f {
+    var c = textureSample(sc, smp, o.uv).rgb;
+    let g = textureSample(b0, smp, o.uv).rgb * 0.35 + textureSample(b1, smp, o.uv).rgb * 0.6 + textureSample(b2, smp, o.uv).rgb * 0.9;
+    c = aces((c + g) * 1.05);
+    let d = o.uv - 0.5;
+    c *= 1.0 - 0.55 * dot(d, d);
+    let n = fract(sin(dot(o.uv * 1000.0 + k.x, vec2f(12.9898, 78.233))) * 43758.5453);
+    c += (n - 0.5) / 255.0;
+    return vec4f(c, 1.0);
+}
+"""
+
+let sky_p = scene.pipeline(gfx.shader(COMMON + SKY), buffers: [])
+let corona_p = scene.pipeline(gfx.shader(COMMON + CORONA), buffers: [], blend: "add")
+let body_p = scene.pipeline(gfx.shader(COMMON + BODY), buffers: [["f32x3"], {attrs: ["f32x4", "f32x4"], instance: true}], depth: true, cull: "front")
+let ring_p = scene.pipeline(gfx.shader(COMMON + RING), buffers: [{attrs: ["f32x4", "f32x4"], instance: true}], blend: "alpha", depth: true)
+let rock_p = scene.pipeline(gfx.shader(COMMON + ROCKS), buffers: [{attrs: ["f32x3"], instance: true}, {attrs: ["f32x2"], instance: true}], depth: true)
+let line_p = scene.pipeline(gfx.shader(COMMON + LINES), buffers: [["f32x3"]], topology: "lines", blend: "alpha", depth: true)
+let bright_p = bright.pipeline(gfx.shader(FULL + BRIGHT), buffers: [])
+let blur1_p = glow1.pipeline(gfx.shader(FULL + BLUR), buffers: [])
+let blur2_p = glow2.pipeline(gfx.shader(FULL + BLUR), buffers: [])
+let compose_p = screen.pipeline(gfx.shader(FULL + COMPOSE), buffers: [])
+let smp = gfx.sampler(filter: "linear", wrap: "clamp")
+
+let (sv, si) = sphere(96, 160)
+let sphere_v = gfx.buffer(sv)
+let sphere_i = gfx.buffer(si, type: "u32")
+let n_idx = si.len()
+let orbits = gfx.buffer(orbit_lines(bodies))
+let n_orbit = 8 * 256 * 2
+
+let uniforms = gfx.buffer([0.0; 40])
+let bodies_buf = gfx.buffer([0.0; 8 * 10])
+let ring_buf = gfx.buffer([0.0; 8])
+let px_bright = gfx.buffer([1.0 / (W as f64), 1.0 / (H as f64), 0.0, 0.0])
+let px_blur1 = gfx.buffer([2.0 / (W as f64), 2.0 / (H as f64), 7.0, 0.0])
+let px_blur2 = gfx.buffer([4.0 / (W as f64), 4.0 / (H as f64), 9.0, 0.0])
+let post_k = gfx.buffer([0.0, 0.0, 0.0, 0.0])
+
+// ------------------------------------------------------------------ the camera
+
+fn sub3(a: f64[], b: f64[]) -> f64[] = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+fn dot3(a: f64[], b: f64[]) -> f64 = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+fn cross3(a: f64[], b: f64[]) -> f64[] = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+fn norm3(v: f64[]) -> f64[] {
+    let n = sqrt(dot3(v, v))
+    return [v[0] / n, v[1] / n, v[2] / n]
+}
+fn mix3(a: f64[], b: f64[], k: f64) -> f64[] = [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
+
+// view-projection matrix (column-major), and the camera's axes
+fn camera(eye: f64[], target: f64[], t: f64, aspect: f64) -> f64[] {
+    let f = norm3(sub3(target, eye))
+    let s = norm3(cross3(f, [0.0, 1.0, 0.0]))
+    let up = cross3(s, f)
+    let view = [s[0], up[0], -f[0], 0.0, s[1], up[1], -f[1], 0.0, s[2], up[2], -f[2], 0.0, -dot3(s, eye), -dot3(up, eye), dot3(f, eye), 1.0]
+    let near = 0.05
+    let far = 3000.0
+    let r = far / (near - far)
+    let proj = [1.0 / (t * aspect), 0.0, 0.0, 0.0, 0.0, 1.0 / t, 0.0, 0.0, 0.0, 0.0, r, -1.0, 0.0, 0.0, r * near, 0.0]
+    var m: f64[] = []
+    for c in 0..4 {
+        for row in 0..4 {
+            var x = 0.0
+            for k in 0..4 {
+                x += proj[k * 4 + row] * view[c * 4 + k]
+            }
+            m.push(x)
+        }
+    }
+    return m + eye + [1.0] + s + [0.0] + up + [0.0] + f + [t]
+}
+
+var yaw = 0.9
+var want_yaw = None   // set when flying to a planet, until someone drags
+var pitch = 0.42
+var dist = 160.0          // the opening shot flies in from far away
+var want_dist = 92.0
+var target = [0.0, 0.0, 0.0]
+var focus = start_focus   // 0 the Sun, 1-8 a planet
+var dragging = false
+var last = [0.0, 0.0]
+var idle = 10.0
+var paused = false
+var sim = start_t
+var fps = 60.0
+var hud_t = 0.0
+
+// the yaw that looks at a planet from its sunlit side (a little to one side), nearest to `now`
+fn sunny_yaw(b: Body, t: f64, ey: f64, now: f64) -> f64 {
+    let ang = b.phase + 6.283185307179586 * t / (ey * b.year)
+    let y = ang - 1.5707963267948966 - 1.05
+    let k = ((now - y) / 6.283185307179586).round()
+    return y + k * 6.283185307179586
+}
+
+fn focus_dist(focus: i64, bodies: Body[]) -> f64 = if focus == 0 { 92.0 } else { bodies[focus - 1].radius * 4.5 + 1.2 }
+
+if png != None {
+    dist = focus_dist(focus, bodies)
+    want_dist = dist
+    if focus > 0 {
+        target = spot(bodies[focus - 1], sim, earth_year)
+        yaw = sunny_yaw(bodies[focus - 1], sim, earth_year, yaw)
+        pitch = 0.2
+    }
+}
+
+// ------------------------------------------------------------------ every frame
+
+let tick = |f, step: f64| {
+    for e in f.events {
+        let k = e["kind"]
+        if k == "mouse_down" {
+            dragging = true
+            want_yaw = None
+            last = [e["x"], e["y"]]
+            idle = 0.0
+        } else if k == "mouse_up" {
+            dragging = false
+        } else if k == "mouse_move" && dragging {
+            yaw -= (e["x"] - last[0]) * 0.005
+            pitch = (pitch + (e["y"] - last[1]) * 0.005).clamp(-1.45, 1.45)
+            last = [e["x"], e["y"]]
+            idle = 0.0
+        } else if k == "wheel" {
+            want_dist = (want_dist * (1.0 - e["dy"] * 0.12)).clamp(1.0, 400.0)
+            idle = 0.0
+        } else if k == "key_down" {
+            let key = e["key"]
+            if key == " " { paused = !paused }
+            if key.len() == 1 && key[0].is_digit() {
+                let n = key as i64
+                if n <= 8 {
+                    focus = n
+                    want_dist = focus_dist(focus, bodies)
+                    if n > 0 { want_yaw = Some(sunny_yaw(bodies[n - 1], sim, earth_year, yaw)) }
+                    idle = 0.0
+                }
+            }
+        }
+    }
+    if step > 0.0 { fps = fps * 0.95 + 0.05 / step }
+    let dt = step.clamp(0.0, 0.25)   // a long pause (a hidden tab) does not jump the planets
+    if !paused { sim += dt }
+    idle += dt
+
+    // where everything is now
+    var data: f64[] = [0.0, 0.0, 0.0, sun_r, 9.0, sim * 0.05, 0.12, 0.0]
+    var earth = [0.0, 0.0, 0.0]
+    for b in bodies {
+        let c = spot(b, sim, earth_year)
+        if b.kind == 2 { earth = c }
+        data = data + c + [b.radius, b.kind as f64, tau * sim / b.day, b.tilt, 0.0]
+    }
+    let ma = sim * tau / 6.0
+    data = data + [earth[0] + 1.5 * cos(ma), 0.2 * sin(ma), earth[2] - 1.5 * sin(ma), 0.18, 8.0, ma, 0.0, 0.0]
+    bodies_buf.write(data)
+    let sat = bodies[5]
+    ring_buf.write(spot(sat, sim, earth_year) + [sat.radius, 5.0, 0.0, sat.tilt, 0.0])
+
+    // the camera follows its target and drifts around it when nobody is steering
+    match want_yaw {
+        Some(y) => yaw = yaw + (y - yaw) * (1.0 - exp(-dt * 1.8)),
+        None => if idle > 6.0 && !dragging { yaw += dt * 0.04 },
+    }
+    let goal = if focus == 0 { [0.0, 0.0, 0.0] } else { spot(bodies[focus - 1], sim, earth_year) }
+    let ease = 1.0 - exp(-dt * 2.2)
+    target = mix3(target, goal, if png == None { ease } else { 1.0 })
+    dist = dist + (want_dist - dist) * (1.0 - exp(-dt * 1.6))
+    let cp = cos(pitch)
+    let eye = [target[0] + dist * cp * sin(yaw), target[1] + dist * sin(pitch), target[2] + dist * cp * cos(yaw)]
+    let aspect = (W as f64) / (H as f64)
+    // a tall screen (a phone held upright) sees as far to the sides as a wide one
+    let half = tan(0.375) * (1.6 / aspect).max(1.0)
+    uniforms.write(camera(eye, target, half, aspect) + [sim, aspect, sun_r, H as f64])
+
+    // the asteroids: positions computed on the GPU, drawn from the same memory
+    let ang = ast_phase + ast_speed * sim
+    let rocks = tensor.stack([ast_r * ang.cos(), ast_y, -(ast_r * ang.sin())], axis: 1)
+
+    scene.frame(clear: [0.0, 0.0, 0.0, 1.0]) { g ->
+        g.draw(sky_p, count: 3, bind: [uniforms])
+        g.draw(corona_p, count: 6, bind: [uniforms])
+        g.draw(body_p, vertices: [sphere_v, bodies_buf], indices: sphere_i, count: n_idx, instances: 10, bind: [uniforms])
+        g.draw(rock_p, vertices: [rocks, ast_look], count: 6, instances: n_ast, bind: [uniforms])
+        g.draw(line_p, vertices: [orbits], count: n_orbit, bind: [uniforms])
+        g.draw(ring_p, vertices: [ring_buf], count: 6, bind: [uniforms])
+    }
+    bright.frame { g -> g.draw(bright_p, count: 3, bind: [scene, smp, px_bright]) }
+    glow1.frame { g -> g.draw(blur1_p, count: 3, bind: [bright, smp, px_blur1]) }
+    glow2.frame { g -> g.draw(blur2_p, count: 3, bind: [glow1, smp, px_blur2]) }
+    post_k.write([sim, 0.0, 0.0, 0.0])
+    f.draw(compose_p, count: 3, bind: [scene, bright, glow1, glow2, smp, post_k])
+
+    hud_t += dt
+    if !native && hud_t > 0.5 {
+        hud_t = 0.0
+        let name = if focus == 0 { "the Sun" } else { bodies[focus - 1].name }
+        dom.set_text("#hud-fps", "{fps:.0f} fps")
+        dom.set_text("#hud-focus", name)
+        dom.set_text("#hud-year", "{sim / earth_year:.1f} Earth years")
+    }
+}
+
+// the flight in --video: overview, Earth, Saturn, overview
+var frames = 0
+match video {
+    Some(dir) => {
+        let n = (video_s * 30.0) as i64
+        let plan = [(4.0, 3), (9.0, 6), (13.5, 0)]
+        for i in 0..n {
+            let t = (i as f64) / 30.0
+            for (at, k) in plan {
+                if t >= at && t - 1.0 / 30.0 < at {
+                    focus = k
+                    want_dist = focus_dist(k, bodies)
+                    want_yaw = if k > 0 { Some(sunny_yaw(bodies[k - 1], sim, earth_year, yaw)) } else { None }
+                    idle = if k > 0 { 0.0 } else { 10.0 }
+                }
+            }
+            screen.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> tick(f, 1.0 / 30.0) }
+            screen.save("{dir}/f{i:05d}.png")
+            frames += 1
+        }
+    }
+    None => frames = screen.run(frames: if png == None { 100000000 } else { 1 }) { f -> tick(f, f.dt) },
+}
+match png {
+    Some(p) => {
+        screen.save(p)
+        print("saved {p}")
+    }
+    None => if native { print("{frames} frames") },
+}

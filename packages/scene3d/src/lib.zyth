@@ -3,6 +3,10 @@
 //! controls driven by mouse events, and 3D point plots drawn from tensors.
 //!
 //!     use zyth.gfx
+// pictures larger than the window, drawn in tiles (gfx-pass, item 58)
+use scene3d.tiled.{tiled}
+// picking: what is under a pixel (gfx-pass, item 42)
+use scene3d.pick.{Picker, Hit, CLOUD_IDS, named, unproject}
 //!     use scene3d.{Scene, Orbit, cube, sphere}
 //!     let w = gfx.window(title: "scene", width: 800, height: 600)
 //!     let scene = Scene.new(w)
@@ -122,7 +126,7 @@ pub fn sphere(rings: i64 = 16, segments: i64 = 24) -> Mesh {
             let c = at(i + 1, j + 1, rings, segments)
             let e = at(i, j + 1, rings, segments)
             for p in [a, b, c, a, c, e] {
-                d = d + [p[0] * 0.5, p[1] * 0.5, p[2] * 0.5, p[0], p[1], p[2]]
+                for x in [p[0] * 0.5, p[1] * 0.5, p[2] * 0.5, p[0], p[1], p[2]] { d.push(x) }
             }
         }
     }
@@ -233,13 +237,29 @@ pub struct Scene {
     clouds: Cloud[] = [],
     light: f64[] = [0.4, 1.0, 0.6],
     fov: f64 = 0.9,
+    /// the near and far planes; on a `depth: "reversed"` surface there is no far plane (the
+    /// projection is reversed and infinite, so planet-sized scenes keep their depth order)
+    near: f64 = 0.05,
+    far: f64 = 200.0,
+    surface: any = None,
+    picker: any = None,
+}
+
+/// The projection a scene uses on `surface`: reversed with no far plane on a reversed-depth
+/// surface (depth 1 at `near`, towards 0 far away), else the standard one from `near` to `far`.
+pub fn scene_projection(surface: any, fov: f64, aspect: f64, near: f64, far: f64) -> f64[] {
+    if surface != None && surface.depth_mode == "reversed" {
+        let f = 1.0 / tan(fov / 2.0)
+        return [f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, near, 0.0]
+    }
+    return perspective(fov, aspect, near, far)
 }
 
 impl Scene {
     pub fn new(surface: any) -> Scene {
         let mp = surface.pipeline(gfx.shader(MESH_SHADER), buffers: [["f32x3", "f32x3"]], depth: true, cull: "back")
         let pp = surface.pipeline(gfx.shader(POINT_SHADER), buffers: [["f32x3"], ["f32x3"]], depth: true, topology: "points")
-        return Scene { mesh_pipe: mp, point_pipe: pp, point_uniforms: gfx.buffer(identity()) }
+        return Scene { mesh_pipe: mp, point_pipe: pp, point_uniforms: gfx.buffer(identity()), surface: surface }
     }
 
     /// Add a mesh, colored `color` (RGB from 0 to 1), moved to `at` and scaled by `size`.
@@ -263,7 +283,7 @@ impl Scene {
 
     /// Draw everything in frame `f` seen through `view`.
     pub fn draw(self, f: any, view: f64[], aspect: f64 = 1.0) {
-        let vp = mul(perspective(self.fov, aspect, 0.05, 200.0), view)
+        let vp = mul(tiled(f, scene_projection(self.surface, self.fov, aspect, self.near, self.far)), view)
         let l = normalize(self.light)
         for it in self.items {
             it.uniforms.write(vp + it.model + [it.color[0], it.color[1], it.color[2], 1.0] + [l[0], l[1], l[2], 0.0])
@@ -274,6 +294,38 @@ impl Scene {
             for c in self.clouds {
                 f.draw(self.point_pipe, vertices: [c.positions, c.colors], bind: [self.point_uniforms])
             }
+        }
+    }
+    /// What is under pixel (x, y) when the scene is seen through `view` (as `draw` was given
+    /// it): the nearest mesh or point within 4 pixels, with `kind` ("mesh" or "points"),
+    /// `item` (the number `add` gave, or the cloud's), `index` (the point's), `depth` and
+    /// `position`. `aspect` is the surface's unless given.
+    pub fn pick(mut self, x: f64, y: f64, view: f64[], aspect: f64 = 0.0) -> ?Hit {
+        if self.picker == None { self.picker = Picker.new() }
+        let w = self.surface.width
+        let h = self.surface.height
+        let a = if aspect > 0.0 { aspect } else { (w as f64) / (h as f64) }
+        // (the picker draws on its own standard-depth surface)
+        let vp = mul(perspective(self.fov, a, self.near, self.far), view)
+        var p: Picker = self.picker
+        p.begin(x, y, w, h)
+        for i in 0..self.items.len() {
+            p.mesh(self.items[i].vertices, vp, self.items[i].model, i + 1)
+        }
+        for i in 0..self.clouds.len() {
+            p.points(self.clouds[i].positions, vp, CLOUD_IDS + i + 1)
+        }
+        let r = p.finish()
+        self.picker = p
+        match r {
+            Some(hit) => {
+                // the eye from the view matrix: -R^T t
+                let t = [view[12], view[13], view[14]]
+                let eye = [-(view[0] * t[0] + view[1] * t[1] + view[2] * t[2]), -(view[4] * t[0] + view[5] * t[1] + view[6] * t[2]), -(view[8] * t[0] + view[9] * t[1] + view[10] * t[2])]
+                let d = unproject(hit.x as f64, hit.y as f64, w as f64, h as f64, hit.depth, view, 1.0 / tan(self.fov / 2.0))
+                return Some(named(hit, [eye[0] + d[0], eye[1] + d[1], eye[2] + d[2]]))
+            }
+            None => { return None }
         }
     }
 }

@@ -1,0 +1,70 @@
+// Wind on the globe (item 56): the GFS 850 hPa wind in packages/grib/tests/data as particles
+// moved on the WGS84 ellipsoid, their trails draped on scene3d.globe's tiled globe (so the
+// camera can turn while they keep flowing), evenly spaced streamlines and wind barbs.
+//
+//     zyth run packages/scene3d/examples/wind_globe.zyth                    a window (drag to turn, wheel to zoom)
+//     zyth run packages/scene3d/examples/wind_globe.zyth -- --png           120 frames off screen, saved as wind_globe.png
+//
+// Keys: s evenly spaced streamlines, b barbs, h particle heads. Needs the grib and geo packages
+// beside scene3d (`.zyth/pkg/grib`, `.zyth/pkg/geo`; inside this repository link them to
+// ../../../grib and ../../../geo).
+use zyth.gfx
+use grib.{read, find}
+use scene3d.globe.{Globe, GlobeControl, made_tiles}
+use scene3d.wind.{WindField}
+use scene3d.globewind.{GlobeWind, Drape, latlon_view}
+use scene3d.windmarks.{EvenStreamlines, Barbs}
+
+let png = args().contains("--png")
+let msgs = read("packages/grib/tests/data/gfs_wind850_1p00.grib2")?
+let su = find(msgs, "UGRD", level: 85000.0)?.south_up()
+let sv = find(msgs, "VGRD", level: 85000.0)?.south_up()
+let s = if png { gfx.surface(width: 1280, height: 800) } else { gfx.window(title: "wind on the globe", width: 1280, height: 800) }
+// a plain dark Earth (any imagery source works here)
+var globe = Globe.new(s, made_tiles(|z: i64, x: i64, y: i64| tensor.ones(256, 256, 3).to(i64) * 28))
+let field = WindField.new(su[0], sv[0], bounds: su[1], geographic: true, ellipsoid: true, scale: 1500.0)
+var wind = GlobeWind.new(s, field, count: 65536, life: 6.0, fade: 0.95)
+wind.head_size = 1.5
+// streamlines and barbs: drawn once into a longitude/latitude picture, draped every frame
+let world = [0.0, -90.0, 360.0, 90.0]
+let marks = gfx.surface(width: 4096, height: 2048)
+let lines = EvenStreamlines.new(marks, field, 4.0, alpha: 0.7)
+let barbs = Barbs.new(marks, field, nx: 72, ny: 36, color: [0.95, 0.95, 0.95])
+var drape = Drape.new(s, world)
+var show_lines = false
+var show_barbs = png
+fn redraw(marks: any, lines: EvenStreamlines, barbs: Barbs, a: bool, b: bool, world: f64[]) {
+    marks.frame(clear: [0.0, 0.0, 0.0, 0.0]) { f ->
+        if a { lines.draw(f, latlon_view(world)) }
+        if b { barbs.draw(f, latlon_view(world)) }
+    }
+}
+redraw(marks, lines, barbs, show_lines, show_barbs, world)
+var control = GlobeControl { lat: 35.0, lon: -40.0, alt: 9000000.0 }
+var turn = 0.0
+let n = s.run(frames: if png { 120 } else { 1000000000 }, clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+    control.handle(f.events)
+    for e in f.events {
+        if e["kind"] == "key_down" {
+            if e["key"] == "s" { show_lines = !show_lines }
+            if e["key"] == "b" { show_barbs = !show_barbs }
+            if e["key"] == "h" { wind.show_heads = !wind.show_heads }
+            redraw(marks, lines, barbs, show_lines, show_barbs, world)
+        }
+    }
+    if png {
+        // turning while the trails flow (they stay put on the ground)
+        turn += 0.25
+        control.lon = -40.0 + turn
+    }
+    let cam = control.camera_on(globe)
+    globe.update(cam, f.width, f.height)
+    wind.step(0.05)
+    globe.draw(f, cam)
+    wind.draw(f, cam, globe)
+    if show_lines || show_barbs { drape.draw(f, cam, globe, marks) }
+}
+if png {
+    s.save("wind_globe.png")
+    print("saved wind_globe.png after {n} frames")
+}

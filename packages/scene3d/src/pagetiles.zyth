@@ -1,0 +1,28 @@
+//! Map tiles from URLs in a web page (STATUS item 36, gap-map): the same as
+//! `scene3d.tilenet.url_tiles`, for programs built with `zyth build --target web`. Each tile is
+//! fetched with the page's own `fetch` (`gfx.fetch_image`), kept in the page's memory and in the
+//! browser's Cache Storage named `cache` (so a reload, or another globe, asks the server for
+//! nothing), and decoded by the browser.
+//!
+//!     use scene3d.globe.{Globe}
+//!     use scene3d.pagetiles.{page_tiles}
+//!     var globe = Globe.new(canvas, page_tiles(r"https://tile.example.org/{z}/{x}/{y}.png", cache: "osm"))
+//!
+//! The server must allow the page's origin (CORS) unless the tiles come from the page's own
+//! site. Tiles are loaded within each frame's budget (`loads_per_frame`), one after another: a
+//! fetch suspends the program until it is done while the page goes on. In a native program
+//! `gfx.fetch_image` says to use `scene3d.tilenet.url_tiles` instead.
+use zyth.gfx
+use geo.tiles.{Tile, tile_url}
+use scene3d.globe.{TileSource}
+
+/// Tiles from a URL template (`{z}`, `{x}`, `{y}`, `{-y}`, `{q}`, `{s}`) fetched by the page.
+/// `headers` go with every request; `memory: false` skips the page's memory cache (the Cache
+/// Storage is still used; for tests).
+pub fn page_tiles(template: str, cache: str = "zyth-tiles", max_zoom: i64 = 19, subdomains: str[] = ["a", "b", "c"], headers: map<str, str> = {}, memory: bool = true) -> TileSource {
+    let get = |z: i64, x: i64, y: i64| -> Result<any, str> {
+        let url = tile_url(template, Tile { z: z, x: x, y: y }, subdomains: subdomains)
+        return Ok(gfx.fetch_image(url, headers: headers, cache: cache, memory: memory))
+    }
+    return TileSource { kind: "page", make: get, max_zoom: max_zoom, background: false }
+}

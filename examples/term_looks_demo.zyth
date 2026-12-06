@@ -1,0 +1,39 @@
+// The terminal looks of zyth.term (spec §19.9): colour that fits the terminal, gradients and
+// effects, themes, boxes, rules, columns, progress bars, banners, icons and emoji.
+//
+//     zyth run examples/term_looks_demo.zyth            (try NO_COLOR=1, FORCE_COLOR=1, or a pipe)
+use zyth.term
+
+term.theme("auto")                                  // light or dark from the terminal's background
+print(term.banner("Zyth", font: "slant", style: "gradient #ff6b6b #4ecdc4"))
+print("colours: {term.color_depth()}, theme: {term.theme().name}, icons: {term.icons()}")
+print(term.rule("Looks", style: "accent"))
+
+print(term.paint("Rainbow text, ", "bold rainbow") + term.paint("a gradient", "gradient primary accent success"))
+print(term.paint("success", "success") + " " + term.paint("warning", "warning") + " " + term.paint("error", "bold error"))
+term.effect("Shimmering while you watch", "shimmer", seconds: 1.0)
+
+let left = term.box("Boxes take a title,\na note and padding.", title: "Box", note: "rounded", style: "border")
+let right = term.box(["heavy", "border"], border: "heavy", title: "Two", style: "accent")
+print(term.columns([left, right], gap: 2))
+
+let files = term.progress(total: 120, label: "{term.icon("folder")} files", style: "smooth", width: 30, taskbar: true)
+let bytes = term.progress(total: 5_000_000, label: "{term.icon("download")} bytes", unit: "B", style: "line")
+scope {
+    go {
+        for i in 0..120 {
+            files.advance()
+            sleep(0.01)
+        }
+    }
+    go {
+        for i in 0..50 {
+            bytes.advance(100_000)
+            sleep(0.02)
+        }
+    }
+    print("lines printed while the bars run go above them")
+}
+files.done()
+bytes.done()
+print(term.emojize("Done :rocket: :tada:"))
