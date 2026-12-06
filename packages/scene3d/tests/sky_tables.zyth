@@ -1,0 +1,105 @@
+// Sky lookup tables (item 138): Hillaire 2020's transmittance and sky-view tables against the
+// sky marched per pixel (`sky.tables = false`) and against a fine march (160 steps along the
+// view, 256 towards the sun at each, where the per-pixel march takes 40 and 8), in the same
+// views: from the ground at noon, at sunset towards and away from the sun, in twilight, from
+// 10 km up, straight up, a flat local scene, and from space (the sky behind the globe and the
+// haze over it). For each view, the largest and the mean difference of the pixels' colours
+// relative to the fine march's (pixels darker than a thousandth of the view's brightest are
+// compared against that thousandth), the sun's disc left out. (The largest differences are in
+// the first row of ground below the horizon, where the light changes fastest with the angle.)
+use zyth.gfx
+use scene3d.{mul, perspective, look_at}
+use scene3d.sky.{Sky, Earth, ATMOSPHERE_WGSL, SKY_SHADER}
+use scene3d.mat.{add3, scale3}
+
+let R = 6360.0
+let N = 96
+let s = gfx.surface(width: N, height: N, format: "rgba16f")
+fn fine_of(k: mut Sky) {
+    k.tables = false
+    let sh = gfx.shader(ATMOSPHERE_WGSL.replace("let n = 8;", "let n = 256;").replace("let n = 40;", "let n = 160;") + SKY_SHADER)
+    k.back = s.pipeline(sh)
+    k.over = s.pipeline(sh, blend: "premultiplied")
+}
+var sky = Sky.new(s)
+var fine = Sky.new(s)
+fine_of(mut borrow fine)
+fn sun_at(el: f64, az: f64) -> f64[] {
+    // up is +x; north +z, east +y
+    let e = el * 0.017453292519943295
+    let a = az * 0.017453292519943295
+    return [sin(e), cos(e) * sin(a), cos(e) * cos(a)]
+}
+fn lum(px: any) -> any = px[0..N, 0..N, 0] * 0.2126 + px[0..N, 0..N, 1] * 0.7152 + px[0..N, 0..N, 2] * 0.0722
+
+// the largest and mean relative difference of picture a from b, in percent, without the sun's
+// disc (the pixels the disc lights in b: far brighter than any sky)
+fn compare(a: any, b: any) -> (f64, f64) {
+    let lb = lum(b)
+    let disc = ((lb - 1000.0) * 1e9).clamp(min: 0.0, max: 1.0)
+    let floor = ((lb * (1.0 - disc)).max().item() as f64) * 0.001
+    var worst = 0.0
+    var sum = 0.0
+    for c in 0..3 {
+        let d = (a[0..N, 0..N, c] - b[0..N, 0..N, c]).abs() / (b[0..N, 0..N, c].abs() + floor) * (1.0 - disc)
+        worst = max(worst, d.max().item() as f64)
+        sum += d.sum().item() as f64
+    }
+    return (worst * 100.0, sum / ((3 * N * N) as f64) * 100.0)
+}
+
+fn view(eye: f64[], ahead: f64[], up: f64[], fov: f64) -> f64[] = mul(perspective(fov, 1.0, 0.01, 100000.0), look_at(eye, add3(eye, ahead), up))
+fn picture(sk: Sky, vp: f64[], eye: f64[], sun: f64[], earth: any) -> any {
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+        sk.draw(f, vp, eye, sun)
+        if earth != None {
+            earth.draw(f, vp, sun)
+            sk.haze(f, vp, eye, sun)
+        }
+    }
+    return s.read()
+}
+// the tables, the per-pixel march and the fine march of one view: the tables' and the march's
+// differences from the fine march
+fn check(name: str, sky: Sky, kf: Sky, vp: f64[], eye: f64[], sun: f64[], earth: any) {
+    var k = sky
+    k.tables = true
+    let a = picture(k, vp, eye, sun, earth)
+    k.tables = false
+    let b = picture(k, vp, eye, sun, earth)
+    let c = picture(kf, vp, eye, sun, earth)
+    let (tw, tm) = compare(a, c)
+    let (mw, mm) = compare(b, c)
+    let (dw, dm) = compare(a, b)
+    print("~{name}: tables against the fine march largest {round(tw, 2)}%, mean {round(tm, 3)}%; per-pixel march against it {round(mw, 2)}%, {round(mm, 3)}%; tables against the per-pixel march {round(dw, 2)}%, {round(dm, 3)}%")
+    print("{name}: the tables within 8% of the fine march, 0.5% on average: {tw < 8.0 && tm < 0.5}")
+}
+
+let ground_eye = [R + 0.1, 0.0, 0.0]
+let up = [1.0, 0.0, 0.0]
+let north = [0.0, 0.0, 1.0]
+let south = [0.0, 0.0, -1.0]
+let cases = [
+    ("noon, looking north", ground_eye, north, sun_at(60.0, 180.0)),
+    ("sunset, towards the sun", ground_eye, north, sun_at(1.0, 0.0)),
+    ("sunset, away from the sun", ground_eye, south, sun_at(1.0, 0.0)),
+    ("twilight, sun 4 degrees down", ground_eye, north, sun_at(-4.0, 0.0)),
+    ("10 km up, sun 20 degrees", [R + 10.0, 0.0, 0.0], north, sun_at(20.0, 30.0)),
+    ("looking straight up, sun 30 degrees", ground_eye, [1.0, 0.0, 0.0], sun_at(30.0, 0.0)),
+]
+for (name, eye, ahead, sun) in cases {
+    let vp = view(eye, ahead, if abs(ahead[0]) > 0.9 { north } else { up }, 1.5707963)
+    check(name, sky, fine, vp, eye, sun, None)
+}
+// a flat local scene (Sky.local), 2 m above the ground, looking at the horizon
+var local = Sky.local(s)
+var local_fine = Sky.local(s)
+fine_of(mut borrow local_fine)
+let lvp = mul(perspective(1.2, 1.0, 0.1, 10000.0), look_at([0.0, 2.0, 0.0], [0.0, 2.0, -10.0], [0.0, 1.0, 0.0]))
+check("flat local scene", local, local_fine, lvp, [0.0, 2.0, 0.0], [0.3, 0.2, -1.0], None)
+// from space: the globe (Earth) with the haze over it; the march stays, with the sun's
+// transmittance from the table
+let far = [3.0 * R, 0.0, 0.0]
+let svp = mul(perspective(0.8, 1.0, 100.0, 100000.0), look_at(far, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]))
+var earth = Earth.new(s)
+check("from space with the haze", sky, fine, svp, far, [0.3, 1.0, 0.2], earth)

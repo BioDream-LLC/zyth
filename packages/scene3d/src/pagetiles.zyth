@@ -9,12 +9,31 @@
 //!     var globe = Globe.new(canvas, page_tiles(r"https://tile.example.org/{z}/{x}/{y}.png", cache: "osm"))
 //!
 //! The server must allow the page's origin (CORS) unless the tiles come from the page's own
-//! site. Tiles are loaded within each frame's budget (`loads_per_frame`), one after another: a
-//! fetch suspends the program until it is done while the page goes on. In a native program
-//! `gfx.fetch_image` says to use `scene3d.tilenet.url_tiles` instead.
+//! site. Several tiles are fetched at once (`gfx.fetch_start`: the program goes on meanwhile;
+//! the globe lets the page run once per update with `gfx.fetch_wait(0)`): at most the globe's
+//! `per_host` (6) from one server and `max_loading` (16) in all, nearest the middle of the view
+//! first, and fetches for tiles no longer in view are aborted. In a native program
+//! `gfx.fetch_image` and `gfx.fetch_start` say to use `scene3d.tilenet.url_tiles` instead.
 use zyth.gfx
 use geo.tiles.{Tile, tile_url}
 use scene3d.globe.{TileSource}
+
+/// A tile being fetched by the page (looked at like a task: `is_done`, `join`, `cancel`).
+pub struct PageFetch {
+    id: i64,
+}
+
+impl PageFetch {
+    pub fn is_done(self) -> bool = gfx.fetch_done(self.id)
+    pub fn join(self) -> Result<any, any> = try { gfx.fetch_take(self.id) }
+    pub fn cancel(self) { gfx.fetch_cancel(self.id) }
+}
+
+/// The server part of a URL (`host:port`), or "" when it has none (a path on the page's site).
+pub fn host_of(url: str) -> str {
+    let rest = url.split("://")
+    return if rest.len() > 1 { rest[1].split("/")[0] } else { "" }
+}
 
 /// Tiles from a URL template (`{z}`, `{x}`, `{y}`, `{-y}`, `{q}`, `{s}`) fetched by the page.
 /// `headers` go with every request; `memory: false` skips the page's memory cache (the Cache
@@ -24,5 +43,11 @@ pub fn page_tiles(template: str, cache: str = "zyth-tiles", max_zoom: i64 = 19, 
         let url = tile_url(template, Tile { z: z, x: x, y: y }, subdomains: subdomains)
         return Ok(gfx.fetch_image(url, headers: headers, cache: cache, memory: memory))
     }
-    return TileSource { kind: "page", make: get, max_zoom: max_zoom, background: false }
+    let start = |z: i64, x: i64, y: i64| -> PageFetch {
+        let url = tile_url(template, Tile { z: z, x: x, y: y }, subdomains: subdomains)
+        return PageFetch { id: gfx.fetch_start(url, headers: headers, cache: cache, memory: memory) }
+    }
+    let host = |z: i64, x: i64, y: i64| -> str { return host_of(tile_url(template, Tile { z: z, x: x, y: y }, subdomains: subdomains)) }
+    let wait = || { let _ = gfx.fetch_wait(0) }
+    return TileSource { kind: "page", make: get, max_zoom: max_zoom, background: true, start: start, host: host, wait: wait }
 }

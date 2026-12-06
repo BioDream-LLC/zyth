@@ -18,8 +18,9 @@
 //! (opaque, mask with a cut-off, blend) and two-sided surfaces, each texture with its own
 //! sampler and texture transform. Light comes from a sun (a directional light with cascaded
 //! shadows, blended at the cascades' borders, alpha-masked casters cutting their shadows, and a
-//! planet's shadow with `planet(center, radius)`), up to 8 punctual lights (KHR_lights_punctual,
-//! without shadows) and from an environment: an irradiance map for the diffuse part and a prefiltered map for the specular
+//! planet's shadow with `planet(center, radius)`), up to 8 punctual lights (KHR_lights_punctual;
+//! points and spots with `shadow: true` cast shadows through cube maps and spot maps in one
+//! atlas, up to `light_shadows` at once) and from an environment: an irradiance map for the diffuse part and a prefiltered map for the specular
 //! part (split sum, with a BRDF lookup table), made on the GPU from an equirectangular image,
 //! a uniform colour or scene3d.sky's atmosphere.
 //!
@@ -210,6 +211,17 @@ struct F {
 // a punctual light (KHR_lights_punctual): position and kind (1 point, 2 spot, 3 directional),
 // the direction it shines and its range (0: none), colour times intensity, spot cone scale and offset
 struct PLight { pos: vec4f, dir: vec4f, color: vec4f, cone: vec4f }
+// the punctual lights' shadows: for each of up to 8 casting slots its light's position and kind
+// (0 none, 1 a cube of six faces, 2 one perspective map), (tan of half the map's field of
+// view, map size, normal offset, depth bias in texels); for each punctual light its slot (-1:
+// none); the atlas (columns, rows); the view-projection of every slot's faces (slot * 6 + face)
+struct LS {
+    pos: array<vec4f, 8>,
+    prm: array<vec4f, 8>,
+    slot_of: array<vec4f, 2>,
+    atlas: vec4f,
+    m: array<mat4x4f, 48>,
+}
 struct O {
     model: mat4x4f,
     normal: mat4x4f,
@@ -273,6 +285,10 @@ const PBR_WGSL: str = r"""
 @group(0) @binding(20) var smp_n: sampler;
 @group(0) @binding(21) var smp_o: sampler;
 @group(0) @binding(22) var smp_e: sampler;
+// the punctual lights' shadow maps: one depth atlas, a row of tiles for each light that casts
+// (six cube faces for a point light, one for a spotlight), and where each is
+@group(0) @binding(23) var light_atlas: texture_depth_2d;
+@group(0) @binding(24) var<uniform> ls: LS;
 
 struct V {
     @builtin(position) pos: vec4f,
@@ -385,6 +401,48 @@ fn planet_shadow(wp: vec3f) -> f32 {
     // (the overlap of two discs, approximated by a smooth step across the sun's width)
     return smoothstep(limb - sun, limb + sun, apart);
 }
+// the shadow of punctual light i at a point (1: lit), 3 x 3 filtered like the sun's: the cube
+// face the point is on (its largest axis from the light), or the spotlight's one map
+fn light_shadow(i: i32, wp: vec3f, n: vec3f, ld: vec3f) -> f32 {
+    let sl = i32(ls.slot_of[i / 4][i % 4]);
+    if (sl < 0) { return 1.0; }
+    let kind = ls.pos[sl].w;
+    let d = wp - ls.pos[sl].xyz;
+    var face = 0;
+    if (kind < 1.5) {
+        let a = abs(d);
+        if (a.x >= a.y && a.x >= a.z) { face = select(1, 0, d.x > 0.0); }
+        else if (a.y >= a.z) { face = select(3, 2, d.y > 0.0); }
+        else { face = select(5, 4, d.z > 0.0); }
+    }
+    let m = ls.m[sl * 6 + face];
+    let pr = ls.prm[sl];
+    // (a texel's size where the point is: the map's width at its distance over the map size)
+    let w0 = (m * vec4f(wp, 1.0)).w;
+    if (w0 <= 0.0) { return 1.0; }
+    let texel = 2.0 * w0 * pr.x / pr.y;
+    let slope = 1.0 - max(dot(n, ld), 0.0);
+    let p = wp + n * texel * pr.z * (0.5 + slope) + ld * texel * pr.w;
+    let lp = m * vec4f(p, 1.0);
+    if (lp.w <= 0.0) { return 1.0; }
+    let q = lp.xyz / lp.w;
+    if (abs(q.x) > 1.0 || abs(q.y) > 1.0 || q.z > 1.0 || q.z < 0.0) { return 1.0; }
+    let cols = ls.atlas.x;
+    let rows = ls.atlas.y;
+    let uv = vec2f((q.x * 0.5 + 0.5 + f32(face)) / cols, (0.5 - q.y * 0.5 + f32(sl)) / rows);
+    let step = vec2f(1.0 / (cols * pr.y), 1.0 / (rows * pr.y));
+    // (taps are kept half a texel inside the tile: a point moved by its offsets near a face's
+    // edge must not read the next tile)
+    let lo = vec2f(f32(face) / cols, f32(sl) / rows) + step * 0.5;
+    let hi = vec2f(f32(face + 1) / cols, f32(sl + 1) / rows) - step * 0.5;
+    var s = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            s += textureSampleCompareLevel(light_atlas, cmp, clamp(uv + vec2f(f32(x), f32(y)) * step, lo, hi), q.z);
+        }
+    }
+    return s / 9.0;
+}
 // glTF 2.0 appendix B: Fresnel (Schlick), GGX distribution, Smith visibility (height-correlated)
 fn d_ggx(nh: f32, a: f32) -> f32 {
     let a2 = a * a;
@@ -482,7 +540,7 @@ fn tone(c: vec3f) -> vec3f {
     if (dot(n, l) > 0.0 && f.sun_dir.w > 0.0) {
         color += direct(n, vdir, l, c_diff, f0, a, nv) * f.sun_color.rgb * sun_shadow(v.wp, normalize(v.n)) * planet_shadow(v.wp);
     }
-    // punctual lights (KHR_lights_punctual): no shadows
+    // punctual lights (KHR_lights_punctual), with shadows from those given a slot
     for (var i = 0; i < i32(f.more.z); i++) {
         let pl = f.lights[i];
         var ld = -pl.dir.xyz;
@@ -503,7 +561,7 @@ fn tone(c: vec3f) -> vec3f {
             }
         }
         if (dot(n, ld) > 0.0 && att > 0.0) {
-            color += direct(n, vdir, ld, c_diff, f0, a, nv) * pl.color.rgb * att;
+            color += direct(n, vdir, ld, c_diff, f0, a, nv) * pl.color.rgb * att * light_shadow(i, v.wp, normalize(v.n), ld);
         }
     }
     // the environment
@@ -565,6 +623,49 @@ struct DV { @builtin(position) pos: vec4f, @location(0) uv0: vec2f, @location(1)
 }
 """
 
+// the punctual lights' shadow atlas: each face drawn into its tile (its clip space scaled and
+// moved there, which keeps clipping right as it is linear in clip space), fragments outside
+// the face's own square left out
+const ATLAS_VS_WGSL: str = r"""
+struct S { vp: mat4x4f, tile: vec4f }
+@group(0) @binding(0) var<uniform> s: S;
+@group(0) @binding(1) var<uniform> o: O;
+@group(0) @binding(2) var<uniform> joints: J;
+struct TV { @builtin(position) pos: vec4f, @location(0) face: vec4f, @location(1) uv0: vec2f, @location(2) uv1: vec2f, @location(3) c: vec4f }
+@vertex fn vs_tile(i: VIn) -> TV {
+    var v: TV;
+    let c = s.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
+    v.face = c;
+    v.pos = vec4f(c.x * s.tile.x + s.tile.z * c.w, c.y * s.tile.y + s.tile.w * c.w, c.z, c.w);
+    v.uv0 = i.uv0;
+    v.uv1 = i.uv1;
+    v.c = i.c;
+    return v;
+}
+fn outside(v: TV) -> bool {
+    let q = v.face.xy / v.face.w;
+    return abs(q.x) > 1.0 || abs(q.y) > 1.0;
+}
+"""
+const ATLAS_WGSL: str = r"""
+@fragment fn fs_tile(v: TV) {
+    if (outside(v)) { discard; }
+}
+"""
+const ATLAS_CUT_WGSL: str = r"""
+@group(0) @binding(3) var base_tex: texture_2d<f32>;
+@group(0) @binding(4) var smp: sampler;
+@fragment fn fs_tile_cut(v: TV) {
+    if (outside(v)) { discard; }
+    let uv = select(v.uv0, v.uv1, o.uvs.x > 0.5);
+    let r0 = o.uvm[0];
+    let r1 = o.uvm[1];
+    let t = vec2f(dot(r0.xy, uv) + r0.z, dot(r1.xy, uv) + r1.z);
+    let a = o.base.a * textureSample(base_tex, smp, t).a * select(1.0, v.c.a, o.maps.z > 0.5);
+    if (a < o.alpha.y) { discard; }
+}
+"""
+
 // motion vectors for TAA: where each pixel's surface was in the frame before (its model
 // matrix and joints then, and the camera then), as a change of texture coordinates
 const MOTION_WGSL: str = r"""
@@ -590,6 +691,19 @@ fn prev_skin(skinned: f32, j: vec4f, w: vec4f) -> mat4x4f {
     let b = v.then.xy / v.then.w;
     // (in texture coordinates: x the same way, y down)
     return vec4f((a.x - b.x) * 0.5, (b.y - a.y) * 0.5, 0.0, 1.0);
+}
+"""
+
+// morph targets: the vertex's position in the frame before comes from a second buffer
+// (location 8), what `Renderer.morph` kept
+const MOTION_MORPH_WGSL: str = r"""
+struct MorphIn { @location(0) p: vec3f, @location(6) j: vec4f, @location(7) w: vec4f, @location(8) q: vec3f }
+@vertex fn vs_morph(i: MorphIn) -> MV {
+    var v: MV;
+    v.now = m.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
+    v.then = m.prev_vp * o.prev_model * prev_skin(o.alpha.z, i.j, i.w) * vec4f(i.q, 1.0);
+    v.pos = v.now;
+    return v;
 }
 """
 
@@ -902,6 +1016,14 @@ pub struct Object {
     /// the joints before the last `pose_joints` (skins; motion vectors)
     prev_joints: any = None,
     joint_data: f64[] = [],
+    /// morph targets (`Renderer.morph`): the positions last given and those shown at the last
+    /// `prepare`, and a vertex buffer of the positions of the frame before (motion vectors)
+    morph_pos: f64[] = [],
+    morph_shown: f64[] = [],
+    morph_version: i64 = 0,
+    morph_shown_version: i64 = 0,
+    prev_still: bool = false,
+    prev_pos: any = None,
 }
 
 /// A punctual light in a renderer (KHR_lights_punctual's kinds and units): "point" and "spot"
@@ -916,6 +1038,9 @@ pub struct PunctualLight {
     range: f64 = 0.0,
     inner_cone: f64 = 0.0,
     outer_cone: f64 = 0.7853981633974483,
+    /// casts shadows (a cube shadow map for a point light, one perspective map for a spot;
+    /// up to the renderer's `light_shadows` at once, the nearest to the camera first)
+    shadow: bool = false,
 }
 
 /// Draws objects with physically based materials, a sun with cascaded shadows and an
@@ -977,7 +1102,30 @@ pub struct Renderer {
     motion_surface: any = None,
     motion_pipe: any = None,
     motion_u: any = None,
+    motion_morph_pipe: any = None,
     prev_vp: f64[] = [],
+    /// shadows of punctual lights (`PunctualLight.shadow`): how many cast at once (up to 8;
+    /// those nearest the camera), each map's size (a cube face, or a spotlight's map), the
+    /// normal offset and the push towards the light (in texels), the maps' near plane and
+    /// their far one for lights without a range
+    light_shadows: i64 = 4,
+    light_shadow_size: i64 = 512,
+    light_normal_offset: f64 = 1.5,
+    light_depth_bias: f64 = 1.0,
+    light_near: f64 = 0.05,
+    light_far: f64 = 100.0,
+    /// the lights given a slot at the last `prepare` (their numbers), in slot order
+    casting: i64[] = [],
+    atlas: any = None,
+    atlas_rows: i64 = 0,
+    atlas_pipe: any = None,
+    atlas_cut_pipe: any = None,
+    atlas_u: any[] = [],
+    ls_u: any = None,
+    /// counts the changes made through `add`, `place`, `pose_joints`, `show` and `morph`: the
+    /// punctual lights' maps are drawn again only when it or a casting light changed
+    changes: i64 = 0,
+    light_key: f64[] = [],
 }
 
 fn white_texture(linear: bool = false) -> any = gfx.texture(tensor.from([[[1.0, 1.0, 1.0, 1.0]]]), linear: linear)
@@ -1020,6 +1168,13 @@ impl Renderer {
                 r.shadow_u.push(gfx.buffer(identity()))
             }
         }
+        // (the punctual lights' atlas is made when a light first casts; until then a map that
+        // is never read)
+        let da = gfx.surface(width: 1, height: 1, format: "depth")
+        let dp = da.pipeline(dsh, buffers: bufs)
+        da.frame { fr -> let _ = dp }
+        r.atlas = da
+        r.ls_u = gfx.buffer([0.0; 844])
         if cascades == 0 {
             // (a map that is never in shadow, for the bindings)
             let m = gfx.surface(width: 1, height: 1, format: "depth")
@@ -1067,6 +1222,7 @@ impl Renderer {
         let j = if geo.skinned { gfx.buffer([0.0; 1024]) } else { self.no_joints }
         let pj = if geo.skinned { gfx.buffer([0.0; 1024]) } else { self.no_joints }
         self.objects.push(Object { geo: geo, mat: mat, model: model, uniforms: gfx.buffer([0.0; 116]), joints: j, prev_joints: pj })
+        self.changes += 1
         return self.objects.len() - 1
     }
 
@@ -1074,6 +1230,7 @@ impl Renderer {
     pub fn place(mut self, i: i64, model: f64[]) {
         self.objects[i].model = model
         self.objects[i].dirty = true
+        self.changes += 1
     }
 
     /// The joint matrices of a skinned object (up to 64).
@@ -1088,11 +1245,33 @@ impl Renderer {
         let before = if self.objects[i].joint_data.len() == 1024 { self.objects[i].joint_data } else { d }
         self.objects[i].prev_joints.write(before)
         self.objects[i].joints.write(d)
+        self.changes += 1
         self.objects[i].joint_data = d
+    }
+
+    /// New vertices for object `i` whose morph targets moved them (`vertices` as `geometry`
+    /// interleaves them, `positions` the morphed positions, 3 numbers a vertex): written into
+    /// its vertex buffer, and the positions kept so that `motion()` knows where each vertex was
+    /// at the `prepare` before.
+    pub fn morph(mut self, i: i64, vertices: any, positions: f64[]) {
+        self.objects[i].geo.vertices.write(vertices)
+        if self.objects[i].prev_pos == None {
+            // (the first positions given: nothing moved yet)
+            self.objects[i].prev_pos = gfx.buffer(positions)
+            self.objects[i].morph_shown = positions
+            self.objects[i].prev_still = true
+            self.objects[i].morph_version += 1
+            self.objects[i].morph_shown_version = self.objects[i].morph_version
+        } else {
+            self.objects[i].morph_version += 1
+        }
+        self.objects[i].morph_pos = positions
+        self.changes += 1
     }
 
     pub fn show(mut self, i: i64, visible: bool) {
         self.objects[i].visible = visible
+        self.changes += 1
     }
 
     pub fn select(mut self, i: i64, on: bool = true) {
@@ -1156,6 +1335,8 @@ impl Renderer {
             + [self.planet_center[0], self.planet_center[1], self.planet_center[2], self.planet_radius]
             + [self.sun_angle, self.cascade_blend, min(self.lights.len(), 8) as f64, 1.0]
             + self.light_uniforms())
+        let casters = self.light_slots(camera)
+        if casters.len() > 0 && self.atlas_rows < min(self.light_shadows, 8) { self.make_atlas() }
         for i in 0..self.objects.len() {
             // (the model matrix of the frame before, for motion vectors)
             let ob = self.objects[i]
@@ -1164,6 +1345,18 @@ impl Renderer {
                 self.objects[i].prev_model = before
                 self.objects[i].shown = ob.model
                 self.objects[i].dirty = true
+            }
+            // (morphed positions: those shown at the last prepare become the frame before's)
+            if ob.prev_pos != None {
+                if ob.morph_version != ob.morph_shown_version {
+                    ob.prev_pos.write(ob.morph_shown)
+                    self.objects[i].morph_shown = ob.morph_pos
+                    self.objects[i].morph_shown_version = ob.morph_version
+                    self.objects[i].prev_still = false
+                } else if !ob.prev_still {
+                    ob.prev_pos.write(ob.morph_pos)
+                    self.objects[i].prev_still = true
+                }
             }
             if self.objects[i].dirty {
                 self.objects[i].uniforms.write(self.object_uniforms(self.objects[i]))
@@ -1184,6 +1377,161 @@ impl Renderer {
                     if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
                     if ob.mat.alpha_mode == "MASK" {
                         // (alpha-masked casters cut holes in their shadows)
+                        fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)])
+                    } else {
+                        fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints])
+                    }
+                }
+            }
+        }
+        self.light_shadow_pass()
+    }
+
+    /// Which lights cast shadows this frame: those with `shadow: true` (points and spots), the
+    /// nearest to the camera first, at most `light_shadows`.
+    fn light_slots(mut self, camera: Camera) -> i64[] {
+        var want: (f64, i64)[] = []
+        for (k, l) in self.lights.enumerate() {
+            if k >= 8 || !l.shadow || l.kind == "directional" { continue }
+            want.push((length3(sub3(l.position, camera.eye)), k))
+        }
+        want.sort_by_key(|x| x.0)
+        var out: i64[] = []
+        for (_, k) in want {
+            if out.len() < min(self.light_shadows, 8) { out.push(k) }
+        }
+        self.casting = out
+        return out
+    }
+
+    /// The atlas of the punctual lights' maps: 6 tiles across (a cube's faces), a row for each
+    /// slot; every object's bindings are made again with it.
+    fn make_atlas(mut self) {
+        let rows = min(self.light_shadows, 8)
+        let size = self.light_shadow_size
+        let a = gfx.surface(width: size * 6, height: size * rows, format: "depth")
+        let bufs = [vertex_attrs()]
+        self.atlas_pipe = a.pipeline(gfx.shader(COMMON_WGSL + ATLAS_VS_WGSL + ATLAS_WGSL), buffers: bufs, cull: "none", vertex: "vs_tile", fragment: "fs_tile")
+        self.atlas_cut_pipe = a.pipeline(gfx.shader(COMMON_WGSL + ATLAS_VS_WGSL + ATLAS_CUT_WGSL), buffers: bufs, cull: "none", vertex: "vs_tile", fragment: "fs_tile_cut")
+        var us: any[] = []
+        for _ in 0..rows * 6 { us.push(gfx.buffer([0.0; 20])) }
+        self.atlas_u = us
+        self.atlas = a
+        self.atlas_rows = rows
+        for i in 0..self.objects.len() { self.objects[i].binding = None }
+    }
+
+    /// The faces of light `k`'s map: (view-projection, the axis it looks along), and the tan
+    /// of half its field of view. A point light (or a spot wider than 69 degrees) gets a
+    /// cube's six faces (+x, -x, +y, -y, +z, -z), a spot one map around its cone; each 4
+    /// texels wider on every side than it needs, so the 3 x 3 filter of a point moved by its
+    /// offsets still reads the face's own texels.
+    fn light_faces(self, k: i64) -> ((f64[], f64[])[], f64) {
+        let l = self.lights[k]
+        let size = self.light_shadow_size as f64
+        let far = if l.range > 0.0 { l.range } else { self.light_far }
+        let p = l.position
+        var out: (f64[], f64[])[] = []
+        if l.kind == "spot" && l.outer_cone <= 1.2 {
+            let t = tan(l.outer_cone) * size / (size - 8.0)
+            let dir = unit3(l.direction)
+            let up = if abs(dir[1]) > 0.99 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }
+            out.push((mul(perspective(2.0 * atan(t), 1.0, self.light_near, far), look_at(p, add3(p, dir), up)), dir))
+            return (out, t)
+        }
+        let t = size / (size - 8.0)
+        let proj = perspective(2.0 * atan(t), 1.0, self.light_near, far)
+        for (ax, up) in [([1.0, 0.0, 0.0], [0.0, -1.0, 0.0]), ([-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), ([0.0, -1.0, 0.0], [0.0, 0.0, -1.0]), ([0.0, 0.0, 1.0], [0.0, -1.0, 0.0]), ([0.0, 0.0, -1.0], [0.0, -1.0, 0.0])] {
+            out.push((mul(proj, look_at(p, add3(p, ax), up)), ax))
+        }
+        return (out, t)
+    }
+
+    /// Draw the punctual lights' shadow maps (the lights in `casting`) and write where they are;
+    /// nothing when no object or casting light changed since the last time.
+    fn light_shadow_pass(mut self) {
+        var key = [self.changes as f64, self.light_shadow_size as f64, self.light_normal_offset, self.light_depth_bias, self.light_near, self.light_far, self.atlas_rows as f64]
+        for k in self.casting {
+            let l = self.lights[k]
+            key = key + [k as f64, if l.kind == "spot" { 2.0 } else { 1.0 }, l.range, l.outer_cone] + l.position + l.direction
+        }
+        if key == self.light_key { return }
+        self.light_key = key
+        var pos: f64[] = []
+        var prm: f64[] = []
+        var slot_of = [-1.0; 8]
+        var mats: f64[] = []
+        var jobs: (any, i64, f64[], f64, f64[], f64)[] = []
+        let size = self.light_shadow_size
+        let rows = self.atlas_rows
+        for sl in 0..8 {
+            if sl >= self.casting.len() {
+                pos = pos + [0.0, 0.0, 0.0, 0.0]
+                prm = prm + [0.0, 0.0, 0.0, 0.0]
+                mats = mats + [0.0; 96]
+                continue
+            }
+            let k = self.casting[sl]
+            let l = self.lights[k]
+            slot_of[k] = sl as f64
+            let (faces, t) = self.light_faces(k)
+            pos = pos + [l.position[0], l.position[1], l.position[2], if faces.len() == 6 { 1.0 } else { 2.0 }]
+            prm = prm + [t, size as f64, self.light_normal_offset, self.light_depth_bias]
+            let reach = if l.range > 0.0 { l.range } else { self.light_far }
+            for fi in 0..6 {
+                if fi < faces.len() {
+                    let (vp, ax) = faces[fi]
+                    mats = mats + vp
+                    // (the face's clip space scaled into its tile: column fi, row sl)
+                    let u = self.atlas_u[sl * 6 + fi]
+                    u.write(vp + [1.0 / 6.0, 1.0 / (rows as f64), (2.0 * (fi as f64) + 1.0) / 6.0 - 1.0, 1.0 - (1.0 + 2.0 * (sl as f64)) / (rows as f64)])
+                    jobs.push((u, k, ax, if faces.len() == 6 { 1.0 } else { 0.0 }, l.position, reach))
+                } else {
+                    mats = mats + [0.0; 16]
+                }
+            }
+        }
+        self.ls_u.write(pos + prm + slot_of + [6.0, max(rows, 1) as f64, 0.0, 0.0] + mats)
+        if jobs.len() == 0 { return }
+        // (each object's bounding sphere, to leave out the lights and faces it cannot be seen in)
+        var spheres: (f64[], f64)[] = []
+        for ob in self.objects {
+            let c = transform_point(ob.model, scale3(add3(ob.geo.min, ob.geo.max), 0.5))
+            let m = ob.model
+            let sc = max(length3([m[0], m[1], m[2]]), max(length3([m[4], m[5], m[6]]), length3([m[8], m[9], m[10]])))
+            let rad = if ob.geo.skinned { 1e30 } else { length3(sub3(ob.geo.max, ob.geo.min)) * 0.5 * sc }
+            spheres.push((c, rad))
+        }
+        // (the objects within each light's reach, found once per light)
+        var near: map<i64, i64[]> = {}
+        for (u, k, ax, cube, lp, reach) in jobs {
+            if k in near { continue }
+            var ids: i64[] = []
+            for (oi, ob) in self.objects.enumerate() {
+                if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
+                let (c, rad) = spheres[oi]
+                if length3(sub3(c, lp)) - rad <= reach { ids.push(oi) }
+            }
+            near[k] = ids
+        }
+        let pipe = self.atlas_pipe
+        let cut = self.atlas_cut_pipe
+        let me = self
+        self.atlas.frame { fr ->
+            for (u, k, ax, cube, lp, reach) in jobs {
+                for oi in near[k] {
+                    let (c, rad) = spheres[oi]
+                    let d = sub3(c, lp)
+                    let along = dot3(d, ax)
+                    if along + rad < 0.0 { continue }
+                    if cube > 0.5 {
+                        // (outside the face's pyramid: across it farther than along it)
+                        let side = sub3(d, scale3(ax, along))
+                        let lim = along * 1.02 + rad * 1.4143
+                        if abs(side[0]) > lim || abs(side[1]) > lim || abs(side[2]) > lim { continue }
+                    }
+                    let ob = me.objects[oi]
+                    if ob.mat.alpha_mode == "MASK" {
                         fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)])
                     } else {
                         fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints])
@@ -1230,7 +1578,8 @@ impl Renderer {
             m.occlusion_texture ?? self.white, m.emissive_texture ?? self.white, self.sampler_of(m, 0),
             sm[0], sm[min(1, k - 1)], sm[min(2, k - 1)], sm[min(3, k - 1)], self.cmp,
             self.env.irradiance, self.env.specular, self.lut, self.env_sampler, self.clamp_sampler,
-            self.sampler_of(m, 1), self.sampler_of(m, 2), self.sampler_of(m, 3), self.sampler_of(m, 4)]
+            self.sampler_of(m, 1), self.sampler_of(m, 2), self.sampler_of(m, 3), self.sampler_of(m, 4),
+            self.atlas, self.ls_u]
     }
 
     /// Draw everything in frame `f` (of the renderer's surface): opaque things first, then
@@ -1315,6 +1664,7 @@ impl Renderer {
         if self.motion_surface == None || self.motion_surface.width != w || self.motion_surface.height != h {
             self.motion_surface = gfx.surface(width: w, height: h, format: "rgba16f")
             self.motion_pipe = self.motion_surface.pipeline(gfx.shader(COMMON_WGSL + MOTION_WGSL), buffers: [vertex_attrs()], depth: true, cull: "none")
+            self.motion_morph_pipe = self.motion_surface.pipeline(gfx.shader(COMMON_WGSL + MOTION_WGSL + MOTION_MORPH_WGSL), buffers: [vertex_attrs(), ["f32x3"]], depth: true, cull: "none", vertex: "vs_morph", fragment: "fs")
             self.motion_u = gfx.buffer([0.0; 32])
         }
         let vp = self.camera.steady().view_proj()
@@ -1322,12 +1672,17 @@ impl Renderer {
         self.motion_u.write(vp + before)
         self.prev_vp = vp
         let pipe = self.motion_pipe
+        let mpipe = self.motion_morph_pipe
         let u = self.motion_u
         let obs = self.objects
         self.motion_surface.frame(clear: [0.0, 0.0, 0.0, 0.0]) { fr ->
             for ob in obs {
                 if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
-                fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.prev_joints])
+                if ob.prev_pos != None {
+                    fr.draw(mpipe, vertices: [ob.geo.vertices, ob.prev_pos], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.prev_joints])
+                } else {
+                    fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.prev_joints])
+                }
             }
         }
         return self.motion_surface

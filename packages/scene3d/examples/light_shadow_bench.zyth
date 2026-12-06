@@ -1,0 +1,59 @@
+// The cost of punctual lights' shadows (item 139), off screen at 1280 x 720:
+//   zyth run examples/light_shadow_bench.zyth
+// 101 objects (looks_bench's scene) lit by 4 point lights or 4 spotlights, without and with
+// their shadows (maps of 512 and 1024), the lights still (the maps are kept) or moving a little
+// every frame (the maps drawn again every frame). Each figure is the time of 30 frames ended by reading
+// the picture back, divided by 30, minus one read-back alone.
+use zyth.gfx
+use zyth.time
+use scene3d.{cube, plane, sphere, translate, scale}
+use scene3d.pbr.{Renderer, Camera, Environment, PunctualLight, material, geometry_of}
+
+print("~adapter: {gfx.adapter()}")
+let W = 1280
+let H = 720
+let hdr = gfx.surface(width: W, height: H, format: "rgba16f")
+var t0 = time.now()
+hdr.read()
+let read_ms = (time.now() - t0) * 1000.0
+let env = Environment.uniform([0.05, 0.05, 0.05])
+fn scene(kind: str, shadows: bool, size: i64) -> Renderer {
+    var r = Renderer.new(hdr, cascades: 0)
+    r.sun([0.4, 0.6, 0.3], intensity: 0.0)
+    r.environment(env)
+    r.light_shadow_size = size
+    r.add(geometry_of(plane()), material(base_color: [0.3, 0.4, 0.2, 1.0], roughness: 0.9), model: scale(300.0))
+    let c = geometry_of(cube())
+    let s = geometry_of(sphere(rings: 24, segments: 32))
+    for i in 0..100 {
+        let x = ((i % 20) as f64) * 4.0 - 40.0
+        let z = ((i / 20) as f64) * 4.0 - 40.0
+        r.add(if i % 2 == 0 { c } else { s }, material(base_color: [0.8, 0.5, 0.3, 1.0], roughness: 0.4), model: translate(x, 0.5, z))
+    }
+    for k in 0..4 {
+        r.light(PunctualLight { kind: kind, position: [(k as f64) * 16.0 - 30.0, 4.0, -24.0], direction: [0.0, -1.0, 0.0], intensity: 80.0, range: 20.0, outer_cone: 0.9, shadow: shadows })
+    }
+    return r
+}
+let cam = Camera { eye: [30.0, 18.0, 40.0], target: [0.0, 0.0, 0.0], fov: 0.8, aspect: 1280.0 / 720.0, near: 0.5, far: 1000.0 }
+for kind in ["point", "spot"] {
+    for (shadows, size, moving) in [(false, 512, false), (true, 512, false), (true, 512, true), (true, 1024, true)] {
+        var r = scene(kind, shadows, size)
+        for _ in 0..3 {
+            r.prepare(cam)
+            hdr.frame { g -> r.draw(g) }
+        }
+        hdr.read()
+        t0 = time.now()
+        for i in 0..30 {
+            if moving {
+                for k in 0..4 { r.move_light(k, [(k as f64) * 16.0 - 30.0 + 0.01 * (i as f64), 4.0, -24.0]) }
+            }
+            r.prepare(cam)
+            hdr.frame { g -> r.draw(g) }
+        }
+        hdr.read()
+        let ms = round(max((time.now() - t0) * 1000.0 / 30.0 - read_ms / 30.0, 0.0), 2)
+        print("101 objects, 4 {kind} lights{if shadows { ", shadows of {size}{if moving { ", moving" } else { ", still" }}" } else { ", no shadows" }}: {ms} ms a frame")
+    }
+}

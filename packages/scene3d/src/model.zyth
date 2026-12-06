@@ -11,7 +11,8 @@
 //! normal, metal/roughness and occlusion maps. Each texture is sampled with its own sampler and
 //! texture transform (KHR_texture_transform). Primitives with a normal map but no tangents get
 //! MikkTSpace tangents (`gfx.tangents`), as glTF asks. Morph targets are applied on the CPU
-//! when their weights change (the vertex buffer is written again); the file's punctual lights
+//! when their weights change (the vertex buffer is written again through `Renderer.morph`,
+//! which keeps the positions before for motion vectors); the file's punctual lights
 //! (KHR_lights_punctual) are added to the renderer and follow their nodes; `m.camera(k)` gives
 //! the file's cameras.
 
@@ -199,7 +200,7 @@ impl Model {
                 let w = self.weights[p.node]
                 if prim.targets.len() > 0 && w != p.weights {
                     let (pos, nor, tan) = self.gltf.morphed(prim, w)
-                    r.objects[p.object].geo.vertices.write(morph_vertices(prim, pos, nor, tan))
+                    r.morph(p.object, morph_vertices(prim, pos, nor, tan), pos)
                     self.parts[pi].weights = w
                 }
             }

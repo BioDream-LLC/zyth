@@ -1,0 +1,225 @@
+// Motion vectors for morph targets (item 140): `Renderer.morph` (what Model uses when a mesh's
+// weights change) keeps the positions of the frame before, and `motion()` draws how far each
+// pixel's surface moved from them. Khronos's AnimatedMorphCube is morphed between two times;
+// at the pixel nearest the centre of each triangle seen, the motion vector is compared with the
+// CPU's morphed vertices then and now (the pixel's point on the triangle now, by perspective
+// correct barycentric coordinates, and the same point on the triangle then). Then TAA on the
+// morphing cube, with and without the morph's motion.
+use zyth.gfx
+use scene3d.gltf
+use scene3d.model.{Model}
+use scene3d.pbr.{Renderer, Camera, Environment}
+use scene3d.post.{Post}
+use scene3d.mat.{project, transform_point, mul_vec, sub3, cross3, dot3, add3, scale3}
+
+fn load(p: str) -> any {
+    let r = gltf.load(p)
+    if r.is_ok() { return r.unwrap() }
+    return gltf.load("tests/" + p).unwrap()
+}
+let g = load("assets/khronos/AnimatedMorphCube/glTF-Binary/AnimatedMorphCube.glb")
+let node = g.scene_nodes().filter(|k| g.nodes[k].mesh >= 0)[0]
+let prim = g.meshes[g.nodes[node].mesh].primitives[0]
+let W = 64
+let s = gfx.surface(width: W, height: W, format: "rgba16f")
+var r = Renderer.new(s, cascades: 0)
+r.environment(Environment.uniform([1.0, 1.0, 1.0]))
+var m = Model.new(r, g)
+let cam = Camera { eye: [2.2, 1.8, 4.5], target: [0.0, 0.0, 0.0], fov: 0.6, width: 64.0, height: 64.0 }
+let vp = cam.view_proj()
+
+// the vertices at time t, in the world (the morphed positions placed by the node)
+fn corners(t: f64) -> f64[][] {
+    let (pos, _, _) = g.morphed(prim, g.morph_weights(0, t)[node])
+    let mt = g.pose(0, t)[node]
+    var out: f64[][] = []
+    for i in 0..pos.len() / 3 { out.push(transform_point(mt, [pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]])) }
+    return out
+}
+// (screen x, y in pixels and clip w)
+fn screen(p: f64[]) -> f64[] {
+    let c = mul_vec(vp, [p[0], p[1], p[2], 1.0])
+    return [(c[0] / c[3] * 0.5 + 0.5) * (W as f64), (0.5 - c[1] / c[3] * 0.5) * (W as f64), c[3]]
+}
+
+var worst = 0.0
+var biggest = 0.0
+var n = 0
+for (t0, t1) in [(0.4, 0.5), (1.2, 1.35), (2.0, 2.1), (2.8, 2.9), (3.5, 3.7)] {
+    m.animate(r, 0, t0)
+    r.prepare(cam)
+    let _ = r.motion()
+    m.animate(r, 0, t1)
+    r.prepare(cam)
+    let mo = r.motion().read()
+    let a = corners(t0)
+    let b = corners(t1)
+    var tri = 0
+    while tri + 2 < prim.indices.len() {
+        let ia = prim.indices[tri]
+        let ib = prim.indices[tri + 1]
+        let ic = prim.indices[tri + 2]
+        tri += 3
+        // (only triangles facing the camera: the cube stays convex as it morphs)
+        let nrm = cross3(sub3(b[ib], b[ia]), sub3(b[ic], b[ia]))
+        let mid = scale3(add3(add3(b[ia], b[ib]), b[ic]), 1.0 / 3.0)
+        if dot3(nrm, sub3(cam.eye, mid)) <= 0.0 { continue }
+        let p = [screen(b[ia]), screen(b[ib]), screen(b[ic])]
+        let q = [screen(a[ia]), screen(a[ib]), screen(a[ic])]
+        let d = (p[1][1] - p[2][1]) * (p[0][0] - p[2][0]) + (p[2][0] - p[1][0]) * (p[0][1] - p[2][1])
+        if abs(d) < 1.0 { continue }
+        // (the pixels nearest the centre and nearer each corner)
+        for bc in [[1.0, 1.0, 1.0], [4.0, 1.0, 1.0], [1.0, 4.0, 1.0], [1.0, 1.0, 4.0]] {
+            let sum = bc[0] + bc[1] + bc[2]
+            let c = [(bc[0] * p[0][0] + bc[1] * p[1][0] + bc[2] * p[2][0]) / sum, (bc[0] * p[0][1] + bc[1] * p[1][1] + bc[2] * p[2][1]) / sum]
+            let px = [floor(c[0]) + 0.5, floor(c[1]) + 0.5]
+            let u = ((p[1][1] - p[2][1]) * (px[0] - p[2][0]) + (p[2][0] - p[1][0]) * (px[1] - p[2][1])) / d
+            let v = ((p[2][1] - p[0][1]) * (px[0] - p[2][0]) + (p[0][0] - p[2][0]) * (px[1] - p[2][1])) / d
+            let w = 1.0 - u - v
+            if u < 0.05 || v < 0.05 || w < 0.05 { continue }
+            // (perspective correct: screen barycentrics over each corner's w)
+            let k = u / p[0][2] + v / p[1][2] + w / p[2][2]
+            let la = [u / p[0][2] / k, v / p[1][2] / k, w / p[2][2] / k]
+            let then = add3(add3(scale3(a[ia], la[0]), scale3(a[ib], la[1])), scale3(a[ic], la[2]))
+            let tp = screen(then)
+            let want = [px[0] - tp[0], px[1] - tp[1]]
+            let got = [mo[px[1] as i64, px[0] as i64, 0].item() as f64 * (W as f64), mo[px[1] as i64, px[0] as i64, 1].item() as f64 * (W as f64)]
+            n += 1
+            biggest = max(biggest, abs(want[0]) + abs(want[1]))
+            worst = max(worst, max(abs(got[0] - want[0]), abs(got[1] - want[1])))
+        }
+    }
+}
+print("~morph motion: {n} pixels, largest motion {round(biggest, 2)} px, largest difference {round(worst, 4)} px")
+print("AnimatedMorphCube morphing at 5 times: motion vectors at {n > 40} pixels of triangles seen within 0.05 pixels of the CPU's morphed vertices: {worst < 0.05}; some move by more than a pixel: {biggest > 1.0}")
+
+// still weights: the motion is 0 at the next prepare (the positions then are those now)
+m.animate(r, 0, 3.7)
+r.prepare(cam)
+let still = r.motion().read()
+var most = 0.0
+for y in 0..W {
+    for x in 0..W { most = max(most, abs(still[y, x, 0].item() as f64) + abs(still[y, x, 1].item() as f64)) }
+}
+print("the weights held: no motion at the next frame: {most < 1e-6}")
+
+// TAA on a morphing card: a striped card of 8 x 8 squares whose morph target stretches and
+// slides it (each vertex moves by its own amount, so no model matrix could say it), a still
+// camera, 24 frames; then against the last frame drawn at 512 x 512 and averaged in blocks of
+// 8 x 8. With the morph's motion (`morph` keeps the positions before) and without it (the
+// positions before forgotten every frame: the motion is then that of the model matrix alone, 0,
+// as before item 140)
+use scene3d.pbr.{Material, geometry}
+use scene3d.{translate}
+let out = gfx.surface(width: W, height: W, format: "rgba8")
+var base: f64[] = []
+var delta: f64[] = []
+var uvs: f64[] = []
+var nor: f64[] = []
+var idx: i64[] = []
+for j in 0..9 {
+    for i in 0..9 {
+        let x = (i as f64) / 8.0 - 0.5
+        let y = (j as f64) / 8.0 - 0.5
+        base = base + [x, y, 0.0]
+        // (the target: right and up, more at the top right)
+        delta = delta + [0.3 + 0.4 * (y + 0.5), 0.15 * (x + 0.5), 0.0]
+        uvs = uvs + [(i as f64) / 8.0, 1.0 - (j as f64) / 8.0]
+        nor = nor + [0.0, 0.0, 1.0]
+    }
+}
+for j in 0..8 {
+    for i in 0..8 {
+        let a = j * 9 + i
+        idx = idx + [a, a + 1, a + 10, a, a + 10, a + 9]
+    }
+}
+fn morphed(w: f64) -> f64[] {
+    var p = base
+    for k in 0..p.len() { p[k] += w * delta[k] }
+    return p
+}
+fn verts(p: f64[]) -> any = gfx.interleave([[p, 3, [0.0, 0.0, 0.0]], [nor, 3, [0.0, 0.0, 1.0]], [uvs, 2, [0.0, 0.0]], [[], 2, [0.0, 0.0]], [[], 4, [1.0, 0.0, 0.0, 1.0]], [[], 4, [1.0, 1.0, 1.0, 1.0]], [[], 4, [0.0, 0.0, 0.0, 0.0]], [[], 4, [0.0, 0.0, 0.0, 0.0]]], p.len() / 3)
+fn stripes(n: i64) -> any {
+    var row: f64[][] = []
+    for i in 0..n {
+        let v = if i % 2 == 0 { 1.0 } else { 0.0 }
+        row.push([v, v, v, 1.0])
+    }
+    return gfx.texture(tensor.from([row]), linear: true)
+}
+let card_mat = Material { base_color: [1.0, 1.0, 1.0, 1.0], unlit: true, base_texture: stripes(11), sampler: gfx.sampler(filter: "nearest", wrap: "clamp") }
+let ccam = Camera { eye: [0.25, 0.1, 2.2], target: [0.25, 0.1, 0.0], fov: 0.9, width: 64.0, height: 64.0 }
+let frames = 24
+// (the weight at frame k: from 0 to 1 over the frames)
+fn weight(k: i64) -> f64 = (k as f64) / (frames as f64)
+fn card_renderer(sf: any) -> (Renderer, i64) {
+    var rr = Renderer.new(sf, cascades: 0)
+    let k = rr.add(geometry(morphed(0.0), idx, normals: nor, uvs: uvs), card_mat)
+    return (rr, k)
+}
+let big = gfx.surface(width: 512, height: 512, format: "rgba16f")
+var (rb, kb) = card_renderer(big)
+rb.morph(kb, verts(morphed(weight(frames))), morphed(weight(frames)))
+rb.prepare(ccam)
+big.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rb.draw(f) }
+var ss = big.read()[0..512, 0..512, 0].reshape(64, 8, 64, 8).mean(dim: 3).mean(dim: 1)
+fn err(px: any) -> f64 {
+    var e = 0.0
+    for y in 0..64 {
+        for x in 0..64 { e += abs((px[y, x, 0].item() as f64) / 255.0 - (ss[y, x].item() as f64)) }
+    }
+    return e
+}
+// mode 0: morphed without the motion before, 1: morphed with it, 2: a morph that only slides
+// the card (by `slide` a frame), 3: the same slide by the model matrix
+fn taa(mode: i64, slide: f64) -> f64 {
+    var post = Post.new(out)
+    post.tonemap = "none"
+    post.taa = true
+    var (rr, k) = card_renderer(post.hdr)
+    for f in 0..frames + 1 {
+        if mode == 0 { rr.objects[k].prev_pos = None }
+        if mode < 2 {
+            let p = morphed(weight(f))
+            rr.morph(k, verts(p), p)
+        } else if mode == 2 {
+            var p = base
+            for i in 0..p.len() / 3 { p[i * 3] += slide * (f as f64) }
+            rr.morph(k, verts(p), p)
+        } else {
+            rr.place(k, translate(slide * (f as f64), 0.0, 0.0))
+        }
+        var c = ccam
+        c.jitter = post.jitter()
+        rr.prepare(c)
+        post.hdr.frame(clear: [0.0, 0.0, 0.0, 1.0]) { g -> rr.draw(g) }
+        let d = rr.depth()
+        let mo = rr.motion()
+        out.frame { g -> post.apply(g, c, depth: d, motion: mo) }
+    }
+    return err(out.read())
+}
+var p0 = Post.new(out)
+p0.tonemap = "none"
+var (r0, k0) = card_renderer(p0.hdr)
+r0.morph(k0, verts(morphed(weight(frames))), morphed(weight(frames)))
+r0.prepare(ccam)
+p0.hdr.frame(clear: [0.0, 0.0, 0.0, 1.0]) { g -> r0.draw(g) }
+out.frame { g -> p0.apply(g, ccam) }
+let e_plain = err(out.read())
+let e_without = taa(0, 0.0)
+let e_with = taa(1, 0.0)
+print("~TAA on a morphing striped card, error against 64 samples a pixel: without the morph's motion {round(e_without / e_plain, 2)} of the plain picture's, with it {round(e_with / e_plain, 2)}")
+print("TAA on a morphing striped card: smaller error with the morph's motion vectors (under 0.8 of without): {e_with < 0.8 * e_without}")
+// (the reference for the slides: the card moved by 24 slides)
+let slide = 0.03
+rb.morph(kb, verts(base), base)
+rb.place(kb, translate(slide * (frames as f64), 0.0, 0.0))
+rb.prepare(ccam)
+big.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rb.draw(f) }
+ss = big.read()[0..512, 0..512, 0].reshape(64, 8, 64, 8).mean(dim: 3).mean(dim: 1)
+let e_slide_morph = taa(2, slide)
+let e_slide_model = taa(3, slide)
+print("~a slide by morph and by model matrix: errors {round(e_slide_morph, 2)} and {round(e_slide_model, 2)}")
+print("a card slid by its vertices (morph) gets the TAA picture of one slid by its model matrix (errors within 5%): {abs(e_slide_morph / e_slide_model - 1.0) < 0.05}")

@@ -1,0 +1,59 @@
+// The sky's cost with Hillaire's lookup tables (item 138, `sky.tables`, the default) and
+// marched per pixel (`sky.tables = false`), off screen on an rgba16f surface:
+//   zyth run examples/sky_bench.zyth
+// Each figure is the time of 60 frames that draw only the sky, ended by reading the picture
+// back, divided by 60, minus one read-back alone. "Tables" includes making the sky-view table
+// (192 x 108) every frame.
+use zyth.gfx
+use zyth.time
+use scene3d.{mul, perspective, look_at}
+use scene3d.sky.{Sky, Earth, transmittance_table}
+
+print("~adapter: {gfx.adapter()}")
+let t0 = time.now()
+let tr = transmittance_table()
+tr.read()
+print("transmittance table (256 x 64, made once per Sky): {round((time.now() - t0) * 1000.0, 1)} ms")
+let frames = 60
+for (w, h) in [(1280, 720), (1920, 1080)] {
+    let s = gfx.surface(width: w, height: h, format: "rgba16f")
+    var t = time.now()
+    s.read()
+    let read_ms = (time.now() - t) * 1000.0
+    // (an empty frame: what a frame costs whatever it draws)
+    t = time.now()
+    for _ in 0..frames { s.frame { f -> let _ = f } }
+    s.read()
+    print("{w} x {h}, an empty frame: {round(max((time.now() - t) * 1000.0 / (frames as f64) - read_ms / (frames as f64), 0.0), 2)} ms")
+    // from the ground: a flat local scene (Sky.local), the camera 20 m up looking at the horizon
+    var local = Sky.local(s)
+    let vp = mul(perspective(0.9, (w as f64) / (h as f64), 0.1, 10000.0), look_at([0.0, 20.0, 0.0], [10.0, 22.0, -30.0], [0.0, 1.0, 0.0]))
+    // from space: the globe with the haze over it
+    var sky = Sky.new(s)
+    var earth = Earth.new(s)
+    let far = [3.0 * 6360.0, 0.0, 0.0]
+    let svp = mul(perspective(0.8, (w as f64) / (h as f64), 100.0, 100000.0), look_at(far, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]))
+    for on in [false, true] {
+        local.tables = on
+        sky.tables = on
+        let lk = local
+        let sk = sky
+        for k in 0..2 {
+            for _ in 0..3 {
+                if k == 0 { s.frame { f -> lk.draw(f, vp, [0.0, 20.0, 0.0], [0.3, 0.2, -1.0]) } } else { s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> sk.draw(f, svp, far, [0.3, 1.0, 0.2])
+                    earth.draw(f, svp, [0.3, 1.0, 0.2])
+                    sk.haze(f, svp, far, [0.3, 1.0, 0.2]) } }
+            }
+            s.read()
+            t = time.now()
+            for _ in 0..frames {
+                if k == 0 { s.frame { f -> lk.draw(f, vp, [0.0, 20.0, 0.0], [0.3, 0.2, -1.0]) } } else { s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> sk.draw(f, svp, far, [0.3, 1.0, 0.2])
+                    earth.draw(f, svp, [0.3, 1.0, 0.2])
+                    sk.haze(f, svp, far, [0.3, 1.0, 0.2]) } }
+            }
+            s.read()
+            let ms = round(max((time.now() - t) * 1000.0 / (frames as f64) - read_ms / (frames as f64), 0.0), 2)
+            print("{w} x {h}, {if k == 0 { "from the ground" } else { "from space (sky, globe and haze)" }}, {if on { "tables" } else { "marched per pixel" }}: {ms} ms a frame")
+        }
+    }
+}

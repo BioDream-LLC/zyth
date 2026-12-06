@@ -1,0 +1,252 @@
+// Shadows from point lights and spotlights (item 139): a point light's cube shadow map (six
+// faces in one atlas), a spotlight's one perspective map, soft edges from the same 3 x 3 filter
+// as the sun's, and the limit on how many lights cast at once. Every scene is made of cubes
+// (boxes), so where a shadow falls is known exactly: a point is in shadow when the segment from
+// it to the light passes through a box. Points near a shadow's edge (where a neighbour 0.1
+// away disagrees), where a box stands on the floor, and points the camera cannot see are left out. Each point's light is
+// compared with the same frame drawn without shadows (only the punctual lights light it).
+use zyth.gfx
+use scene3d.{cube, mul, translate, scale, perspective, look_at}
+use scene3d.mat.{project, sub3, add3, scale3, length3}
+use scene3d.pbr.{Renderer, Camera, Environment, PunctualLight, material, geometry_of}
+
+let W = 128
+let s = gfx.surface(width: W, height: W, format: "rgba16f")
+let box_geo = geometry_of(cube())
+let grey = material(base_color: [0.6, 0.6, 0.6, 1.0], roughness: 1.0)
+
+// a box: centre and half size (a cube scaled)
+struct Box { c: f64[], h: f64 }
+fn add_box(r: mut Renderer, b: Box) {
+    r.add(box_geo, grey, model: mul(translate(b.c[0], b.c[1], b.c[2]), scale(b.h * 2.0)))
+}
+// where the segment from a to b enters box k, as a fraction of the way (none: 2)
+fn hit(a: f64[], b: f64[], k: Box) -> f64 {
+    var t0 = 0.0
+    var t1 = 1.0
+    for i in 0..3 {
+        let d = b[i] - a[i]
+        let lo = k.c[i] - k.h
+        let hi = k.c[i] + k.h
+        if abs(d) < 1e-12 {
+            if a[i] < lo || a[i] > hi { return 2.0 }
+            continue
+        }
+        var ta = (lo - a[i]) / d
+        var tb = (hi - a[i]) / d
+        if ta > tb {
+            let x = ta
+            ta = tb
+            tb = x
+        }
+        t0 = max(t0, ta)
+        t1 = min(t1, tb)
+        if t0 > t1 { return 2.0 }
+    }
+    return t0
+}
+// in shadow: the segment from p to the light passes through a box (other than the one p is on)
+fn shadowed(p: f64[], light: f64[], boxes: Box[], skip: i64) -> bool {
+    for (i, k) in boxes.enumerate() {
+        if i == skip { continue }
+        let t = hit(p, light, k)
+        if t > 1e-6 && t < 1.0 { return true }
+    }
+    return false
+}
+// the camera sees p (nothing in between)
+fn seen(p: f64[], eye: f64[], boxes: Box[], skip: i64) -> bool {
+    for (i, k) in boxes.enumerate() {
+        if i == skip { continue }
+        let t = hit(eye, p, k)
+        if t >= 0.0 && t < 0.999 { return false }
+    }
+    return true
+}
+// sure of the answer: the point is not where a box touches the plane (within 0.15 of one: the
+// offsets that keep a surface from shadowing itself blur contact), and it and its four
+// neighbours 0.1 away (in the plane) agree
+fn sure(p: f64[], light: f64[], boxes: Box[], skip: i64, a: i64, b: i64) -> bool {
+    for (i, k) in boxes.enumerate() {
+        if i == skip { continue }
+        var d2 = 0.0
+        for c in 0..3 {
+            let e = max(abs(p[c] - k.c[c]) - k.h, 0.0)
+            d2 += e * e
+        }
+        if d2 < 0.15 * 0.15 { return false }
+    }
+    let v = shadowed(p, light, boxes, skip)
+    for (da, db) in [(0.1, 0.0), (-0.1, 0.0), (0.0, 0.1), (0.0, -0.1)] {
+        var q = p
+        q[a] = q[a] + da
+        q[b] = q[b] + db
+        if shadowed(q, light, boxes, skip) != v { return false }
+    }
+    return true
+}
+fn red(px: any, xy: f64[]) -> f64 = px[xy[1] as i64, xy[0] as i64, 0].item() as f64
+fn draw(r: mut Renderer, cam: Camera) -> any {
+    r.prepare(cam)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+    return s.read()
+}
+// the cube face (+x -x +y -y +z -z) a direction from the light falls on
+fn face_of(d: f64[]) -> i64 {
+    let a = [abs(d[0]), abs(d[1]), abs(d[2])]
+    if a[0] >= a[1] && a[0] >= a[2] { return if d[0] > 0.0 { 0 } else { 1 } }
+    if a[1] >= a[2] { return if d[1] > 0.0 { 2 } else { 3 } }
+    return if d[2] > 0.0 { 4 } else { 5 }
+}
+
+// the grid of points on plane y = level (x and z from -5.5 to 5.5) checked from `cam`, lit by
+// light `li` of `r`: (points right, points checked, per cube face [shadowed, lit] checked)
+fn check(r: mut Renderer, cam: Camera, boxes: Box[], skip: i64, level: f64, li: i64, cone: f64) -> (i64, i64, i64[][]) {
+    let light = r.lights[li].position
+    let on = draw(r, cam)
+    r.lights[li].shadow = false
+    let off = draw(r, cam)
+    r.lights[li].shadow = true
+    let vp = cam.view_proj()
+    var right = 0
+    var n = 0
+    var faces = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]
+    var x = -5.5
+    while x <= 5.5 {
+        var z = -5.5
+        while z <= 5.5 {
+            let p = [x, level, z]
+            z += 0.25
+            if !seen(p, cam.eye, boxes, skip) || !sure(p, light, boxes, skip, 0, 2) { continue }
+            let d = sub3(p, light)
+            if cone > 0.0 {
+                // (a spot: only well inside its cone)
+                let dir = r.lights[li].direction
+                let c = (d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2]) / (length3(d) * length3(dir))
+                if c < cos(cone) { continue }
+            }
+            let (xy, _, ok) = project(vp, p, W as f64, W as f64)
+            if !ok || xy[0] < 1.0 || xy[1] < 1.0 || xy[0] > (W as f64) - 1.0 || xy[1] > (W as f64) - 1.0 { continue }
+            let b = red(off, xy)
+            if b < 1e-4 { continue }
+            let ratio = red(on, xy) / b
+            let dark = shadowed(p, light, boxes, skip)
+            n += 1
+            if (dark && ratio < 0.05) || (!dark && ratio > 0.97) { right += 1 }
+            let fc = face_of(d)
+            faces[fc][if dark { 0 } else { 1 }] += 1
+        }
+        x += 0.25
+    }
+    return (right, n, faces)
+}
+
+// 1. a point light in a room: boxes on every side of it, so its shadows fall through all six
+// faces of its cube map (the floor below and around, the ceiling above)
+let floor = Box { c: [0.0, -20.0, 0.0], h: 20.0 }
+let ceiling = Box { c: [0.0, 26.0, 0.0], h: 20.0 }
+let boxes = [floor, ceiling, Box { c: [2.0, 0.5, 0.0], h: 0.5 }, Box { c: [-2.0, 0.5, 0.3], h: 0.5 }, Box { c: [0.2, 0.5, 2.0], h: 0.5 }, Box { c: [0.0, 0.5, -2.2], h: 0.5 },
+    Box { c: [1.4, 0.4, 1.5], h: 0.4 }, Box { c: [0.0, 1.0, 0.0], h: 0.5 }, Box { c: [0.3, 4.5, 0.0], h: 0.5 }, Box { c: [-1.5, 4.8, -1.0], h: 0.4 }]
+var r = Renderer.new(s, cascades: 0)
+r.sun([0.0, 1.0, 0.0], intensity: 0.0)
+r.environment(Environment.uniform([0.0, 0.0, 0.0]))
+for b in boxes { add_box(mut borrow r, b) }
+let lp = [0.0, 2.5, 0.0]
+r.light(PunctualLight { kind: "point", position: lp, intensity: 20.0, shadow: true })
+let down = Camera { eye: [0.0, 3.2, 0.001], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, -1.0], fov: 2.2, near: 0.05, far: 50.0 }
+let up = Camera { eye: [0.0, 2.0, 0.001], target: [0.0, 6.0, 0.0], up: [0.0, 0.0, -1.0], fov: 2.2, near: 0.05, far: 50.0 }
+let (r1, n1, f1) = check(mut borrow r, down, boxes, 0, 0.0, 0, 0.0)
+let (r2, n2, f2) = check(mut borrow r, up, boxes, 1, 6.0, 0, 0.0)
+var both = 0
+for k in 0..6 {
+    if f1[k][0] + f2[k][0] > 0 && f1[k][1] + f2[k][1] > 0 { both += 1 }
+}
+print("~point light: floor {r1} of {n1}, ceiling {r2} of {n2}; samples by face (shadowed, lit): {f1.enumerate().map(|(k, a)| [a[0] + f2[k][0], a[1] + f2[k][1]])}")
+print("point light (cube map): {n1 + n2 > 1000} points checked on the floor and ceiling, each in shadow or lit as the boxes say: {r1 == n1 && r2 == n2}; faces with both shadowed and lit points: {both} of 6")
+// (the maps are drawn again when the light moves, and kept while nothing changes)
+r.move_light(0, [0.6, 2.2, -0.4])
+let (r4, n4, _) = check(mut borrow r, down, boxes, 0, 0.0, 0, 0.0)
+print("~moved point light: floor {r4} of {n4}")
+print("the point light moved: the floor's {n4 > 500} points again as the boxes say: {r4 == n4}")
+print("atlas: {r.atlas.width} x {r.atlas.height} (6 faces across, {r.light_shadows} rows of {r.light_shadow_size})")
+
+
+// 2. a spotlight: one perspective map around its cone
+var rs = Renderer.new(s, cascades: 0)
+rs.sun([0.0, 1.0, 0.0], intensity: 0.0)
+rs.environment(Environment.uniform([0.0, 0.0, 0.0]))
+let sboxes = [floor, Box { c: [0.0, 1.0, 0.0], h: 0.5 }, Box { c: [1.5, 0.3, -1.0], h: 0.3 }, Box { c: [-1.2, 0.6, 1.2], h: 0.35 }]
+for b in sboxes { add_box(mut borrow rs, b) }
+let sp = [1.0, 4.0, 0.5]
+rs.light(PunctualLight { kind: "spot", position: sp, direction: [-0.25, -1.0, -0.125], intensity: 40.0, outer_cone: 0.7, inner_cone: 0.5, shadow: true })
+let top = Camera { eye: [0.0, 6.0, 0.001], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, -1.0], fov: 1.5, near: 0.05, far: 50.0 }
+let (r3, n3, _) = check(mut borrow rs, top, sboxes, 0, 0.0, 0, 0.6)
+print("~spotlight: {r3} of {n3}")
+print("spotlight (one map): {n3 > 300} points in its cone checked, each in shadow or lit as the boxes say: {r3 == n3}")
+
+// 3. soft edges: across the edge of the spotlight's shadow of the box at (0, 1, 0), seen up
+// close, the light rises over a few of the map's texels (the 3 x 3 filter of compared,
+// linearly filtered taps, as the sun's), not in one step
+fn edge_profile(r: mut Renderer, eye: f64[]) -> f64[] {
+    let cam = Camera { eye: eye, target: [eye[0], 0.0, eye[2]], up: [0.0, 0.0, -1.0], fov: 0.3, near: 0.05, far: 50.0 }
+    let on = draw(r, cam)
+    r.lights[0].shadow = false
+    let off = draw(r, cam)
+    r.lights[0].shadow = true
+    var row: f64[] = []
+    for x in 0..W { row.push(on[64, x, 0].item() as f64 / max(off[64, x, 0].item() as f64, 1e-6)) }
+    return row
+}
+// (the box's top edge at x = -0.5, y = 1.5 casts the edge: the light at (1, 4, 0.5), so on the
+// floor at x = 1 - 1.5 * 4 / 2.5 (at z = 0, where the box's top is crossed at z 0.19))
+let ex = 1.0 - 1.5 * 4.0 / 2.5
+let row = edge_profile(mut borrow rs, [ex, 0.5, 0.0])
+// (lit on the left, the box's shadow on the right)
+var lo = -1
+var hi = -1
+var steps = 0
+for x in 0..W {
+    if row[x] < 0.9 && lo < 0 { lo = x }
+    if row[x] < 0.1 && hi < 0 { hi = x }
+    if x > 0 && abs(row[x] - row[x - 1]) > 0.001 { steps += 1 }
+}
+// (the view is 2 * 0.5 * tan(0.15) wide over 128 pixels; the floor's width of one of the map's
+// texels there, from the spot's own projection)
+let px_world = 2.0 * 0.5 * tan(0.15) / 128.0
+let sdir = [-0.25, -1.0, -0.125]
+let sm = mul(perspective(2.0 * atan(tan(0.7) * 512.0 / 504.0), 1.0, 0.05, 100.0), look_at(sp, add3(sp, sdir), [0.0, 1.0, 0.0]))
+let (qa, _, _) = project(sm, [ex - 0.05, 0.0, 0.0], 512.0, 512.0)
+let (qb, _, _) = project(sm, [ex + 0.05, 0.0, 0.0], 512.0, 512.0)
+let texel = 0.1 / length3([qb[0] - qa[0], qb[1] - qa[1], 0.0])
+let width = ((hi - lo) as f64) * px_world / texel
+print("~soft edge: from 90% to 10% over {hi - lo} pixels, {round(width, 2)} texels of the map, in {steps} steps (5 where the comparison sampler does not filter linearly)")
+print("soft edge: lit to dark over 1.5 to 4 of the map's texels: {lo >= 0 && hi > lo && width >= 1.5 && width <= 4.0}")
+
+// 4. the limit: three point lights ask for shadows, `light_shadows: 2` lets the two nearest the
+// camera cast; the third lights what is in its shadow as if nothing were there
+var rl = Renderer.new(s, cascades: 0)
+rl.sun([0.0, 1.0, 0.0], intensity: 0.0)
+rl.environment(Environment.uniform([0.0, 0.0, 0.0]))
+rl.light_shadows = 2
+let lboxes = [floor, Box { c: [0.0, 0.5, 0.0], h: 0.5 }]
+for b in lboxes { add_box(mut borrow rl, b) }
+for p in [[-3.0, 2.0, 0.0], [3.0, 2.0, 0.0], [0.0, 2.0, 3.0]] {
+    rl.light(PunctualLight { kind: "point", position: p, intensity: 20.0, shadow: true })
+}
+let lcam = Camera { eye: [-4.0, 6.0, 0.0], target: [0.0, 0.0, 0.0], fov: 1.2, near: 0.05, far: 50.0 }
+let lit = draw(mut borrow rl, lcam)
+let casting = rl.casting
+for i in 0..3 { rl.lights[i].shadow = false }
+let none = draw(mut borrow rl, lcam)
+for i in 0..3 { rl.lights[i].shadow = true }
+rl.light_shadows = 3
+let all = draw(mut borrow rl, lcam)
+// behind the box from each light: from light 1 (+x, the farthest from the camera) at x = -1.3
+fn ratio(a: any, b: any, p: f64[]) -> f64 {
+    let (xy, _, _) = project(lcam.view_proj(), p, W as f64, W as f64)
+    return red(a, xy) / red(b, xy)
+}
+let behind1 = [-1.3, 0.0, 0.0]
+let behind2 = [0.0, 0.0, -1.3]
+print("~limit: casting {casting}; behind the box from the far light {round(ratio(lit, none, behind1), 3)} of the unshadowed light with 2, {round(ratio(all, none, behind1), 3)} with 3; from the light at +z {round(ratio(lit, none, behind2), 3)}")
+print("limit of 2: the lights nearest the camera cast ({casting == [0, 2]}); behind the box from the third its light still arrives ({ratio(lit, none, behind1) > 0.99}), from the second it does not ({ratio(lit, none, behind2) < 0.8}); with a limit of 3 the third casts too ({ratio(all, none, behind1) < 0.95})")

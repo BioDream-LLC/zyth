@@ -13,7 +13,8 @@ use geo.tiles.{Tile, tile_url}
 use scene3d.globe.{TileSource}
 
 /// Tiles from a URL template (`{z}`, `{x}`, `{y}`, `{-y}`, `{q}`, `{s}`), each fetched once in a
-/// background task: kept in `cache` (by default `.zyth/tiles/<host>`) and read from there
+/// background task (several at once: the globe's `per_host` from one server, nearest the middle
+/// of the view first; a tile no longer in view has its task cancelled): kept in `cache` (by default `.zyth/tiles/<host>`) and read from there
 /// afterwards. `headers` go with every request (for example a User-Agent or an API key).
 pub fn url_tiles(template: str, cache: str = "", max_zoom: i64 = 19, subdomains: str[] = ["a", "b", "c"], headers: map<str, str> = {}) -> TileSource {
     var dir = cache
@@ -34,7 +35,12 @@ pub fn url_tiles(template: str, cache: str = "", max_zoom: i64 = 19, subdomains:
         }
         return Ok(media.image(path))
     }
-    return TileSource { kind: "url", make: get, max_zoom: max_zoom }
+    // (the server, for the globe's limit per host: `{s}` names several)
+    let host = |z: i64, x: i64, y: i64| -> str {
+        let rest = tile_url(template, Tile { z: z, x: x, y: y }, subdomains: subdomains).split("://")
+        return if rest.len() > 1 { rest[1].split("/")[0] } else { "" }
+    }
+    return TileSource { kind: "url", make: get, max_zoom: max_zoom, host: host }
 }
 
 /// Tiles from files named by a template (`tiles/{z}/{x}/{y}.png`), read in background tasks.

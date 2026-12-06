@@ -136,12 +136,21 @@ impl GlobeControl {
 /// (`scene3d.tilenet`: "url", "files") a `Result`. `background` sources are loaded in tasks,
 /// the others within each frame's budget. `encoding` says how an elevation tile's pixels hold
 /// heights: "terrain-rgb" (Mapbox), "terrarium" (AWS/Mapzen) or "metres".
+///
+/// A background source may give `start(z, x, y)`: it starts a load without waiting and gives
+/// something with `is_done()`, `join()` (the `Result`) and `cancel()` (a task does), used instead
+/// of a task per tile (scene3d.pagetiles' fetches through the page); `host(z, x, y)`: the server
+/// a tile comes from, so the globe asks each one for at most `Globe.per_host` tiles at once; and
+/// `wait()`: called once per update while loads run, to let them go on (a page's event loop).
 pub struct TileSource {
     kind: str,
     make: any = None,
     max_zoom: i64 = 19,
     encoding: str = "",
     background: bool = true,
+    start: any = None,
+    host: any = None,
+    wait: any = None,
 }
 
 /// Tiles made by a function `make(z, x, y)` (drawn while loading, within each frame's budget).
@@ -259,6 +268,8 @@ pub struct GlobeStats {
     with_own_picture: i64 = 0,
     /// chosen tiles still showing a parent's picture (not failed)
     missing: i64 = 0,
+    /// pictures wanted but not started yet (the loads at once are full)
+    queued: i64 = 0,
 }
 
 /// A globe of map tiles. Make it with `Globe.new(surface, imagery)`; each frame call
@@ -297,7 +308,17 @@ pub struct Globe {
     /// how many pictures may arrive and how many meshes may be made in one `update`
     loads_per_frame: i64 = 8,
     meshes_per_frame: i64 = 8,
+    /// pictures from a background source loading at once, in all and from one server (`host`
+    /// of the source); they are started nearest the middle of the view first, and a load whose
+    /// tile was not chosen in this update or the one before, and is not over one that was, is
+    /// dropped (`dropped` counts them; what it brings later is not drawn)
     max_loading: i64 = 16,
+    per_host: i64 = 6,
+    dropped: i64 = 0,
+    /// with `log_loads`, the tiles whose pictures were started, in order (for tests)
+    log_loads: bool = false,
+    load_log: str[] = [],
+    loading_host: map<str, str> = {},
     max_meshes: i64 = 1500,
     meshes: map<str, TileMesh> = {},
     slot_of: map<str, i64> = {},
@@ -708,6 +729,15 @@ impl Globe {
     fn start_load(mut self, key: str, src: TileSource, into_heights: bool) {
         let t = tile_of(key)
         if src.background {
+            if src.start != None {
+                let st = src.start
+                let started = try { st(t.z, t.x, t.y) }
+                match started {
+                    Ok(h) => { if into_heights { self.hloading[key] = h } else { self.loading[key] = h } }
+                    Err(e) => self.arrive(key, Err(e), into_heights),
+                }
+                return
+            }
             let h = task.detach { load_tile(src, t.z, t.x, t.y) }
             if into_heights { self.hloading[key] = h } else { self.loading[key] = h }
             return
@@ -766,6 +796,17 @@ impl Globe {
     }
 
     fn poll(mut self) {
+        // (let loads that need the page's event loop go on)
+        if self.loading.len() + self.hloading.len() > 0 {
+            for src in [Some(self.imagery), self.terrain] {
+                if let Some(ts) = src {
+                    if ts.wait != None {
+                        let w = ts.wait
+                        w()
+                    }
+                }
+            }
+        }
         var budget = self.loads_per_frame
         var done: str[] = []
         for (k, h) in self.loading.items() {
@@ -777,6 +818,7 @@ impl Globe {
         for k in done {
             let h = self.loading[k]
             self.loading.remove(k)
+            self.loading_host.remove(k)
             self.arrive(k, h.join(), false)
         }
         var hdone: str[] = []
@@ -788,6 +830,111 @@ impl Globe {
             self.hloading.remove(k)
             self.arrive(k, h.join(), true)
         }
+    }
+
+    /// The place under the middle of the view, [lat, lon]: where the camera's forward ray meets
+    /// the Earth (a sphere of the mean radius is close enough here) or, on a flat map (`morph`
+    /// over 0.5), the map's plane; looking past the Earth, the point nearest the ray.
+    fn view_middle(self, cam: Camera) -> f64[] {
+        let d = cam.forward
+        if self.morph > 0.5 {
+            let den = dot3(d, self.frame_u)
+            let t = if abs(den) > 1e-9 { -dot3(sub3(cam.eye, self.frame_o), self.frame_u) / den } else { 0.0 }
+            let p = add3(cam.eye, scale3(d, max(t, 0.0)))
+            let rel = sub3(p, self.frame_o)
+            let ll = self.projection.inverse(dot3(rel, self.frame_e) + self.frame_xy[0], dot3(rel, self.frame_n) + self.frame_xy[1])
+            return [ll[0], ll[1]]
+        }
+        let r = 6371000.0
+        let b = dot3(cam.eye, d)
+        let c = dot3(cam.eye, cam.eye) - r * r
+        let disc = b * b - c
+        let t = if disc >= 0.0 { -b - sqrt(disc) } else { -b }
+        let p = add3(cam.eye, scale3(d, max(t, 0.0)))
+        let g = from_ecef(p)
+        return [g[0], g[1]]
+    }
+
+    /// How far (degrees, east-west ones shrunk by the cosine of the latitude) a tile's box is
+    /// from (lat, lon): 0 inside it; a tiny bit more for each zoom, so a coarse tile that holds
+    /// the middle comes before its finer children (its picture stands in for them).
+    fn distance_to(self, t: Tile, lat: f64, lon: f64) -> f64 {
+        let b = tile_bounds(t)
+        let dlat = max(0.0, max(b[1] - lat, lat - b[3]))
+        var dlon = 0.0
+        if lon < b[0] || lon > b[2] {
+            var w = (b[0] - lon) % 360.0
+            if w < 0.0 { w += 360.0 }
+            var e = (lon - b[2]) % 360.0
+            if e < 0.0 { e += 360.0 }
+            dlon = min(w, e)
+        }
+        let k = cos(radians(min(abs(lat) + dlat, 89.0)))
+        return sqrt(dlat * dlat + dlon * k * dlon * k) + 1e-9 * (t.z as f64)
+    }
+
+    /// Drop the loads of tiles chosen neither now nor in the update before (nor over such a
+    /// tile), then start the wanted pictures nearest the middle of the view first, within
+    /// `max_loading` and `per_host`.
+    fn schedule(mut self, chosen: str[], want: (f64, str)[]) {
+        var keep: map<str, bool> = {}
+        for k in chosen { keep[k] = true }
+        for k in self.selected { keep[k] = true }
+        var gone: str[] = []
+        for (k, h) in self.loading.items() {
+            if !keep.contains(k) { gone.push(k) }
+        }
+        if gone.len() > 0 {
+            // (a coarser tile over chosen ones is still wanted: its picture stands in for theirs
+            // until they arrive)
+            var over: map<str, bool> = {}
+            for k in keep.keys() {
+                var t = tile_of(k)
+                while t.z > 0 {
+                    t = Tile { z: t.z - 1, x: t.x / 2, y: t.y / 2 }
+                    let pk = key_of(t.z, t.x, t.y)
+                    if over.contains(pk) { break }
+                    over[pk] = true
+                }
+            }
+            gone = gone.filter(|k| !over.contains(k))
+        }
+        for k in gone {
+            let h = self.loading[k]
+            self.loading.remove(k)
+            self.loading_host.remove(k)
+            h.cancel()
+            self.dropped += 1
+        }
+        if want.len() == 0 { return }
+        var per: map<str, i64> = {}
+        for (k, host) in self.loading_host.items() { per[host] = (per.get(host) ?? 0) + 1 }
+        let hf = self.imagery.host
+        var queued = 0
+        for (_, k) in want.sorted_by_key(|w| w.0) {
+            if self.loading.len() >= self.max_loading {
+                queued += 1
+                continue
+            }
+            var host = ""
+            if hf != None {
+                let t = tile_of(k)
+                host = hf(t.z, t.x, t.y)
+                if (per.get(host) ?? 0) >= self.per_host {
+                    queued += 1
+                    continue
+                }
+            }
+            self.start_load(k, self.imagery, false)
+            if self.loading.contains(k) {
+                if hf != None {
+                    self.loading_host[k] = host
+                    per[host] = (per.get(host) ?? 0) + 1
+                }
+                if self.log_loads { self.load_log.push(k) }
+            }
+        }
+        self.stats.queued = queued
     }
 
     /// Nothing is loading or waiting to be made: the view is as detailed as it will get.
@@ -843,6 +990,9 @@ impl Globe {
         var sync_budget = self.loads_per_frame
         var waiting = 0
         var rise_pm = 0.0
+        var want: (f64, str)[] = []
+        let middle = if self.imagery.background { self.view_middle(cam) } else { [0.0, 0.0] }
+        let (mid_lat, mid_lon) = (middle[0], middle[1])
         while stack.len() > 0 {
             let t = stack.pop().unwrap()
             let k = key_of(t.z, t.x, t.y)
@@ -915,9 +1065,14 @@ impl Globe {
             chosen_t.push(t)
             rise_pm = max(rise_pm, self.meshes[k].rise / dist)
             // its picture and (for terrain) its heights
-            if !self.slot_of.contains(k) && !self.loading.contains(k) && !self.failed.contains(k) && self.loading.len() < self.max_loading && (self.imagery.background || sync_budget > 0) {
-                if !self.imagery.background { sync_budget -= 1 }
-                self.start_load(k, self.imagery, false)
+            if !self.slot_of.contains(k) && !self.loading.contains(k) && !self.failed.contains(k) {
+                if self.imagery.background {
+                    // (started after the walk, nearest the middle of the view first)
+                    want.push((self.distance_to(t, mid_lat, mid_lon), k))
+                } else if sync_budget > 0 && self.loading.len() < self.max_loading {
+                    sync_budget -= 1
+                    self.start_load(k, self.imagery, false)
+                }
             }
             if self.terrain != None {
                 let tz = min(t.z, tmax)
@@ -956,6 +1111,7 @@ impl Globe {
             let drop = self.meshes.len() - self.max_meshes
             for i in 0..drop { self.meshes.remove(old[i].1) }
         }
+        if self.imagery.background { self.schedule(chosen, want) }
         self.selected = chosen
         self.rise_per_metre = rise_pm
         // more tiles than pictures fit in the atlas would push each other out for ever: choose

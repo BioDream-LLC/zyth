@@ -16,7 +16,9 @@
 //! A style is a function `(feature, layer name) -> Style` or the rules made by `rules`. The
 //! heavy work is done in Rust by `gfx.vector_mesh` (crates/zyth-interp/src/gfx_vector.rs):
 //! polygons are cut into triangles (earcut), features crossing the antimeridian are split
-//! there, triangles and lines are cut along a grid of `step` degrees so they follow the globe's
+//! there, a polygon whose ring goes all the way round in longitude (Antarctica, a polar warning
+//! area) is closed over the pole it holds (the pole its points at 90 degrees are at, else the one
+//! on the side of its mean latitude), triangles and lines are cut along a grid of `step` degrees so they follow the globe's
 //! curve, and over terrain (`drape`) also along the elevation data's own grid, so they follow
 //! the ground between their vertices. Everything is lifted a little above the ground (more far
 //! from the camera, where depth is coarser, and by how far a straight edge of its size dips
@@ -179,7 +181,7 @@ impl VectorLayer {
                 self.items.push({ "kind": "line", "points": l, "color": col, "lift": s.lift, "width": s.width })
             }
             for poly in f.polygons {
-                for r in poly { self.items.push({ "kind": "line", "points": r, "color": col, "lift": s.lift, "width": s.width }) }
+                for r in poly { self.items.push({ "kind": "line", "points": r, "color": col, "lift": s.lift, "width": s.width, "ring": true }) }
             }
         }
         if let Some(col) = s.point {

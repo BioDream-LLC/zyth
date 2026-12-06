@@ -4,7 +4,11 @@
 //! It converges everywhere, nearly antipodal points included, and agrees with GeographicLib
 //! to a few nanometres (series to order 6, as GeographicLib's default).
 //!
-//! This is a port of the geodesic parts of GeographicLib's Python package (geodesic.py,
+//! `inverse` and `direct` run in Zyth's built-in `math.geodesic_inverse` and
+//! `math.geodesic_direct` (crates/zyth-interp/src/geodesic.rs), a line-by-line Rust port of
+//! `zyth_inverse` and `zyth_direct` here, which give the same bits about 150 times slower in the
+//! interpreter (item 143). The Zyth code is
+//! a port of the geodesic parts of GeographicLib's Python package (geodesic.py,
 //! geodesicline.py and geomath.py, version 2.1):
 //!     Copyright (c) Charles Karney (2011-2022) <karney@alum.mit.edu> and licensed under the
 //!     MIT/X11 License. For more information, see https://geographiclib.sourceforge.io/
@@ -20,6 +24,7 @@
 //! AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
 //! AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 //! SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+use zyth.math
 use geo.{Ellipsoid, WGS84}
 
 /// The answer to the inverse problem: `distance` in metres, the azimuths (degrees clockwise
@@ -232,14 +237,69 @@ fn astroid(x: f64, y: f64) -> f64 {
     return uv / (sqrt(uv + sq(w)) + w)
 }
 
+// (The series below are GeographicLib's order-6 tables written out as Horner sums: the same
+// numbers in the same order as the packed tables and `polyval`, without the loops and lists,
+// which cost most of the time in the interpreter; item 143.)
+
 fn a1m1f(eps: f64) -> f64 {
-    let t = polyval(3, [1.0, 4.0, 64.0, 0.0, 256.0], 0, sq(eps)) / 256.0
+    let x = eps * eps
+    let t = ((x + 4.0) * x + 64.0) * x / 256.0
     return (t + eps) / (1.0 - eps)
 }
 
 fn a2m1f(eps: f64) -> f64 {
-    let t = polyval(3, [-11.0, -28.0, -192.0, 0.0, 256.0], 0, sq(eps)) / 256.0
+    let x = eps * eps
+    let t = ((-11.0 * x - 28.0) * x - 192.0) * x / 256.0
     return (t - eps) / (1.0 + eps)
+}
+
+/// Six coefficients of a series in sin(2kx), k = 1..6.
+type C6 = (f64, f64, f64, f64, f64, f64)
+
+/// C1 (Karney 2013, eq. 18) for eps.
+fn c1f(eps: f64) -> C6 {
+    let x = eps * eps
+    let e2 = eps * eps
+    let e3 = e2 * eps
+    let e4 = e3 * eps
+    let e5 = e4 * eps
+    let e6 = e5 * eps
+    return (eps * ((-x + 6.0) * x - 16.0) / 32.0, e2 * ((-9.0 * x + 64.0) * x - 128.0) / 2048.0, e3 * (9.0 * x - 16.0) / 768.0, e4 * (3.0 * x - 5.0) / 512.0, e5 * -7.0 / 1280.0, e6 * -7.0 / 2048.0)
+}
+
+/// C1' (eq. 21), for the direct problem.
+fn c1pf(eps: f64) -> C6 {
+    let x = eps * eps
+    let e2 = eps * eps
+    let e3 = e2 * eps
+    let e4 = e3 * eps
+    let e5 = e4 * eps
+    let e6 = e5 * eps
+    return (eps * ((205.0 * x - 432.0) * x + 768.0) / 1536.0, e2 * ((4005.0 * x - 4736.0) * x + 3840.0) / 12288.0, e3 * (-225.0 * x + 116.0) / 384.0, e4 * (-7173.0 * x + 2695.0) / 7680.0, e5 * 3467.0 / 7680.0, e6 * 38081.0 / 61440.0)
+}
+
+/// C2 (eq. 43).
+fn c2f(eps: f64) -> C6 {
+    let x = eps * eps
+    let e2 = eps * eps
+    let e3 = e2 * eps
+    let e4 = e3 * eps
+    let e5 = e4 * eps
+    let e6 = e5 * eps
+    return (eps * ((x + 2.0) * x + 16.0) / 32.0, e2 * ((35.0 * x + 64.0) * x + 384.0) / 2048.0, e3 * (15.0 * x + 80.0) / 768.0, e4 * (7.0 * x + 35.0) / 512.0, e5 * 63.0 / 1280.0, e6 * 77.0 / 2048.0)
+}
+
+/// Clenshaw summation of sum c_k sin(2k sigma), k = 1..6 (sin_cos_series with sinp, written out).
+fn sin_series6(sinx: f64, cosx: f64, c: C6) -> f64 {
+    let (c1, c2, c3, c4, c5, c6) = c
+    let ar = 2.0 * (cosx - sinx) * (cosx + sinx)
+    var y1 = c6
+    var y0 = ar * y1 + c5
+    y1 = ar * y0 - y1 + c4
+    y0 = ar * y1 - y0 + c3
+    y1 = ar * y0 - y1 + c2
+    y0 = ar * y1 - y0 + c1
+    return 2.0 * sinx * cosx * y0
 }
 
 /// C1, C1' and C2: c[1..6] from a packed coefficient table.
@@ -320,33 +380,33 @@ fn ell(e: Ellipsoid) -> Ell {
     return ell_of(e)
 }
 
-fn a3f(g: Ell, eps: f64) -> f64 = polyval(5, g.a3x, 0, eps)
+fn a3f(g: Ell, eps: f64) -> f64 {
+    let a = g.a3x
+    return ((((a[0] * eps + a[1]) * eps + a[2]) * eps + a[3]) * eps + a[4]) * eps + a[5]
+}
 
-fn c3f(g: Ell, eps: f64) -> f64[] {
-    var c = [0.0; 6]
-    var mult = 1.0
-    var o = 0
-    for l in 1..6 {
-        let m = 6 - l - 1
-        mult *= eps
-        c[l] = mult * polyval(m, g.c3x, o, eps)
-        o += m + 1
-    }
-    return c
+/// C3 (eq. 25): five coefficients (the sixth is 0).
+fn c3f(g: Ell, eps: f64) -> C6 {
+    let c = g.c3x
+    let e2 = eps * eps
+    let e3 = e2 * eps
+    let e4 = e3 * eps
+    let e5 = e4 * eps
+    return (eps * ((((c[0] * eps + c[1]) * eps + c[2]) * eps + c[3]) * eps + c[4]), e2 * (((c[5] * eps + c[6]) * eps + c[7]) * eps + c[8]), e3 * ((c[9] * eps + c[10]) * eps + c[11]), e4 * (c[12] * eps + c[13]), e5 * c[14], 0.0)
 }
 
 /// Distance and reduced length (both divided by b) along a geodesic: (s12b, m12b, m0).
 fn lengths(g: Ell, eps: f64, sig12: f64, ssig1: f64, csig1: f64, dn1: f64, ssig2: f64, csig2: f64, dn2: f64) -> (f64, f64, f64) {
     let a1m = a1m1f(eps)
-    let c1a = series6(eps, C1_COEFF)
+    let c1a = c1f(eps)
     let a2m = a2m1f(eps)
-    let c2a = series6(eps, C2_COEFF)
+    let c2a = c2f(eps)
     let m0x = a1m - a2m
     let a1 = 1.0 + a1m
     let a2 = 1.0 + a2m
-    let b1 = sin_cos_series(true, ssig2, csig2, c1a) - sin_cos_series(true, ssig1, csig1, c1a)
+    let b1 = sin_series6(ssig2, csig2, c1a) - sin_series6(ssig1, csig1, c1a)
     let s12b = a1 * (sig12 + b1)
-    let b2 = sin_cos_series(true, ssig2, csig2, c2a) - sin_cos_series(true, ssig1, csig1, c2a)
+    let b2 = sin_series6(ssig2, csig2, c2a) - sin_series6(ssig1, csig1, c2a)
     let j12 = m0x * sig12 + (a1 * b1 - a2 * b2)
     let m12b = dn2 * (csig1 * ssig2) - dn1 * (ssig1 * csig2) - csig1 * csig2 * j12
     return (s12b, m12b, m0x)
@@ -444,7 +504,7 @@ fn lambda12(g: Ell, sbet1: f64, cbet1: f64, dn1: f64, sbet2: f64, cbet2: f64, dn
     let k2 = sq(calp0) * g.ep2
     let eps = k2 / (2.0 * (1.0 + sqrt(1.0 + k2)) + k2)
     let c3a = c3f(g, eps)
-    let b312 = sin_cos_series(true, ssig2, csig2, c3a) - sin_cos_series(true, ssig1, csig1, c3a)
+    let b312 = sin_series6(ssig2, csig2, c3a) - sin_series6(ssig1, csig1, c3a)
     let domg12 = -g.f * a3f(g, eps) * salp0 * (sig12 + b312)
     let lam12 = eta + domg12
     var dlam12 = NAN
@@ -460,8 +520,16 @@ fn lambda12(g: Ell, sbet1: f64, cbet1: f64, dn1: f64, sbet2: f64, cbet2: f64, dn
 }
 
 /// The shortest path on the ellipsoid between two points (Karney's method; converges for
-/// every pair of points, nearly antipodal ones included).
-pub fn inverse(lat1_in: f64, lon1: f64, lat2_in: f64, lon2: f64, e: Ellipsoid = WGS84) -> Geodesic {
+/// every pair of points, nearly antipodal ones included). Worked out by Zyth's built-in
+/// `math.geodesic_inverse`, a Rust port of `zyth_inverse` below that gives the same bits.
+pub fn inverse(lat1: f64, lon1: f64, lat2: f64, lon2: f64, e: Ellipsoid = WGS84) -> Geodesic {
+    let r = math.geodesic_inverse(lat1, lon1, lat2, lon2, e.a, e.f)
+    return Geodesic { distance: r[0], azi1: r[1], azi2: r[2], arc: r[3], m12: r[4], converged: true }
+}
+
+/// `inverse` in Zyth: the code `math.geodesic_inverse` was ported from, kept as its reference
+/// (packages/geo/tests/geodesic_test.zyth checks that both give the same bits).
+pub fn zyth_inverse(lat1_in: f64, lon1: f64, lat2_in: f64, lon2: f64, e: Ellipsoid = WGS84) -> Geodesic {
     let g = ell(e)
     var (lon12, lon12s) = ang_diff(lon1, lon2)
     var lonsign = copysign(1.0, lon12)
@@ -630,8 +698,12 @@ pub fn inverse(lat1_in: f64, lon1: f64, lat2_in: f64, lon2: f64, e: Ellipsoid = 
 pub fn geodesic_distance(lat1: f64, lon1: f64, lat2: f64, lon2: f64, e: Ellipsoid = WGS84) -> f64 = inverse(lat1, lon1, lat2, lon2, e).distance
 
 /// The point `s` metres from (lat, lon) along the geodesic that starts at azimuth `azi`:
-/// `[lat, lon, azimuth on arrival]` (longitude in [-180, 180]).
-pub fn direct(lat: f64, lon: f64, azi: f64, s: f64, e: Ellipsoid = WGS84) -> f64[] {
+/// `[lat, lon, azimuth on arrival]` (longitude in [-180, 180]). Worked out by
+/// `math.geodesic_direct` (a Rust port of `zyth_direct` below).
+pub fn direct(lat: f64, lon: f64, azi: f64, s: f64, e: Ellipsoid = WGS84) -> f64[] = math.geodesic_direct(lat, lon, azi, s, e.a, e.f)
+
+/// `direct` in Zyth (the reference of `math.geodesic_direct`).
+pub fn zyth_direct(lat: f64, lon: f64, azi: f64, s: f64, e: Ellipsoid = WGS84) -> f64[] {
     let g = ell(e)
     let (salp1, calp1) = sincosd(ang_round(azi))
     let (sb, cb) = sincosd(ang_round(lat))
@@ -646,21 +718,21 @@ pub fn direct(lat: f64, lon: f64, azi: f64, s: f64, e: Ellipsoid = WGS84) -> f64
     let k2 = sq(calp0) * g.ep2
     let eps = k2 / (2.0 * (1.0 + sqrt(1.0 + k2)) + k2)
     let a1m = a1m1f(eps)
-    let c1a = series6(eps, C1_COEFF)
-    let b11 = sin_cos_series(true, ssig1, csig1, c1a)
+    let c1a = c1f(eps)
+    let b11 = sin_series6(ssig1, csig1, c1a)
     let sb11 = sin(b11)
     let cb11 = cos(b11)
     let stau1 = ssig1 * cb11 + csig1 * sb11
     let ctau1 = csig1 * cb11 - ssig1 * sb11
-    let c1pa = series6(eps, C1P_COEFF)
+    let c1pa = c1pf(eps)
     let c3a = c3f(g, eps)
     let a3c = -g.f * salp0 * a3f(g, eps)
-    let b31 = sin_cos_series(true, ssig1, csig1, c3a)
+    let b31 = sin_series6(ssig1, csig1, c3a)
 
     let tau12 = s / (g.b * (1.0 + a1m))
     let st = sin(tau12)
     let ct = cos(tau12)
-    let b12 = -sin_cos_series(true, stau1 * ct + ctau1 * st, ctau1 * ct - stau1 * st, c1pa)
+    let b12 = -sin_series6(stau1 * ct + ctau1 * st, ctau1 * ct - stau1 * st, c1pa)
     let sig12 = tau12 - (b12 - b11)
     let ssig12 = sin(sig12)
     let csig12 = cos(sig12)
@@ -678,7 +750,7 @@ pub fn direct(lat: f64, lon: f64, azi: f64, s: f64, e: Ellipsoid = WGS84) -> f64
     let somg2 = salp0 * ssig2
     let comg2 = csig2
     let omg12 = atan2(somg2 * comg1 - comg2 * somg1, comg2 * comg1 + somg2 * somg1)
-    let lam12 = omg12 + a3c * (sig12 + (sin_cos_series(true, ssig2, csig2, c3a) - b31))
+    let lam12 = omg12 + a3c * (sig12 + (sin_series6(ssig2, csig2, c3a) - b31))
     let lon12 = lam12 * 180.0 / PI
     let lon2 = ang_normalize(ang_normalize(lon) + ang_normalize(lon12))
     let lat2 = atan2d(sbet2, g.f1 * cbet2)

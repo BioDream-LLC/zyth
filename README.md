@@ -173,7 +173,7 @@ cargo test --release
 
 ## Status
 
-**Preview.** The language and its tools are still changing. The latest release is **0.1.12** (2026-12-06, Linux x86-64
+**Preview.** The language and its tools are still changing. The latest release is **0.1.13** (2026-12-06, Linux x86-64
 and Arm); macOS and Windows builds last came with 0.1.6. What changed in each release: [zyth.io/news](https://zyth.io/news/).
 Try it without installing in the [playground](https://zyth.io/play/) and the [demos](https://zyth.io/demos/), or install with one line:
 

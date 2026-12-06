@@ -1,0 +1,42 @@
+// 3D in the terminal, timed (docs/STATUS.md items 129 and 147): scene3d's lit cube turning in
+// front of a still sphere, floor and spiral of points, drawn on the GPU and shown through
+// gfx.terminal() as fast as the terminal takes it. Run it inside a terminal (or kitty's headless
+// Screen, tests/term/live/kitty_drive.py):
+//   zyth run packages/scene3d/bench/term_live.zyth [FRAMES] [--json OUT.json]
+// ZYTH_TERM_LIVE=kitty,shm or kitty,direct (PNG in the stream, as over SSH) picks the way;
+// ZYTH_TERM_PARTIAL=0 sends whole frames, ZYTH_TERM_PIPELINE=0 writes on the drawing thread.
+use zyth.gfx
+use zyth.fs
+use scene3d.{Scene, Orbit, cube, sphere, plane, mul, translate, rotate_y}
+
+let a = args()
+let frames = if a.len() >= 1 && a[0] != "--json" { a[0].to_int() } else { 300 }
+var out = ""
+var i = 0
+while i < a.len() {
+    if a[i] == "--json" && i + 1 < a.len() { out = a[i + 1] }
+    i += 1
+}
+let s = gfx.terminal(fps: 1000, adapt: false)
+var scene = Scene.new(s)
+let c = scene.add(cube(), color: [1.0, 0.55, 0.2], at: [0.0, 0.5, 0.0])
+scene.add(sphere(), color: [0.3, 0.6, 1.0], at: [1.4, 0.5, 0.0], size: 0.8)
+scene.add(plane(), color: [0.5, 0.5, 0.5], at: [0.0, 0.0, 0.0], size: 6.0)
+let n = 2000
+let t = tensor.arange(n).to(f32) / (n as f32)
+let pos = tensor.stack([(t * 30.0).cos() * 2.2, t * 2.5, (t * 30.0).sin() * 2.2], axis: 1) on gpu
+let col = tensor.stack([t, tensor.ones(n) * 0.9, 1.0 - t], axis: 1) on gpu
+scene.points(pos, col)
+let orbit = Orbit.new(distance: 6.0)
+let t0 = clock()
+let drawn = s.run(frames: frames, clear: [0.05, 0.05, 0.08, 1.0]) { f ->
+    scene.place(c, mul(translate(0.0, 0.5, 0.0), rotate_y(f.index as f64 * 0.05)))
+    scene.draw(f, orbit.view(), aspect: f.aspect)
+}
+let secs = clock() - t0
+let st = s.stats()
+let line = "{gfx.adapter()}: {drawn} frames in {secs:.2} s ({drawn as f64 / secs:.1} a second), {st["protocol"]} {st["via"]}, {st["width"]} x {st["height"]} pixels, {st["bytes_total"] / drawn.max(1)} bytes a frame"
+print(line)
+if out != "" {
+    fs.write(out, json.stringify({adapter: gfx.adapter(), frames: drawn, seconds: secs, fps: drawn as f64 / secs, protocol: st["protocol"], via: st["via"], width: st["width"], height: st["height"], bytes_per_frame: st["bytes_total"] / drawn.max(1), partial: st["partial"] ?? 0, encode_ms: st["encode_ms"], write_ms: st["write_ms"]}))?
+}

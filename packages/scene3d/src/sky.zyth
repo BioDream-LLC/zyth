@@ -28,12 +28,16 @@
 //! Light scattered more than once comes from Hillaire's multiple scattering LUT (32 x 32,
 //! `multiple_scattering()`, made on the GPU once per Sky): every sample adds its scattering
 //! coefficient times psi_ms, so a sunset sky stays blue away from the sun.
+//! By default the sky is drawn from Hillaire's lookup tables (`tables`, `LUT_WGSL`): the
+//! transmittance table once per Sky, a sky-view table for the eye's height and the sun's angle
+//! at every `draw`, then a few texture reads a pixel; from space the march stays, with the sun's
+//! transmittance read from the table. `sky.tables = false` marches every pixel as above.
 //! It gives HDR colours (sun radiance 20): draw on an `rgba16f` surface and tone map
 //! (scene3d.post), or set `exposure:` to have the sky tone mapped itself on an sRGB surface.
 
 use zyth.gfx
 use scene3d.{mul, translate}
-use scene3d.mat.{invert, unit3}
+use scene3d.mat.{invert, unit3, length3, dot3, scale3}
 
 // ------------------------------------------------------------------ the sun (NOAA)
 
@@ -336,7 +340,272 @@ pub fn multiple_scattering(ground_albedo: f64 = 0.3, size: i64 = 32, planet_radi
     return s
 }
 
-const SKY_SHADER: str = r"""
+// ------------------------------------------------------------------ lookup tables (Hillaire 2020)
+
+/// The lookup tables of Hillaire's "A Scalable and Production Ready Sky and Atmosphere
+/// Rendering Technique" (2020), sections 5.2 and 5.3, used by `Sky` (`sky.tables`, on by default).
+///
+/// The transmittance table holds, for a point at radius r looking at zenith cosine mu, the
+/// optical depth (Rayleigh, Mie and ozone extinction times length, per colour) out to the top of
+/// the atmosphere; transmittance is exp(-depth). It is stored as optical depth rather than as
+/// transmittance so that an `rgba16f` table keeps its relative precision for long grazing rays
+/// and the depth between two points on a ray is a difference of two reads. The axes are
+/// Bruneton's (2017 reference code): x the distance to the top between the shortest (straight
+/// up) and the longest (the horizon's), y the distance to the horizon over its largest value.
+/// The sky-view table holds the light scattered towards one eye (its height and the sun's zenith
+/// cosine) for each view direction: x the azimuth from the sun (x = sqrt((1 - cos) / 2), finer
+/// near the sun), y the zenith angle with the horizon at 0.5, finer near it (Hillaire's
+/// non-linear mapping), sky above, ground below. Texel centres are at 0 and 1 of each axis.
+pub const LUT_WGSL: str = r"""
+@group(0) @binding(3) var tr_lut: texture_2d<f32>;
+const SKY_PI = 3.14159265;
+fn lut_at(t: texture_2d<f32>, uv: vec2f) -> vec4f {
+    let n = vec2f(textureDimensions(t));
+    return textureSampleLevel(t, ms_smp, (clamp(uv, vec2f(0.0), vec2f(1.0)) * (n - 1.0) + 0.5) / n, 0.0);
+}
+fn tr_uv(r: f32, mu: f32, rg: f32, ra: f32) -> vec2f {
+    let hh = sqrt((ra - rg) * (ra + rg));
+    let rho = sqrt(max((r - rg) * (r + rg), 0.0));
+    let disc = max((ra - r) * (ra + r) + r * r * mu * mu, 0.0);
+    let d = max(0.0, -r * mu + sqrt(disc));
+    let dmin = max(ra - r, 0.0);
+    let dmax = rho + hh;
+    return vec2f((d - dmin) / max(dmax - dmin, 1e-6), rho / hh);
+}
+// the optical depth from radius r at zenith cosine mu to the top of the atmosphere
+fn tr_depth(r: f32, mu: f32, rg: f32, ra: f32) -> vec3f { return lut_at(tr_lut, tr_uv(r, mu, rg, ra)).rgb; }
+// transmittance from p towards the sun from the table (zero when the planet is in the way)
+fn sun_transmittance_lut(p: vec3f, sun: vec3f, rg: f32, ra: f32) -> vec3f {
+    let g = sphere_hit(p, sun, rg);
+    if (g.x <= g.y && g.x > 0.0) { return vec3f(0.0); }
+    let r = length(p);
+    return exp(-tr_depth(r, dot(p / r, sun), rg, ra));
+}
+// `scatter` with the sun's transmittance read from the table
+fn scatter_lut(o: vec3f, d: vec3f, sun: vec3f, rg: f32, ra: f32, sun_radiance: f32, ms_on: f32) -> Scatter {
+    var s: Scatter;
+    s.light = vec3f(0.0);
+    s.trans = vec3f(1.0);
+    s.ground = 0.0;
+    let a = sphere_hit(o, d, ra);
+    if (a.y < 0.0 || a.x > a.y) { return s; }
+    var t0 = max(a.x, 0.0);
+    var t1 = a.y;
+    let g = sphere_hit(o, d, rg);
+    if (g.x <= g.y && g.y > 0.0) {
+        if (g.x > 0.0) { t1 = g.x; s.ground = 1.0; } else { t1 = max(g.y, 0.0); s.ground = 1.0; }
+    }
+    s.hit = o + d * t1;
+    let mu = dot(d, sun);
+    let ray_phase = 3.0 / (16.0 * SKY_PI) * (1.0 + mu * mu);
+    let gg = 0.8;
+    let mie_phase = 3.0 / (8.0 * SKY_PI) * ((1.0 - gg * gg) * (1.0 + mu * mu)) / ((2.0 + gg * gg) * pow(1.0 + gg * gg - 2.0 * gg * mu, 1.5));
+    let n = 40;
+    for (var i = 0; i < n; i++) {
+        let ta = t0 + (t1 - t0) * pow(f32(i) / f32(n), 2.0);
+        let tb = t0 + (t1 - t0) * pow(f32(i + 1) / f32(n), 2.0);
+        let dt = tb - ta;
+        let p = o + d * (ta + tb) * 0.5;
+        let dn = densities(p, rg);
+        let ext = extinction(dn);
+        let step_t = exp(-ext * dt);
+        let ts = sun_transmittance_lut(p, sun, rg, ra);
+        var scat = (RAY_BETA * dn.x * ray_phase + vec3f(MIE_SCAT) * dn.y * mie_phase) * ts * sun_radiance;
+        scat += (RAY_BETA * dn.x + vec3f(MIE_SCAT) * dn.y) * multiple(p, sun, rg, ra) * sun_radiance * ms_on;
+        s.light += s.trans * scat * (1.0 - step_t) / max(ext, vec3f(1e-9));
+        s.trans *= step_t;
+    }
+    return s;
+}
+// the angle between the zenith and the horizon (the ground's edge) seen from radius h, and the
+// angle the ground fills below it
+fn horizon(h: f32, rg: f32) -> vec2f {
+    let vh = sqrt(max((h - rg) * (h + rg), 0.0));
+    let beta = acos(clamp(vh / h, -1.0, 1.0));
+    return vec2f(SKY_PI - beta, beta);
+}
+// the sky-view table's coordinates of a view at zenith cosine cz, at azimuth cosine cphi from
+// the sun, from radius h
+fn sv_uv(h: f32, cz: f32, cphi: f32, rg: f32) -> vec2f {
+    let hz = horizon(h, rg);
+    let th = acos(clamp(cz, -1.0, 1.0));
+    var y: f32;
+    if (th <= hz.x) {
+        let c = clamp(th / hz.x, 0.0, 1.0);
+        y = (1.0 - sqrt(1.0 - c)) * 0.5;
+    } else {
+        let c = clamp((th - hz.x) / max(hz.y, 1e-6), 0.0, 1.0);
+        y = sqrt(c) * 0.5 + 0.5;
+    }
+    return vec2f(sqrt(clamp(0.5 - 0.5 * cphi, 0.0, 1.0)), y);
+}
+"""
+
+// the transmittance table: optical depth to the top for each (x, y) of `LUT_WGSL`
+const TR_LUT_WGSL: str = r"""
+struct TU { k: vec4f }
+@group(0) @binding(0) var<uniform> tu: TU;
+struct TV { @builtin(position) pos: vec4f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> TV {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: TV;
+    v.pos = vec4f(p[i], 0.0, 1.0);
+    return v;
+}
+@fragment fn fs(v: TV) -> @location(0) vec4f {
+    let rg = tu.k.x;
+    let ra = tu.k.y;
+    let x = floor(v.pos.x) / (tu.k.z - 1.0);
+    let y = floor(v.pos.y) / (tu.k.w - 1.0);
+    let hh = sqrt((ra - rg) * (ra + rg));
+    let rho = hh * y;
+    let r = sqrt(rho * rho + rg * rg);
+    let dmin = ra - r;
+    let dmax = rho + hh;
+    let d = dmin + x * (dmax - dmin);
+    var mu = 1.0;
+    if (d > 0.0) { mu = clamp((hh * hh - rho * rho - d * d) / (2.0 * r * d), -1.0, 1.0); }
+    let p = vec3f(0.0, r, 0.0);
+    let dir = vec3f(sqrt(max(1.0 - mu * mu, 0.0)), mu, 0.0);
+    // (100 steps, closer together near the start, where the air is densest)
+    let n = 100;
+    var od = vec3f(0.0);
+    for (var i = 0; i < n; i++) {
+        let ta = d * pow(f32(i) / f32(n), 2.0);
+        let tb = d * pow(f32(i + 1) / f32(n), 2.0);
+        od += extinction(densities(p + dir * (ta + tb) * 0.5, rg)) * (tb - ta);
+    }
+    return vec4f(od, 1.0);
+}
+"""
+
+// the sky-view table for one eye radius (su.k.z) and sun zenith cosine (su.k.w)
+const SV_LUT_WGSL: str = r"""
+struct SU { k: vec4f, m: vec4f }
+@group(0) @binding(0) var<uniform> su: SU;
+struct SV { @builtin(position) pos: vec4f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> SV {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: SV;
+    v.pos = vec4f(p[i], 0.0, 1.0);
+    return v;
+}
+// su.k = (planet radius, atmosphere radius, eye radius, sun zenith cosine);
+// su.m = (sun radiance, multiple scattering on, width, height)
+@fragment fn fs(v: SV) -> @location(0) vec4f {
+    let rg = su.k.x;
+    let ra = su.k.y;
+    let h = su.k.z;
+    let x = floor(v.pos.x) / (su.m.z - 1.0);
+    let y = floor(v.pos.y) / (su.m.w - 1.0);
+    let hz = horizon(h, rg);
+    var th: f32;
+    if (y < 0.5) {
+        let c = 1.0 - 2.0 * y;
+        th = hz.x * (1.0 - c * c);
+    } else {
+        let c = 2.0 * y - 1.0;
+        th = hz.x + hz.y * c * c;
+    }
+    let cphi = 1.0 - 2.0 * x * x;
+    let sphi = sqrt(max(1.0 - cphi * cphi, 0.0));
+    let d = vec3f(sin(th) * cphi, cos(th), sin(th) * sphi);
+    let mus = su.k.w;
+    let sun = vec3f(sqrt(max(1.0 - mus * mus, 0.0)), mus, 0.0);
+    let s = scatter_lut(vec3f(0.0, h, 0.0), d, sun, rg, ra, su.m.x, su.m.y);
+    return vec4f(s.light, 1.0);
+}
+"""
+
+/// The transmittance table (`LUT_WGSL`): `width` x `height` texels of `rgba16f` holding the
+/// optical depth to the top of the atmosphere (radii in km). Made once per `Sky`.
+pub fn transmittance_table(width: i64 = 256, height: i64 = 64, planet_radius: f64 = 6360.0, atmosphere_radius: f64 = 6460.0) -> any {
+    let s = gfx.surface(width: width, height: height, format: "rgba16f")
+    let p = s.pipeline(gfx.shader(ATMOSPHERE_WGSL + LUT_WGSL + TR_LUT_WGSL))
+    let u = gfx.buffer([planet_radius, atmosphere_radius, width as f64, height as f64])
+    s.frame { f -> f.draw(p, count: 3, bind: [u]) }
+    return s
+}
+
+// the sky drawn from the tables: the sky-view table where the eye is in the atmosphere, the
+// march with the transmittance table from space
+const SKY_TABLES_SHADER: str = r"""
+struct U { inv_vp: mat4x4f, eye: vec4f, sun: vec4f, planet: vec4f, look: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(4) var sv_lut: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) ndc: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: V;
+    v.pos = vec4f(p[i], 0.0, 1.0);
+    v.ndc = p[i];
+    return v;
+}
+fn ray(ndc: vec2f) -> vec3f {
+    let b = u.inv_vp * vec4f(ndc, 1.0, 1.0);
+    return normalize(b.xyz / b.w);
+}
+fn tone(c: vec3f) -> vec3f {
+    if (u.look.x <= 0.0) { return c; }
+    return 1.0 - exp(-c * u.look.x);
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let d = ray(v.ndc);
+    let km = u.planet.z;
+    let o = u.eye.xyz * km;
+    let sun = normalize(u.sun.xyz);
+    let rg = u.planet.x;
+    let ra = u.planet.y;
+    let h = length(o);
+    var light = vec3f(0.0);
+    var trans = vec3f(1.0);
+    var ground = false;
+    var hit = vec3f(0.0);
+    if (h < ra && h > rg) {
+        // in the atmosphere: the sky-view table, and the transmittance to where the ray ends
+        // from the transmittance table
+        let up = o / h;
+        let cz = dot(d, up);
+        let dh = d - up * cz;
+        let sh = sun - up * dot(sun, up);
+        var cphi = 1.0;
+        if (dot(dh, dh) > 1e-12 && dot(sh, sh) > 1e-12) { cphi = dot(normalize(dh), normalize(sh)); }
+        light = lut_at(sv_lut, sv_uv(h, cz, cphi, rg)).rgb;
+        let g = sphere_hit(o, d, rg);
+        if (g.x <= g.y && g.x > 0.0) {
+            ground = true;
+            hit = o + d * g.x;
+            // (the depth from the ground to the top along the ray reversed, less the eye's)
+            let od = tr_depth(rg, dot(normalize(hit), -d), rg, ra) - tr_depth(h, -cz, rg, ra);
+            trans = exp(-max(od, vec3f(0.0)));
+        } else {
+            trans = exp(-tr_depth(h, cz, rg, ra));
+        }
+    } else {
+        // from space (or below the ground): marched, the sun's transmittance from the table
+        let s = scatter_lut(o, d, sun, rg, ra, u.planet.w, u.look.w);
+        light = s.light;
+        trans = s.trans;
+        ground = s.ground > 0.5;
+        hit = s.hit;
+    }
+    if (u.look.y > 0.5) {
+        let a = clamp(1.0 - dot(trans, vec3f(1.0 / 3.0)), 0.0, 1.0);
+        return vec4f(tone(light), a);
+    }
+    var c = light;
+    if (ground) {
+        let n = normalize(hit);
+        let ts = sun_transmittance_lut(hit + n * 0.01, sun, rg, ra);
+        c += trans * u.look.z / 3.14159265 * u.planet.w * ts * max(dot(n, sun), 0.0);
+    } else if (dot(d, sun) > 0.99998) {
+        c += trans * u.planet.w * 2000.0;
+    }
+    return vec4f(tone(c), 1.0);
+}
+"""
+
+pub const SKY_SHADER: str = r"""
 struct U { inv_vp: mat4x4f, eye: vec4f, sun: vec4f, planet: vec4f, look: vec4f }
 @group(0) @binding(0) var<uniform> u: U;
 struct V { @builtin(position) pos: vec4f, @location(0) ndc: vec2f }
@@ -406,6 +675,24 @@ pub struct Sky {
     multiple: bool = true,
     ms: any = None,
     ms_sampler: any = None,
+    /// Hillaire 2020's lookup tables (on by default): the transmittance table (made once by
+    /// `Sky.new`) and a sky-view table made again at every `draw` and `haze` for the eye's height
+    /// and the sun's angle, so the sky costs a few texture reads a pixel when the eye is in the
+    /// atmosphere; from space the march stays, with the sun's transmittance from the table.
+    /// false: the sky marched per pixel as before (40 steps, 8 towards the sun at each).
+    tables: bool = true,
+    transmittance: any = None,
+    /// the sky-view table's size (Hillaire's 192 x 108)
+    view_width: i64 = 192,
+    view_height: i64 = 108,
+    view: any = None,
+    view_haze: any = None,
+    view_pipe: any = None,
+    view_haze_pipe: any = None,
+    view_u: any = None,
+    view_haze_u: any = None,
+    back_tables: any = None,
+    over_tables: any = None,
 }
 
 impl Sky {
@@ -413,7 +700,39 @@ impl Sky {
         let sh = gfx.shader(ATMOSPHERE_WGSL + SKY_SHADER)
         let back = surface.pipeline(sh)
         let over = surface.pipeline(sh, blend: "premultiplied")
-        return Sky { back: back, over: over, uniforms: gfx.buffer([0.0; 32]), haze_uniforms: gfx.buffer([0.0; 32]), km_per_unit: km_per_unit, exposure: exposure, ms: multiple_scattering(), ms_sampler: gfx.sampler(filter: "linear", wrap: "clamp") }
+        let th = gfx.shader(ATMOSPHERE_WGSL + LUT_WGSL + SKY_TABLES_SHADER)
+        var sky = Sky { back: back, over: over, uniforms: gfx.buffer([0.0; 32]), haze_uniforms: gfx.buffer([0.0; 32]), km_per_unit: km_per_unit, exposure: exposure, ms: multiple_scattering(), ms_sampler: gfx.sampler(filter: "linear", wrap: "clamp"),
+            back_tables: surface.pipeline(th), over_tables: surface.pipeline(th, blend: "premultiplied"), view_u: gfx.buffer([0.0; 8]), view_haze_u: gfx.buffer([0.0; 8]) }
+        sky.remake_tables()
+        return sky
+    }
+
+    /// Make the lookup tables again (the multiple scattering and transmittance tables, and the
+    /// sky-view tables' surfaces): after changing the radii, `ground_albedo` or the view size.
+    pub fn remake_tables(mut self) {
+        self.ms = multiple_scattering(ground_albedo: self.ground_albedo, planet_radius: self.planet_radius, atmosphere_radius: self.atmosphere_radius)
+        self.transmittance = transmittance_table(planet_radius: self.planet_radius, atmosphere_radius: self.atmosphere_radius)
+        let sh = gfx.shader(ATMOSPHERE_WGSL + LUT_WGSL + SV_LUT_WGSL)
+        self.view = gfx.surface(width: self.view_width, height: self.view_height, format: "rgba16f")
+        self.view_haze = gfx.surface(width: self.view_width, height: self.view_height, format: "rgba16f")
+        self.view_pipe = self.view.pipeline(sh)
+        self.view_haze_pipe = self.view_haze.pipeline(sh)
+    }
+
+    /// Draw the sky-view table `t` for an eye at `eye` (world units) and the sun along `sun`.
+    /// Nothing is drawn when the eye is outside the atmosphere (the table is not used there).
+    fn view_table(self, t: any, pipe: any, buf: any, eye: f64[], sun: f64[]) {
+        let c = self.center
+        let k = self.km_per_unit
+        let o = [(eye[0] - c[0]) * k, (eye[1] - c[1]) * k, (eye[2] - c[2]) * k]
+        let h = length3(o)
+        if h >= self.atmosphere_radius || h <= self.planet_radius { return }
+        let mus = dot3(scale3(o, 1.0 / h), unit3(sun))
+        buf.write([self.planet_radius, self.atmosphere_radius, h, mus, self.sun_radiance, if self.multiple { 1.0 } else { 0.0 }, self.view_width as f64, self.view_height as f64])
+        let ms = self.ms
+        let smp = self.ms_sampler
+        let tr = self.transmittance
+        t.frame { g -> g.draw(pipe, count: 3, bind: [buf, ms, smp, tr]) }
     }
 
     /// The sky over a flat local scene with y up, its ground at y = 0, `meters_per_unit`
@@ -437,14 +756,24 @@ impl Sky {
     /// direction to the sun.
     pub fn draw(self, f: any, view_proj: f64[], eye: f64[], sun: f64[]) {
         self.write(self.uniforms, view_proj, eye, sun, false)
-        f.draw(self.back, count: 3, bind: [self.uniforms, self.ms, self.ms_sampler])
+        if self.tables {
+            self.view_table(self.view, self.view_pipe, self.view_u, eye, sun)
+            f.draw(self.back_tables, count: 3, bind: [self.uniforms, self.ms, self.ms_sampler, self.transmittance, self.view])
+        } else {
+            f.draw(self.back, count: 3, bind: [self.uniforms, self.ms, self.ms_sampler])
+        }
     }
 
     /// The atmosphere over what was drawn (the globe): the haze at its edge and over the ground.
     /// (It has its own uniform buffer, so `draw` and `haze` can be in one frame.)
     pub fn haze(self, f: any, view_proj: f64[], eye: f64[], sun: f64[]) {
         self.write(self.haze_uniforms, view_proj, eye, sun, true)
-        f.draw(self.over, count: 3, bind: [self.haze_uniforms, self.ms, self.ms_sampler])
+        if self.tables {
+            self.view_table(self.view_haze, self.view_haze_pipe, self.view_haze_u, eye, sun)
+            f.draw(self.over_tables, count: 3, bind: [self.haze_uniforms, self.ms, self.ms_sampler, self.transmittance, self.view_haze])
+        } else {
+            f.draw(self.over, count: 3, bind: [self.haze_uniforms, self.ms, self.ms_sampler])
+        }
     }
 }
 
