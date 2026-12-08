@@ -13,7 +13,7 @@ of H100s, in the browser and inside React.
 **Website: [zyth.io](https://zyth.io)**
 
 **1.6 ms to start a built program** (Java: 24.2). **1,276 TFLOP/s of fp8 on one H100** (PyTorch: 1,125).
-**100% of 202 tasks written right on the first try** by Claude and GPT.
+**93 and 94 of 96 fresh held-out tasks right on the first try** by Claude and GPT (in Python: 96). [How it was measured](https://zyth.io/ai/).
 
 [![Spec and libraries](https://img.shields.io/badge/spec%20%26%20libraries-Apache%202.0%20%7C%20MIT-blue.svg)](LICENSING.md) [![Compiler](https://img.shields.io/badge/compiler-free%20to%20use-8b5cff.svg)](LICENSING.md) [![Status](https://img.shields.io/badge/status-preview-orange.svg)](#status) [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20browser-lightgrey.svg)](https://zyth.io)
 
@@ -173,7 +173,7 @@ cargo test --release
 
 ## Status
 
-**Preview.** The language and its tools are still changing. The latest release is **0.1.13** (2026-12-06, Linux x86-64
+**Preview.** The language and its tools are still changing. The latest release is **0.1.15** (2026-12-08, Linux x86-64
 and Arm); macOS and Windows builds last came with 0.1.6. What changed in each release: [zyth.io/news](https://zyth.io/news/).
 Try it without installing in the [playground](https://zyth.io/play/) and the [demos](https://zyth.io/demos/), or install with one line:
 
