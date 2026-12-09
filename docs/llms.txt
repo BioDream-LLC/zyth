@@ -125,7 +125,7 @@ let group = decide "Is this email work or personal?" from "Budget review Tuesday
 - Base64: `base64_encode(text_or_bytes)` gives text (`url: true` for the URL-safe alphabet); `base64_decode(t)` gives `Result` of bytes (`text: true` for text). Bytes are lists of whole numbers 0 to 255 (`fs.read_bytes`).
 - Servers: `use zyth.net` and `use zyth.net.{server}`; `server(port: 8080) { app -> app.get("/items/:id", show)  app.post("/login", login) }` with handlers `fn show(req: any) -> any` (`req.params["id"]`, `req.query`, `req.json()`); a map or list answers as JSON, text as text/plain; `net.response(status:, json:, html:, headers:)` for the rest.
 - Databases: `use zyth.db.{sqlite}`, `let db = sqlite.open("app.db")`; `db.query(sql, a, b)` gives a list of maps, `db.first(...)` `?` a row, `db.value(...)` `?` one value, `db.exec(...)` rows changed, `db.transaction { tx -> ... }`. Values go only as `?` parameters (W0120).
-- HTTPS, sessions, sign-in, CORS, rate limits, Postgres/MySQL, migrations, templates, typed API functions, fake network in tests, traces, metrics, translations, Lambda/containers/Workers: topic `server`.
+- HTTPS, sessions, sign-in, CORS, rate limits, Postgres/MySQL, migrations, templates, typed API functions, fake network in tests, traces, metrics, translations, Lambda/containers/Workers, raw TCP/UDP sockets, WebSocket pub/sub: topic `server`.
 
 ## Concurrency
 - `go { ... }` starts a task; `t.join()`. `scope { ... }` waits for its tasks; a failure cancels siblings. `scope(timeout: 5.seconds) { }`.
@@ -141,7 +141,7 @@ This file covers the language and what most programs need. These topics are in t
 - `decide`: Decision points (AI inside a program)
 - `server`: Web servers (zyth.net, zyth.db, zyth.template)
 - `agents`: MCP servers, agents and sandboxes (zyth.mcp, zyth.agent, zyth.sandbox)
-- `runtime`: GPU kernels, memory reports, code reload (zyth.runtime)
+- `runtime`: GPU kernels, memory reports, code reload, plugins, `type_info`, `ffi.open` (zyth.runtime)
 - `editing`: Commands, speed, and changing code cheaply and safely (zyth edit, zyth test --affected/--mutate, --deny)
 - `model-files`: Loading and saving model files (hub, safetensors, GGUF, ONNX)
 - `vec`: Embeddings, vector search, HRR, relative dates (zyth.vec, zyth.hrr, time.resolve)
