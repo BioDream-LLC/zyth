@@ -1,0 +1,12 @@
+use zyth.net.{server}
+use zyth.process
+fn main() {
+    let port = int(process.env("ZT_PORT") ?? "9001")
+    server(port: port, host: "0.0.0.0") { app ->
+        app.ws("/", compress: true, max_buffer: 1 << 26) { ws ->
+            while let Some(m) = ws.recv() {
+                ws.send(m)
+            }
+        }
+    }
+}

@@ -1,0 +1,14 @@
+plugins { id 'application' }
+repositories { mavenCentral() }
+dependencies {
+    implementation 'io.netty:netty-all:4.2.22.Final'
+    runtimeOnly 'io.netty:netty-transport-native-epoll:4.2.22.Final:linux-x86_64'
+}
+java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }
+application { mainClass = 'bench.Server' }
+task fatJar(type: Jar) {
+    manifest { attributes 'Main-Class': 'bench.Server' }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }
+    with jar
+}

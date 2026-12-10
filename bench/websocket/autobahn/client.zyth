@@ -1,0 +1,30 @@
+use zyth.net
+use zyth.process
+fn main() {
+    let base = "ws://127.0.0.1:9002"
+    let compress = (process.env("ZT_COMPRESS") ?? "") == "1"
+    let agent = if compress { "zyth-client-deflate" } else { "zyth-client" }
+    let cnt = net.websocket(base + "/getCaseCount")
+    let n = int(cnt.recv() ?? "0")
+    cnt.close()
+    print("cases:", n)
+    for i in 1..=n {
+        let r = try {
+            let ws = net.websocket(base + "/runCase?case=" + str(i) + "&agent=" + agent, compress: compress, timeout: 10)
+            let mut going = true
+            while going {
+                match ws.recv() {
+                    Some(m) => {
+                        let s = try { ws.send(m) }
+                        if s.is_err() { going = false }
+                    }
+                    None => going = false,
+                }
+            }
+        }
+        if r.is_err() && i % 50 == 0 { print(i, "error") }
+    }
+    let u = net.websocket(base + "/updateReports?agent=" + agent)
+    let _ = u.recv()
+    print("done")
+}
