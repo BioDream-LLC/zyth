@@ -16,14 +16,24 @@
 //!
 //! How: the particles move in longitude and latitude (on the WGS84 ellipsoid with
 //! `ellipsoid: true`: metres become degrees through the radii of curvature at each latitude),
-//! so the trails are kept in a longitude/latitude picture (`Trails` on an rgba16f surface of
-//! `width` x `height`, row 0 at the north edge). `Drape` lays any such picture on the globe:
-//! it draws the tiles the globe chose this frame again (the same vertices, so terrain, the
-//! polar caps and the change to a flat map (`globe.morph`) are followed), finds each pixel's
-//! latitude and longitude from its place on the ellipsoid, and reads the picture there. The
-//! trails therefore never have to be redrawn when the camera moves. Each particle's head is
-//! also drawn where it is on the ellipsoid (`heads`), as a dot of `head_size` pixels, on the
-//! globe (morph 0; on a flat map the trails alone show the particles).
+//! so the trails are kept in a longitude/latitude picture (`Trails` on an rgba16f surface,
+//! row 0 at the north edge). `Drape` lays any such picture on the globe: it draws the tiles
+//! the globe chose this frame again (the same vertices, so terrain, the polar caps and the
+//! change to a flat map (`globe.morph`) are followed), finds each pixel's latitude and
+//! longitude from its place on the ellipsoid, and reads the picture there. The trails
+//! therefore never have to be redrawn when the camera moves. Each particle's head is also
+//! drawn where it is (`heads`), as a dot of `head_size` pixels: on the ellipsoid, on the flat
+//! map (`globe.projection`, computed in the shader) or between them as the globe morphs.
+//!
+//! The picture follows the view (unless `width` and `height` are given): each frame `draw`
+//! measures, from the tiles the globe chose, which part of the field is in view and how many
+//! pixels a degree takes there, and when the picture no longer covers the view or its texels
+//! are much larger (or much smaller) than the pixels, the next `step` makes a new one over
+//! the view (padded by `pad` on each side) with about `detail` texels a pixel, at most
+//! `max_side` texels a side and `max_texels` in all, carries the trails over into it, and
+//! keeps the particles inside it (`Particles.set_region`). `fit` does it at once. From far
+//! away the whole field is in view; close to the ground a picture of the same size covers a
+//! few degrees, so a texel is metres rather than the 20 km of a fixed 2048 x 1024 picture.
 //!
 //! Arrows, streamlines and wind barbs are drawn the same way: into a longitude/latitude
 //! surface (`latlon_view(bounds)` maps it), then draped (`wind.barbs_on` and friends in
@@ -31,7 +41,8 @@
 
 use zyth.gfx
 use geo.{sub3}
-use scene3d.globe.{Globe, Camera}
+use geo.tiles.{tile_bounds}
+use scene3d.globe.{Globe, Camera, tile_of}
 use scene3d.wind.{WindField, Particles, Trails, ortho, speed_stops, FIELD_WGSL, WGS84_E2}
 use scene3d.playback.{palette}
 
@@ -63,8 +74,10 @@ struct V { @builtin(position) pos: vec4f, @location(0) p: vec3f }
     let p = v.p;
     let lon = degrees(atan2(p.y, p.x));
     let lat = degrees(atan2(p.z, length(p.xy) * (1.0 - d.k.z)));
-    var x = (lon - d.b.x) / (d.b.z - d.b.x);
-    if (d.k.x > 0.5) { x = x - floor(x); }
+    var dl = lon - d.b.x;
+    // (a field all the way round: the picture may start anywhere and cover part of the way)
+    if (d.k.x > 0.5) { dl = dl - floor(dl / 360.0) * 360.0; }
+    let x = dl / (d.b.z - d.b.x);
     let y = (d.b.w - lat) / (d.b.w - d.b.y);
     if (x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) { discard; }
     let c = textureSampleLevel(pic, smp, vec2f(x, y), 0.0);
@@ -77,12 +90,17 @@ struct V { @builtin(position) pos: vec4f, @location(0) p: vec3f }
 """
 
 /// A picture over longitudes and latitudes (a texture or a surface; row 0 at `bounds`' north
-/// edge, column 0 at its west edge) laid on a `Globe`. `wrap: true` for a picture that goes all
-/// the way round (its east edge meets its west edge). Draw it after `globe.draw` in the same
-/// frame, with the same camera.
+/// edge, column 0 at its west edge) laid on a `Globe`. `wrap: true` when longitudes are taken
+/// round by 360 degrees to find the picture (a picture that goes all the way round, its east
+/// edge meeting its west edge, or a part of a field that does, which may cross the field's
+/// seam: [300, 20, 420, 60]). Draw it after `globe.draw` in the same frame, with the same camera.
 pub struct Drape {
     pipe: any,
     sampler: any,
+    /// the sampler for pictures that do not go all the way round (`set_bounds` picks)
+    clamped: any = None,
+    repeated: any = None,
+    filter: str = "linear",
     uniforms: any,
     indices: map<str, any> = {},
     bounds: f64[],
@@ -93,10 +111,19 @@ pub struct Drape {
 
 impl Drape {
     pub fn new(surface: any, bounds: f64[] = [-180.0, -90.0, 180.0, 90.0], wrap: ?bool = None, opacity: f64 = 1.0, premultiplied: bool = false, filter: str = "linear") -> Drape {
-        let round = wrap ?? (abs(bounds[2] - bounds[0] - 360.0) < 0.000001)
+        let full = abs(bounds[2] - bounds[0] - 360.0) < 0.000001
+        let round = wrap ?? full
         let pipe = surface.pipeline(gfx.shader(DRAPE_WGSL), buffers: [["f32x3", "f32x3", "f32x2", "f32x3"]], depth: "test", cull: "none", blend: "alpha")
-        let smp = gfx.sampler(filter: filter, wrap: [if round { "repeat" } else { "clamp" }, "clamp", "clamp"])
-        return Drape { pipe: pipe, sampler: smp, uniforms: gfx.buffer([0.0] * 12), bounds: bounds, wrap: round, opacity: opacity, premultiplied: premultiplied }
+        let rep = gfx.sampler(filter: filter, wrap: ["repeat", "clamp", "clamp"])
+        let cl = gfx.sampler(filter: filter, wrap: ["clamp", "clamp", "clamp"])
+        return Drape { pipe: pipe, sampler: if round && full { rep } else { cl }, clamped: cl, repeated: rep, filter: filter, uniforms: gfx.buffer([0.0] * 12), bounds: bounds, wrap: round, opacity: opacity, premultiplied: premultiplied }
+    }
+
+    /// Lay a picture over other `bounds` from now on (the same `wrap`).
+    pub fn set_bounds(mut self, bounds: f64[]) {
+        self.bounds = bounds
+        let full = abs(bounds[2] - bounds[0] - 360.0) < 0.000001
+        self.sampler = if self.wrap && full { self.repeated } else { self.clamped }
     }
 
     /// Lay `picture` (a texture or surface) on the tiles `globe` drew in frame `f` for `cam`.
@@ -145,13 +172,48 @@ pub fn latlon_view(bounds: f64[]) -> f64[] = ortho(bounds)
 // ------------------------------------------------------------------ particle heads
 
 // view: vp (projection times the eye's rotation), eye (ECEF), s (lowest speed, highest speed,
-// alpha, size in pixels), k (a, e squared, height above the ellipsoid, width / height of the frame)
+// alpha, size in pixels), k (a, e squared, height above the ellipsoid, 0), px (2 / width,
+// 2 / height), then the flat map (globe.morph > 0): fo (its origin from the eye, morph), fe
+// (east, projection kind), fn (north, a), fu (up, e), pa (lon0, n, F, rho0), pb (k, lat_ts,
+// north, 0), pc (the projection's x and y at the origin)
 const HEADS_WGSL: str = r"""
-struct View { vp: mat4x4f, eye: vec4f, s: vec4f, k: vec4f, px: vec4f }
+struct View { vp: mat4x4f, eye: vec4f, s: vec4f, k: vec4f, px: vec4f, fo: vec4f, fe: vec4f, fn_: vec4f, fu: vec4f, pa: vec4f, pb: vec4f, pc: vec4f }
 @group(0) @binding(2) var<uniform> view: View;
 @group(0) @binding(3) var<storage, read> parts: array<vec4f>;
 @group(0) @binding(4) var pal: texture_2d<f32>;
 struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
+fn tfn(phi: f32, e: f32) -> f32 {
+    let s = e * sin(phi);
+    return tan(0.7853981633974483 - phi * 0.5) / pow((1.0 - s) / (1.0 + s), e * 0.5);
+}
+// geo.proj's forward projections (Projection.forward), in metres: 0 Web Mercator, 1 plate
+// carree, 2 Mercator, 3 Lambert conformal, 4 polar stereographic
+fn flat_xy(lat: f32, lon: f32) -> vec2f {
+    let kind = view.fe.w;
+    let a = view.fn_.w;
+    let e = view.fu.w;
+    var d = lon - view.pa.x;
+    d = d - floor((d + 180.0) / 360.0) * 360.0;
+    let dl = radians(d);
+    if (kind < 0.5) {
+        let phi = radians(clamp(lat, -85.0511287798066, 85.0511287798066));
+        return vec2f(a * dl, a * log(tan(0.7853981633974483 + phi * 0.5)));
+    }
+    if (kind < 1.5) { return vec2f(a * dl * cos(radians(view.pb.y)), a * radians(lat)); }
+    let phi = radians(clamp(lat, -89.999999, 89.999999));
+    if (kind < 2.5) { return vec2f(a * view.pb.x * dl, -a * view.pb.x * log(tfn(phi, e))); }
+    if (kind < 3.5) {
+        let rho = a * view.pa.z * pow(tfn(phi, e), view.pa.y);
+        let th = view.pa.y * dl;
+        return vec2f(rho * sin(th), view.pa.w - rho * cos(th));
+    }
+    if (view.pb.z > 0.5) {
+        let rho = view.pb.x * tfn(radians(lat), e);
+        return vec2f(rho * sin(dl), -rho * cos(dl));
+    }
+    let rho = view.pb.x * tfn(radians(-lat), e);
+    return vec2f(rho * sin(dl), rho * cos(dl));
+}
 @vertex fn vs(@builtin(vertex_index) k: u32, @builtin(instance_index) i: u32) -> V {
     let q = parts[i];
     let a = sincos_q(radians(q.y));
@@ -160,7 +222,15 @@ struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
     let n = view.k.x / sqrt(1.0 - view.k.y * s * s);
     let h = view.k.z;
     // on the ellipsoid, relative to the eye (f32: within a metre at the Earth's radius)
-    let p = vec3f((n + h) * a.y * o.y, (n + h) * a.y * o.x, (n * (1.0 - view.k.y) + h) * s) - view.eye.xyz;
+    var p = vec3f((n + h) * a.y * o.y, (n + h) * a.y * o.x, (n * (1.0 - view.k.y) + h) * s) - view.eye.xyz;
+    let t = view.fo.w;
+    if (t > 0.0) {
+        // on the flat map: the projection's metres from the origin along its east and north
+        // (f32: within a few metres), moved there as the globe's tiles are
+        let d = flat_xy(q.y, q.x) - view.pc.xy;
+        let f = view.fo.xyz + view.fe.xyz * d.x + view.fn_.xyz * d.y + view.fu.xyz * h;
+        p = mix(p, f, t);
+    }
     var c = view.vp * vec4f(p, 1.0);
     c.z = c.z - 2.0e-6 * c.w;
     let corner = array(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(-1.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0));
@@ -175,11 +245,42 @@ struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
 @fragment fn fs(v: V) -> @location(0) vec4f { return v.c; }
 """
 
+fn projection_code(kind: str) -> f64 = if kind == "web_mercator" { 0.0 } else if kind == "plate_carree" { 1.0 } else if kind == "mercator" { 2.0 } else if kind == "lambert_conformal" { 3.0 } else { 4.0 }
+
+// ------------------------------------------------------------------ carrying trails over
+
+// the old picture read at the places of the new one's texels: n (new bounds), o (old bounds),
+// k (wrap by 360, 0, 0, 0)
+const REGRID_WGSL: str = r"""
+struct G { n: vec4f, o: vec4f, k: vec4f }
+@group(0) @binding(0) var old: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> g: G;
+@group(0) @binding(2) var smp: sampler;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) q: vec4f) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(old, 0));
+    let to = q.xy / vec2f(g.k.y, g.k.z);
+    let lon = mix(g.n.x, g.n.z, to.x);
+    let lat = mix(g.n.w, g.n.y, to.y);
+    var dl = lon - g.o.x;
+    if (g.k.x > 0.5) { dl = dl - floor(dl / 360.0) * 360.0; }
+    let x = dl / (g.o.z - g.o.x);
+    let y = (g.o.w - lat) / (g.o.w - g.o.y);
+    if (x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) { return vec4f(0.0); }
+    return textureSampleLevel(old, smp, vec2f(x, y), 0.0);
+}
+"""
+
 // ------------------------------------------------------------------ wind on the globe
 
 /// Particles, trails and heads of a geographic `field` on a globe drawn on `surface`. The
-/// trails live in a `width` x `height` longitude/latitude picture over the field (all the way
-/// round when the field is), so they stay put when the camera moves.
+/// trails live in a longitude/latitude picture over the field, so they stay put when the
+/// camera moves. With `width` and `height` the picture is that size over the whole field (all
+/// the way round when the field is); without them (0) it follows the view (see the top of
+/// this file).
 pub struct GlobeWind {
     field: WindField,
     parts: Particles,
@@ -191,44 +292,298 @@ pub struct GlobeWind {
     head_uniforms: any,
     pal: any,
     speeds: f64[],
-    /// draw each particle's head on the ellipsoid (dots of `head_size` pixels across)
+    /// draw each particle's head (dots of `head_size` pixels across)
     show_heads: bool = true,
     head_size: f64 = 2.0,
     head_alpha: f64 = 1.0,
     /// how high above the ellipsoid the heads are drawn (metres)
     head_height: f64 = 0.0,
     view: f64[],
+    /// the picture follows the view (`width`/`height` not given)
+    follow: bool = false,
+    /// texels a pixel, padding on each side (a part of the view's span) and the most texels
+    /// a side and in all, for a picture that follows the view
+    detail: f64 = 1.0,
+    pad: f64 = 0.25,
+    max_side: i64 = 4096,
+    max_texels: i64 = 4194304,
+    /// what the view wants, measured by the last `draw` ([west, south, east, north, texels a
+    /// degree east, texels a degree north]; empty: nothing to do)
+    want: f64[] = [],
+    /// how many pictures were made for the view (the first included)
+    refits: i64 = 0,
+    /// while the view keeps changing, measure it every this many frames
+    measure_every: i64 = 6,
+    seen: f64[] = [],
+    frames: i64 = 0,
+    measured: i64 = -1000,
+    fade: f64 = 0.96,
+    style: str = "lines",
+    alpha: f64 = 0.9,
+    stops: f64[][] = [],
+    regrid: any = None,
+    regrid_sampler: any = None,
 }
 
 impl GlobeWind {
-    pub fn new(surface: any, field: WindField, count: i64 = 65536, life: f64 = 4.0, drop: f64 = 0.002, method: str = "rk2", seed: i64 = 1, respawn: bool = true, points: f64[][] = [], width: i64 = 2048, height: i64 = 1024, fade: f64 = 0.96, style: str = "lines", alpha: f64 = 0.9, opacity: f64 = 1.0, speeds: f64[] = [], stops: f64[][] = []) -> GlobeWind {
+    pub fn new(surface: any, field: WindField, count: i64 = 65536, life: f64 = 4.0, drop: f64 = 0.002, method: str = "rk2", seed: i64 = 1, respawn: bool = true, points: f64[][] = [], width: i64 = 0, height: i64 = 0, fade: f64 = 0.96, style: str = "lines", alpha: f64 = 0.9, opacity: f64 = 1.0, speeds: f64[] = [], stops: f64[][] = [], detail: f64 = 1.0, max_side: i64 = 4096, max_texels: i64 = 4194304) -> GlobeWind {
         let b = field.bounds
         let bounds = if field.wrap { [b[0], b[1], b[0] + 360.0, b[3]] } else { b }
-        let picture = gfx.surface(width: width, height: height, format: "rgba16f")
+        let follow = width <= 0 || height <= 0
+        // (following the view: a small picture over the whole field until the first `draw`
+        // has measured the view)
+        let pw = if follow { 512 } else { width }
+        let ph = if follow { 256 } else { height }
+        let picture = gfx.surface(width: pw, height: ph, format: "rgba16f")
         let sp = if speeds.len() == 2 { speeds } else { [0.0, max(field.max_speed, 0.000001)] }
         let trails = Trails.new(picture, fade: fade, style: style, alpha: alpha, speeds: sp, stops: stops)
         let parts = Particles.new(field, count: count, life: life, drop: drop, method: method, seed: seed, respawn: respawn, points: points)
         let heads = surface.pipeline(gfx.shader(FIELD_WGSL + HEADS_WGSL), depth: "test", cull: "none", blend: "alpha")
         let pal = gfx.texture(palette(if stops.len() > 0 { stops } else { speed_stops(sp[1]) }, 0.0, sp[1], steps: false), format: "rgba8srgb")
-        return GlobeWind { field: field, parts: parts, picture: picture, trails: trails, drape: Drape.new(surface, bounds, wrap: Some(field.wrap), opacity: opacity, premultiplied: true), bounds: bounds, heads: heads, head_uniforms: gfx.buffer([0.0] * 36), pal: pal, speeds: sp, view: ortho(bounds) }
+        return GlobeWind { field: field, parts: parts, picture: picture, trails: trails, drape: Drape.new(surface, bounds, wrap: Some(field.wrap), opacity: opacity, premultiplied: true), bounds: bounds, heads: heads, head_uniforms: gfx.buffer([0.0] * 60), pal: pal, speeds: sp, view: ortho(bounds), follow: follow, detail: detail, max_side: max_side, max_texels: max_texels, fade: fade, style: style, alpha: alpha, stops: stops, regrid_sampler: gfx.sampler(filter: "linear", wrap: ["clamp", "clamp", "clamp"]) }
     }
 
     /// Move the particles `steps` times by `dt` seconds, then fade the trails and draw the
-    /// particles' last moves into them (all on the GPU, now).
+    /// particles' last moves into them (all on the GPU, now). A picture that follows the view
+    /// is made again first when the last `draw` found it no longer fits.
     pub fn step(mut self, dt: f64, steps: i64 = 1) {
+        if self.follow && self.want.len() == 6 { self.apply() }
         self.parts.step(dt, steps: steps)
-        self.trails.update(self.parts, self.view)
+        var also: f64[][] = []
+        // (a part of a field all the way round that goes past its seam: particles there are
+        // drawn 360 degrees further east too)
+        let b = self.bounds
+        if self.field.wrap && b[2] > self.field.bounds[0] + 360.0 { also.push(ortho([b[0] - 360.0, b[1], b[2] - 360.0, b[3]])) }
+        self.trails.update(self.parts, self.view, also: also)
     }
 
-    /// The trails on the globe, then the heads (after `globe.draw(f, cam)`).
+    /// The trails on the globe, then the heads (after `globe.draw(f, cam)`). For a picture that
+    /// follows the view, also measures what this view wants (used by the next `step`).
     pub fn draw(mut self, f: any, cam: Camera, globe: Globe) {
+        if self.follow {
+            // (measured again only when the view changed, and while it keeps changing at
+            // most every `measure_every` frames: measuring takes milliseconds in Zyth)
+            let e = cam.eye
+            let fw = cam.forward
+            let key = [e[0], e[1], e[2], fw[0], fw[1], fw[2], cam.up[0], cam.up[1], cam.up[2], cam.fov, globe.morph, f.width as f64, f.height as f64, globe.selected.len() as f64]
+            self.frames += 1
+            if key != self.seen && (self.frames - self.measured >= self.measure_every || self.seen.len() == 0) {
+                self.want = self.measure(globe, cam, f.width, f.height)
+                self.seen = key
+                self.measured = self.frames
+            }
+        }
         self.drape.draw(f, cam, globe, self.trails.current())
-        if self.show_heads && globe.morph <= 0.0 {
+        if self.show_heads {
             let e = cam.eye
             let fl = self.field
-            self.head_uniforms.write(globe.vp + [e[0], e[1], e[2], 0.0, self.speeds[0], self.speeds[1], self.head_alpha, self.head_size * 0.5, 6378137.0, WGS84_E2, self.head_height, 0.0, 2.0 / (f.width as f64), 2.0 / (f.height as f64), 0.0, 0.0])
+            let pr = globe.projection
+            let o = globe.frame_o
+            let fe = globe.frame_e
+            let fnn = globe.frame_n
+            let fu = globe.frame_u
+            let xy = globe.frame_xy
+            let flat = [o[0] - e[0], o[1] - e[1], o[2] - e[2], max(globe.morph, 0.0), fe[0], fe[1], fe[2], projection_code(pr.kind), fnn[0], fnn[1], fnn[2], pr.a, fu[0], fu[1], fu[2], pr.e, pr.lon0, pr.n, pr.big_f, pr.rho0, pr.k, pr.lat_ts, if pr.north { 1.0 } else { 0.0 }, 0.0, xy[0], xy[1], 0.0, 0.0]
+            self.head_uniforms.write(globe.vp + [e[0], e[1], e[2], 0.0, self.speeds[0], self.speeds[1], self.head_alpha, self.head_size * 0.5, 6378137.0, WGS84_E2, self.head_height, 0.0, 2.0 / (f.width as f64), 2.0 / (f.height as f64), 0.0, 0.0] + flat)
             f.draw(self.heads, count: 6, instances: self.parts.count, bind: [fl.info, fl.buffer, self.head_uniforms, self.parts.parts, self.pal])
         }
+    }
+
+    /// Fit the picture to what `cam` shows of `globe` in a frame of `width` x `height` now
+    /// (after `globe.update`), instead of at the next `step`.
+    pub fn fit(mut self, globe: Globe, cam: Camera, width: i64, height: i64) {
+        self.want = self.measure(globe, cam, width, height)
+        self.apply()
+    }
+
+    /// The picture's size in texels and the bounds it covers: [width, height, west, south,
+    /// east, north].
+    pub fn picture_size(self) -> f64[] = [self.picture.width as f64, self.picture.height as f64] + self.bounds
+
+    /// The part of the field the tiles `globe` chose cover in view, and the most pixels a
+    /// degree east and north takes on them (from their grid lines as drawn): [west, south,
+    /// east, north, east pixels a degree, north pixels a degree], or [] when none of the field
+    /// is in view. (The globe keeps some coarse tiles out of view or behind the horizon: a tile
+    /// counts when a point of its grid faces the camera, is in front of it, and the grid's
+    /// box on the screen meets the frame.)
+    fn measure(self, globe: Globe, cam: Camera, width: i64, height: i64) -> f64[] {
+        var spans: f64[][] = []
+        var south = 90.0
+        var north = -90.0
+        var dx = 0.0
+        var dy = 0.0
+        let fw = width as f64
+        let fh = height as f64
+        for key in globe.selected {
+            let t = tile_of(key)
+            let b = tile_bounds(t)
+            let last = (1 << t.z) - 1
+            // a grid of n x n squares over the tile (more for the big tiles of the first zooms)
+            let n = max(4 >> t.z, 1)
+            var pts: f64[][] = []
+            var x0 = 1.0e30
+            var y0 = 1.0e30
+            var x1 = -1.0e30
+            var y1 = -1.0e30
+            for j in 0..(n + 1) {
+                for i in 0..(n + 1) {
+                    let lat = b[1] + (b[3] - b[1]) * (j as f64) / (n as f64)
+                    let lon = b[0] + (b[2] - b[0]) * (i as f64) / (n as f64)
+                    let g = globe.place(lat, lon, 0.0)
+                    let up = globe.up_at(lat, lon)
+                    let facing = (cam.eye[0] - g[0]) * up[0] + (cam.eye[1] - g[1]) * up[1] + (cam.eye[2] - g[2]) * up[2] > 0.0
+                    let q = screen_point(globe, cam, g, width, height)
+                    let ok = facing && q[2] >= 0.0 && q[2] <= 1.0
+                    pts.push(if ok { q } else { [] })
+                    if ok {
+                        x0 = min(x0, q[0])
+                        y0 = min(y0, q[1])
+                        x1 = max(x1, q[0])
+                        y1 = max(y1, q[1])
+                    }
+                }
+            }
+            if x1 < 0.0 || y1 < 0.0 || x0 > fw || y0 > fh { continue }
+            spans.push([b[0], b[2]])
+            south = min(south, if t.y == last { -90.0 } else { b[1] })
+            north = max(north, if t.y == 0 { 90.0 } else { b[3] })
+            // pixels along each grid line east-west and north-south (lines with a point out of
+            // view left out)
+            for r in 0..(n + 1) {
+                var ex = 0.0
+                var ey = 0.0
+                var okx = true
+                var oky = true
+                for c in 0..n {
+                    let a = pts[r * (n + 1) + c]
+                    let bb = pts[r * (n + 1) + c + 1]
+                    if a.len() == 0 || bb.len() == 0 { okx = false } else { ex += sqrt((bb[0] - a[0]) * (bb[0] - a[0]) + (bb[1] - a[1]) * (bb[1] - a[1])) }
+                    let a2 = pts[c * (n + 1) + r]
+                    let b2 = pts[(c + 1) * (n + 1) + r]
+                    if a2.len() == 0 || b2.len() == 0 { oky = false } else { ey += sqrt((b2[0] - a2[0]) * (b2[0] - a2[0]) + (b2[1] - a2[1]) * (b2[1] - a2[1])) }
+                }
+                if okx { dx = max(dx, ex / max(b[2] - b[0], 0.000001)) }
+                if oky { dy = max(dy, ey / max(b[3] - b[1], 0.000001)) }
+            }
+        }
+        if spans.len() == 0 || dx <= 0.0 || dy <= 0.0 { return [] }
+        // the longitudes covered: the circle less its widest gap between the tiles
+        spans.sort_by_key(|x: f64[]| x[0])
+        var merged: f64[][] = []
+        for sp in spans {
+            if merged.len() > 0 && sp[0] <= merged[merged.len() - 1][1] + 0.000001 {
+                let m = merged.len() - 1
+                merged[m] = [merged[m][0], max(merged[m][1], sp[1])]
+            } else {
+                merged.push(sp)
+            }
+        }
+        var gap = merged[0][0] + 360.0 - merged[merged.len() - 1][1]
+        var west = merged[0][0]
+        var east = merged[merged.len() - 1][1]
+        for k in 1..merged.len() {
+            let g = merged[k][0] - merged[k - 1][1]
+            if g > gap {
+                gap = g
+                west = merged[k][0]
+                east = merged[k - 1][1] + 360.0
+            }
+        }
+        if gap <= 0.000001 {
+            west = -180.0
+            east = 180.0
+        }
+        let r = self.clip([west, max(south, -90.0), east, min(north, 90.0)], 0.0)
+        if r.len() == 0 { return [] }
+        return r + [dx, dy]
+    }
+
+    /// `want` ([west, south, east, north] on the circle of longitudes), padded by `pad` of its
+    /// span on each side, as the field's longitudes and inside the field; [] when it misses
+    /// the field.
+    fn clip(self, want: f64[], pad: f64) -> f64[] {
+        let fb = self.field.bounds
+        let pl = (want[2] - want[0]) * pad
+        let pa = (want[3] - want[1]) * pad
+        var west = want[0] - pl
+        var east = want[2] + pl
+        let south = max(want[1] - pa, fb[1])
+        let north = min(want[3] + pa, fb[3])
+        if north <= south { return [] }
+        if self.field.wrap {
+            if east - west >= 360.0 { return [fb[0], south, fb[0] + 360.0, north] }
+            let w = fb[0] + (west - fb[0]) - floor((west - fb[0]) / 360.0) * 360.0
+            return [w, south, w + (east - west), north]
+        }
+        // the parts of the field the span meets, a turn either way
+        var lo = 1.0e30
+        var hi = -1.0e30
+        for k in [-720.0, -360.0, 0.0, 360.0, 720.0] {
+            let a = max(west + k, fb[0])
+            let b = min(east + k, fb[2])
+            if b > a {
+                lo = min(lo, a)
+                hi = max(hi, b)
+            }
+        }
+        if hi <= lo { return [] }
+        return [lo, south, hi, north]
+    }
+
+    /// A new picture when the one there does not cover what the view wants, when a new one
+    /// would have texels more than 1.5 times smaller, or when its texels are more than 2.5
+    /// times smaller than the view needs.
+    fn apply(mut self) {
+        let w = self.want
+        self.want = []
+        if w.len() != 6 { return }
+        let nb = self.clip([w[0], w[1], w[2], w[3]], self.pad)
+        if nb.len() == 0 { return }
+        let need_x = w[4] * self.detail
+        let need_y = w[5] * self.detail
+        var pw = (nb[2] - nb[0]) * need_x
+        var ph = (nb[3] - nb[1]) * need_y
+        // within the limits, the same shrink both ways
+        let shrink = max(max(pw / (self.max_side as f64), ph / (self.max_side as f64)), max(sqrt(pw * ph / (self.max_texels as f64)), 1.0))
+        pw = max(ceil(pw / shrink), 16.0)
+        ph = max(ceil(ph / shrink), 16.0)
+        if self.refits > 0 {
+            let b = self.bounds
+            let ppd_x = (self.picture.width as f64) / (b[2] - b[0])
+            let ppd_y = (self.picture.height as f64) / (b[3] - b[1])
+            // (inside: the wanted west taken round to the picture's)
+            var dw = w[0] - b[0]
+            if self.field.wrap { dw = dw - floor(dw / 360.0) * 360.0 }
+            let inside = dw >= -0.000001 && dw + (w[2] - w[0]) <= b[2] - b[0] + 0.000001 && w[1] >= b[1] - 0.000001 && w[3] <= b[3] + 0.000001
+            let sharper = pw / (nb[2] - nb[0]) > ppd_x * 1.5 || ph / (nb[3] - nb[1]) > ppd_y * 1.5
+            let fine = ppd_x > need_x * 2.5 && ppd_y > need_y * 2.5
+            if inside && !sharper && !fine { return }
+        }
+        self.resize(nb, pw as i64, ph as i64)
+    }
+
+    /// Lay the trails in a new picture of `width` x `height` over `bounds` (carrying over what
+    /// the old one held), and keep the particles inside it.
+    pub fn resize(mut self, bounds: f64[], width: i64, height: i64) {
+        let old = self.trails.current()
+        let ob = self.bounds
+        self.picture = gfx.surface(width: width, height: height, format: "rgba16f")
+        self.trails = Trails.new(self.picture, fade: self.fade, style: self.style, alpha: self.alpha, speeds: self.speeds, stops: self.stops)
+        // (the next `update` fades from the surface `current()` gives now)
+        let dst = self.trails.current()
+        let pipe = dst.pipeline(gfx.shader(REGRID_WGSL))
+        let g = bounds + ob + [if self.field.wrap { 1.0 } else { 0.0 }, width as f64, height as f64, 0.0]
+        dst.frame(clear: [0.0, 0.0, 0.0, 0.0]) { f ->
+            f.draw(pipe, count: 3, bind: [old, g, self.regrid_sampler])
+        }
+        self.bounds = bounds
+        self.view = ortho(bounds)
+        self.drape.set_bounds(bounds)
+        let fb = self.field.bounds
+        let whole = self.field.wrap && bounds[2] - bounds[0] >= 359.999999 && bounds[1] <= fb[1] && bounds[3] >= fb[3]
+        let same = !self.field.wrap && bounds[0] <= fb[0] && bounds[2] >= fb[2] && bounds[1] <= fb[1] && bounds[3] >= fb[3]
+        self.parts.set_region(if whole || same { [] } else { bounds })
+        self.refits += 1
     }
 
     /// Clear the trails.

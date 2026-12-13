@@ -1,0 +1,115 @@
+// grib on real forecast files (item 148): one message each from NOAA HRRR (3 km Lambert
+// conformal, complex packing with spatial differencing), NOAA NAM 12 km (grid 218, Lambert) and
+// ECMWF's open data (0.25 degree, CCSDS packing), kept as the producers wrote them (sources and
+// licences in make_real_reference.py). The reference numbers are ecCodes 2.50's.
+use grib.{read, Message}
+use grib.tests.real_reference.{cases}
+
+fn close(a: f64, b: f64, tol: f64) -> bool = abs(a - b) <= tol * max(abs(b), 1.0)
+
+fn header(file: str, m: Message, r: any) {
+    let ints = {"edition": m.edition, "discipline": m.discipline, "centre": m.centre, "year": m.year, "month": m.month, "day": m.day, "hour": m.hour, "ni": m.ni, "nj": m.nj, "scan": m.scan, "category": m.category, "number": m.number, "level_type": m.level_type, "forecast_time": m.forecast_time, "points": m.points, "grid_template": m.grid_template, "product_template": m.product_template, "packing_template": m.packing_template, "bits": m.bits}
+    for (k, ours) in ints.items() {
+        assert(ours == r[k], "{file}: {k} {ours}, ecCodes {r[k]}")
+    }
+    assert(m.count == r["values_count"], "{file}: {m.count} values, ecCodes {r["values_count"]}")
+    let level = if m.level_type == 100 { m.level / 100.0 } else { m.level }
+    assert(level == r["level"] as f64, "{file}: level {level}, ecCodes {r["level"]}")
+    for (k, ours) in {"lat1": m.lat1, "lon1": m.lon1}.items() {
+        let o = if k == "lon1" && ours < 0.0 { ours + 360.0 } else { ours }
+        assert(abs(o - r[k]) < 1e-9, "{file}: {k} {ours}, ecCodes {r[k]}")
+    }
+}
+
+fn values(file: str, m: Message, r: any) {
+    let v = m.data().tolist()
+    var s = 0.0
+    var s2 = 0.0
+    var lo = v[0]
+    var hi = v[0]
+    for x in v {
+        s += x
+        s2 += x * x
+        lo = min(lo, x)
+        hi = max(hi, x)
+    }
+    assert(close(s, r["sum"], 1e-9), "{file}: sum {s}, ecCodes {r["sum"]}")
+    assert(close(s2, r["sum2"], 1e-9), "{file}: sum of squares {s2}, ecCodes {r["sum2"]}")
+    assert(lo == r["lo"] && hi == r["hi"], "{file}: values {lo} to {hi}, ecCodes {r["lo"]} to {r["hi"]}")
+    let every: f64[] = r["every997"]
+    for k in 0..every.len() {
+        assert(v[k * 997] == every[k], "{file}: value {k * 997} is {v[k * 997]}, ecCodes {every[k]}")
+    }
+}
+
+fn coordinates(file: str, m: Message, r: any) {
+    let ll = m.latlons().unwrap()
+    let la = ll[0].reshape(m.count).tolist()
+    let lo = ll[1].reshape(m.count).tolist()
+    let want_la: f64[] = r["lats_some"]
+    let want_lo: f64[] = r["lons_some"]
+    for k in 0..want_la.len() {
+        let i = k * 9973
+        // (1e-9 degrees is 0.1 mm)
+        assert(abs(la[i] - want_la[k]) < 1e-9, "{file}: latitude of point {i} {la[i]}, ecCodes {want_la[k]}")
+        let d = abs(lo[i] - want_lo[k]) % 360.0
+        assert(min(d, 360.0 - d) < 1e-9, "{file}: longitude of point {i} {lo[i]}, ecCodes {want_lo[k]}")
+    }
+    var sl = 0.0
+    for x in la { sl += x }
+    assert(abs(sl - r["lat_sum"]) < 1e-9 * (m.count as f64) + 1e-6, "{file}: latitudes sum to {sl}, ecCodes {r["lat_sum"]}")
+}
+
+fn case_of(file: str) -> any {
+    for c in cases() {
+        if c["file"] == file { return c }
+    }
+    assert(false, "no reference for {file}")
+    return {}
+}
+
+@test
+fn hrrr_lambert_matches_eccodes() {
+    let r = case_of("hrrr_cfnsf.grib2")
+    let msgs = read("tests/real/hrrr_cfnsf.grib2").unwrap()
+    assert(msgs.len() == 1, "{msgs.len()} fields")
+    let m = msgs[0]
+    header("hrrr", m, r)
+    values("hrrr", m, r)
+    // the grid's Lambert projection as HRRR states it: 38.5 N twice, 97.5 W, a sphere of 6371229 m
+    assert(m.latin1 == 38.5 && m.latin2 == 38.5 && m.lov == 262.5 && m.dx == 3000.0 && m.dy == 3000.0, "{m.latin1} {m.latin2} {m.lov} {m.dx} {m.dy}")
+    assert(m.earth_a == 6371229.0 && m.earth_f == 0.0, "earth {m.earth_a} {m.earth_f}")
+    // (the coordinates of all 1.9 million points take long in Zyth code; the NAM grid's
+    // coordinates are checked below, by the same code)
+    let p = m.projection().unwrap()
+    let o = p.forward(m.lat1, m.lon1)
+    let want_la: f64[] = r["lats_some"]
+    let want_lo: f64[] = r["lons_some"]
+    for k in 0..want_la.len() {
+        let i = k * 9973
+        let q = p.inverse(o[0] + m.dx * ((i % m.ni) as f64), o[1] + m.dy * ((i / m.ni) as f64))
+        assert(abs(q[0] - want_la[k]) < 1e-9, "point {i}: latitude {q[0]}, ecCodes {want_la[k]}")
+        let d = abs(q[1] - want_lo[k]) % 360.0
+        assert(min(d, 360.0 - d) < 1e-9, "point {i}: longitude {q[1]}, ecCodes {want_lo[k]}")
+    }
+}
+
+@test
+fn nam_lambert_matches_eccodes() {
+    let r = case_of("nam_tmp50.grib2")
+    let m = read("tests/real/nam_tmp50.grib2").unwrap()[0]
+    header("nam", m, r)
+    values("nam", m, r)
+    assert(m.name == "TMP" && m.level_name() == "50.0 hPa", "{m.name} {m.level_name()}")
+    coordinates("nam", m, r)
+}
+
+@test
+fn ecmwf_ccsds_matches_eccodes() {
+    let r = case_of("ecmwf_r10.grib2")
+    let m = read("tests/real/ecmwf_r10.grib2").unwrap()[0]
+    header("ecmwf", m, r)
+    values("ecmwf", m, r)
+    assert(m.name == "RH", m.name)
+    coordinates("ecmwf", m, r)
+}

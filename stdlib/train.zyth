@@ -7,7 +7,7 @@
 /// whole model; the result is merged back, so a tuned model has the same
 /// architecture as the base model and saves, loads, and exports like it.
 
-use zyth.train.native.{adapt, freeze, unfreeze, copy_model, trainable, layer_names, hub_name, replicate, split_batch, average_grads, copy_weights, partition, share_owned, save_states, ckpt_begin, ckpt_commit, ckpt_latest, rng_state, set_rng_state}
+use zyth.train.native.{adapt, freeze, unfreeze, copy_model, trainable, layer_names, hub_name, replicate, split_batch, average_grads, copy_weights, partition, share_owned, save_states, ckpt_begin, ckpt_commit, ckpt_latest, rng_state, set_rng_state, split_params, join_params, join_wait, scatter_grads, fetch_layer}
 use zyth.optim.{AdamW, cosine_lr, clip_grad_norm}
 use zyth.math.random.{shuffle}
 use zyth.fs
@@ -835,12 +835,26 @@ fn load_layers(models, opts, dir: str) -> i64 {
 /// (its owner, the layers balanced by size), so a model larger than one GPU's memory trains
 /// (ZeRO stage 3 / FSDP, by layer). Each batch is `(x, target)`, split between the GPUs;
 /// `loss(out, target)` gives each GPU's loss, and the step uses their mean. A layer's weights
-/// are copied to the other GPUs when it runs and let go after; the backward pass runs each
+/// are copied to the other GPUs when it runs and let go after (the next layer's copies run on
+/// a second stream while this one computes, unless `prefetch: false`); the backward pass runs each
 /// layer again from the input it was given (activation checkpointing), so only the layers'
 /// inputs are kept. Returns the mean loss of each step. Layers created on the CPU are moved
 /// to their owners without ever being on one GPU together.
-pub fn fit_sharded(layers, data, loss, gpus: i64 = 2, epochs: i64 = 1, lr: f64 = 1e-3, weight_decay: f64 = 0.01, clip: f64 = 1.0, schedule: str = "constant", warmup: i64 = 0, log_every: i64 = 10, checkpoint: str = "", every: i64 = 100, resume: bool = false, keep: i64 = 2) -> f64[] {
+///
+/// With `split: true`, every layer is split as well (FSDP2's per-parameter sharding): each
+/// trainable tensor is cut by rows into `gpus` pieces, GPU i keeping piece i with its gradient
+/// and AdamW state, so no GPU holds all of any layer's training state; a layer is joined on
+/// each GPU when it runs (the next layer's pieces fetched the same way) and its gradients are reduce-scattered back onto
+/// the pieces. A layer's weights and gradient must then fit on one GPU, not its whole state.
+/// With `stream: true` as well, `Linear` layers are not joined at all: GPU i multiplies its
+/// input by one piece of the weight at a time (`x[..., rows of piece p] @ w_p`, the next piece
+/// fetched meanwhile) and sends each piece's gradient straight to its owner, so a Linear layer
+/// larger than one GPU trains (each GPU holds about 1/n of it, and two pieces in flight).
+pub fn fit_sharded(layers, data, loss, gpus: i64 = 2, epochs: i64 = 1, lr: f64 = 1e-3, weight_decay: f64 = 0.01, clip: f64 = 1.0, schedule: str = "constant", warmup: i64 = 0, log_every: i64 = 10, checkpoint: str = "", every: i64 = 100, resume: bool = false, keep: i64 = 2, split: bool = false, prefetch: bool = true, stream: bool = false) -> f64[] {
     let n = max(gpus, 1)
+    if split {
+        return fit_split(layers, data, loss, n, epochs, lr, weight_decay, clip, schedule, warmup, log_every, checkpoint, every, resume, keep, prefetch, stream)
+    }
     let count = layers.len()
     // owners: the largest layers first, each to the GPU holding the least so far
     let sizes = layers.map(|l| trainable(l).map(|p| p.numel()).sum())
@@ -882,15 +896,23 @@ pub fn fit_sharded(layers, data, loss, gpus: i64 = 2, epochs: i64 = 1, lr: f64 =
             // forward without a tape, keeping each layer's input on each GPU
             var acts = []
             var h = parts.map(|p| p[0])
+            // (layer k + 1 is fetched to the other GPUs while layer k runs)
+            var cur = fetch_all(placed[0], owner[0], n)
             no_grad {
                 for k in 0..count {
                     acts.push(h)
+                    for c in cur { join_wait(c[1]) }
+                    var nxt = []
+                    if prefetch && k + 1 < count { nxt = fetch_all(placed[k + 1], owner[k + 1], n) }
                     var next = []
                     for i in 0..n {
-                        let here = if owner[k] == i { placed[k] } else { replicate(placed[k], i, fp8: true) }
+                        let here = cur[i][0]
                         next.push(here(h[i]))
                     }
                     h = next
+                    if k + 1 < count {
+                        cur = if prefetch { nxt } else { fetch_all(placed[k + 1], owner[k + 1], n) }
+                    }
                 }
             }
             // each GPU's loss and its gradient at the last layer's output
@@ -907,12 +929,16 @@ pub fn fit_sharded(layers, data, loss, gpus: i64 = 2, epochs: i64 = 1, lr: f64 =
             // backward, layer by layer from the last: run the layer again with a tape, take the
             // gradients for its weights (averaged onto the owner) and for its input
             var layer_grads = (0..count).map(|_| [])
+            cur = fetch_all(placed[count - 1], owner[count - 1], n)
             var k = count - 1
             while k >= 0 {
+                for c in cur { join_wait(c[1]) }
+                var nxt = []
+                if prefetch && k > 0 { nxt = fetch_all(placed[k - 1], owner[k - 1], n) }
                 var per = []
                 var gin = []
                 for i in 0..n {
-                    let here = if owner[k] == i { placed[k] } else { replicate(placed[k], i, fp8: true) }
+                    let here = cur[i][0]
                     let ps = trainable(here)
                     let x = if k > 0 { acts[k][i].requires_grad_() } else { acts[k][i] }
                     let y = here(x)
@@ -925,8 +951,12 @@ pub fn fit_sharded(layers, data, loss, gpus: i64 = 2, epochs: i64 = 1, lr: f64 =
                 layer_grads[k] = avg[owner[k]]
                 acts[k] = []
                 g = gin
+                if k > 0 {
+                    cur = if prefetch { nxt } else { fetch_all(placed[k - 1], owner[k - 1], n) }
+                }
                 k -= 1
             }
+            cur = []
             // clipped by the norm of the whole gradient (every layer's, on its owner)
             if clip > 0.0 {
                 var whole = []
@@ -962,6 +992,361 @@ pub fn fit_sharded(layers, data, loss, gpus: i64 = 2, epochs: i64 = 1, lr: f64 =
         copy_weights(placed[k], layers[k])
     }
     return losses
+}
+
+// fit_sharded(split: true): every layer's trainable tensors cut by rows between the GPUs
+fn fit_split(layers, data, loss, n: i64, epochs: i64, lr: f64, weight_decay: f64, clip: f64, schedule: str, warmup: i64, log_every: i64, checkpoint: str, every: i64, resume: bool, keep: i64, prefetch: bool, stream: bool) -> f64[] {
+    let count = layers.len()
+    // (with `stream`, a Linear layer is never joined whole: computed one piece at a time)
+    let streamed = layers.map(|l| stream && n > 1 && type_of(l) == "Linear")
+    var skels = []
+    var shards = []
+    for k in 0..count {
+        let (s, sh) = split_params(layers[k], n)
+        skels.push(s)
+        shards.push(sh)
+    }
+    // one optimizer per GPU, over its pieces of every layer
+    var opts = []
+    for i in 0..n {
+        var ps = []
+        for k in 0..count {
+            ps.extend(trainable(shards[k][i]))
+        }
+        opts.push(AdamW(ps, lr: lr, weight_decay: weight_decay, clip: 0.0))
+    }
+    let items = list(data)
+    let total = epochs * items.len()
+    let start = if resume && checkpoint != "" { load_split(shards, opts, checkpoint) } else { 0 }
+    if start > 0 {
+        print("fit_sharded: resuming from step {start} ({checkpoint})")
+    }
+    var losses = []
+    var step = 0
+    for epoch in 0..epochs {
+        for b in items {
+            if step < start {
+                step += 1
+                continue
+            }
+            for o in opts {
+                o.set_lr(lr_at(step, total, lr, schedule: schedule, warmup: warmup))
+            }
+            let parts = split_batch(b, n)
+            // forward without a tape, keeping each layer's input on each GPU; layer k + 1 is
+            // fetched while layer k runs (a streamed Linear layer fetches its own pieces)
+            var acts = []
+            var h = parts.map(|p| p[0])
+            var cur = if streamed[0] { [] } else { join_all(skels[0], shards[0], n) }
+            no_grad {
+                for k in 0..count {
+                    acts.push(h)
+                    for c in cur { join_wait(c[1]) }
+                    var nxt = []
+                    if prefetch && k + 1 < count && !streamed[k + 1] { nxt = join_all(skels[k + 1], shards[k + 1], n) }
+                    if streamed[k] {
+                        h = stream_forward(shards[k], h, n, prefetch)
+                    } else {
+                        var next = []
+                        for i in 0..n {
+                            let layer = cur[i][0]
+                            next.push(layer(h[i]))
+                        }
+                        h = next
+                    }
+                    if k + 1 < count {
+                        cur = if prefetch || streamed[k + 1] { nxt } else { join_all(skels[k + 1], shards[k + 1], n) }
+                    }
+                }
+            }
+            var g = []
+            var v = 0.0
+            for i in 0..n {
+                let out = h[i].requires_grad_()
+                let l = loss(out, parts[i][1])
+                v += l.item()
+                g.push(grad(l, wrt: [out])[0])
+            }
+            v = v / n
+            h = []
+            // backward from the last layer: joined again (layer k - 1 fetched meanwhile), run
+            // with a tape from its saved input; its gradients reduce-scattered onto the pieces
+            var piece_grads = (0..count).map(|_| [])
+            cur = if streamed[count - 1] { [] } else { join_all(skels[count - 1], shards[count - 1], n) }
+            var k = count - 1
+            while k >= 0 {
+                for c in cur { join_wait(c[1]) }
+                var nxt = []
+                if prefetch && k > 0 && !streamed[k - 1] { nxt = join_all(skels[k - 1], shards[k - 1], n) }
+                if streamed[k] {
+                    // (worked out by hand: no tape, which would keep every piece fetched)
+                    no_grad {
+                        let (pg, gin) = stream_backward(shards[k], acts[k], g, n, prefetch, k > 0)
+                        piece_grads[k] = pg
+                        g = gin
+                    }
+                } else {
+                    var full = []
+                    var gin = []
+                    for i in 0..n {
+                        let here = cur[i][0]
+                        let ps = trainable(here)
+                        let x = if k > 0 { acts[k][i].requires_grad_() } else { acts[k][i] }
+                        let y = here(x)
+                        let wrt = if k > 0 { ps + [x] } else { ps }
+                        let gs = grad((y * g[i]).sum(), wrt: wrt)
+                        full.push(gs[:ps.len()])
+                        if k > 0 { gin.push(gs[ps.len()]) }
+                    }
+                    piece_grads[k] = scatter_grads(full, shards[k])
+                    g = gin
+                }
+                acts[k] = []
+                if k > 0 {
+                    cur = if prefetch || streamed[k - 1] { nxt } else { join_all(skels[k - 1], shards[k - 1], n) }
+                }
+                k -= 1
+            }
+            cur = []
+            // each GPU's gradients in its optimizer's order (layer by layer)
+            var mine = []
+            for i in 0..n {
+                var gs = []
+                for k2 in 0..count {
+                    gs.extend(piece_grads[k2][i])
+                }
+                mine.push(gs)
+            }
+            if clip > 0.0 {
+                var whole = []
+                for gs in mine {
+                    whole.extend(gs)
+                }
+                let clipped = clip_grad_norm(whole, clip)
+                var at = 0
+                for i in 0..n {
+                    let m = mine[i].len()
+                    mine[i] = clipped[at:at + m]
+                    at += m
+                }
+            }
+            for i in 0..n {
+                opts[i].step(mine[i])
+            }
+            losses.push(v)
+            step += 1
+            if log_every > 0 && (step % log_every == 0 || step == total) {
+                log_line("fit_sharded", step, total, "epoch {epoch + 1}, loss {v:.4f} ({n} GPUs, layers split)")
+            }
+            if checkpoint != "" && every > 0 && step % every == 0 {
+                save_split(shards, opts, checkpoint, step, keep)
+            }
+        }
+    }
+    if checkpoint != "" && step > start {
+        save_split(shards, opts, checkpoint, step, keep)
+    }
+    // the trained weights back into the caller's layers (joined on the host)
+    for k in 0..count {
+        let (whole, hd) = join_params(skels[k], shards[k], -1)
+        join_wait(hd)
+        copy_weights(whole, layers[k])
+    }
+    return losses
+}
+
+// shard p of a layer on each of the n GPUs (its owner's own copy on GPU p)
+fn fetch_piece(sh, p: i64, n: i64) {
+    var out = []
+    for i in 0..n {
+        if i == p {
+            out.push([sh, 0])
+        } else {
+            let (m, hd) = fetch_layer(sh, i)
+            out.push([m, hd])
+        }
+    }
+    return out
+}
+
+// a Linear layer's whole bias on GPU i, from its pieces (None without a bias)
+fn stream_bias(sh, i: i64) {
+    return match sh[0].b {
+        Some(_) => {
+            var bs = []
+            for s in sh {
+                let bp = s.b.unwrap()
+                if bp.shape[0] > 0 { bs.push(bp.to(gpu(i))) }
+            }
+            Some(concat(bs, axis: 0))
+        }
+        None => None
+    }
+}
+
+// a streamed Linear layer's outputs on each GPU: the sum over pieces p of
+// x[..., rows of p] @ w_p, piece p + 1 fetched while piece p is used
+fn stream_forward(sh, h, n: i64, pre: bool) {
+    var ys = h.map(|_| None)
+    var cur = fetch_piece(sh[0], 0, n)
+    var lo = 0
+    for p in 0..n {
+        for c in cur { join_wait(c[1]) }
+        var nxt = []
+        if pre && p + 1 < n { nxt = fetch_piece(sh[p + 1], p + 1, n) }
+        let rows = sh[p].w.shape[0]
+        if rows > 0 {
+            for i in 0..n {
+                let part = h[i].narrow(-1, lo, rows) @ cur[i][0].w
+                ys[i] = match ys[i] {
+                    Some(y) => Some(y + part)
+                    None => Some(part)
+                }
+            }
+        }
+        lo += rows
+        if p + 1 < n {
+            cur = if pre { nxt } else { fetch_piece(sh[p + 1], p + 1, n) }
+        }
+    }
+    var out = []
+    for i in 0..n {
+        let y = ys[i].unwrap()
+        out.push(match stream_bias(sh, i) {
+            Some(b) => y + b
+            None => y
+        })
+    }
+    return out
+}
+
+// every GPU's output gradients one after another, on GPU p
+fn g_at(g2, p: i64, n: i64) = concat((0..n).map(|i| g2[i].to(gpu(p))), axis: 0)
+
+// a streamed Linear layer's backward pass: each piece's weight gradient (x_p^T g, averaged
+// over the GPUs onto the piece's owner: made there from every GPU's x_p and g when those are
+// smaller than the gradient) and bias gradient, and the input's gradient on each GPU
+fn stream_backward(sh, xs, g, n: i64, pre: bool, need_input: bool) {
+    let outs = g[0].shape[g[0].shape.len() - 1]
+    let ins = xs[0].shape[xs[0].shape.len() - 1]
+    let x2 = xs.map(|x| x.reshape(-1, ins))
+    let g2 = g.map(|t| t.reshape(-1, outs))
+    var m_all = 0
+    for t in g2 { m_all += t.shape[0] }
+    var pg = (0..n).map(|_| [])
+    var gin = (0..n).map(|_| [])
+    var cur = if need_input { fetch_piece(sh[0], 0, n) } else { [] }
+    var lo = 0
+    for p in 0..n {
+        for c in cur { join_wait(c[1]) }
+        var nxt = []
+        if need_input && pre && p + 1 < n { nxt = fetch_piece(sh[p + 1], p + 1, n) }
+        let rows = sh[p].w.shape[0]
+        if rows > 0 {
+            if need_input {
+                for i in 0..n { gin[i].push(g2[i] @ cur[i][0].w.transpose(0, 1)) }
+            }
+            if m_all * (rows + outs) < rows * outs {
+                // fewer numbers to move as the GPUs' inputs and output gradients than as
+                // weight gradients: the piece's gradient made on its owner from all of them
+                let xp = concat((0..n).map(|i| x2[i].narrow(1, lo, rows).to(gpu(p))), axis: 0)
+                pg[p].push((xp.transpose(0, 1) @ g_at(g2, p, n)) * (1.0 / n))
+            } else {
+                var per = []
+                for i in 0..n { per.push([x2[i].narrow(1, lo, rows).transpose(0, 1) @ g2[i]]) }
+                pg[p].push(average_grads(per, owner: [p])[p][0])
+            }
+        }
+        lo += rows
+        if need_input && p + 1 < n {
+            cur = if pre { nxt } else { fetch_piece(sh[p + 1], p + 1, n) }
+        }
+    }
+    // the bias: each GPU's sum over rows, cut as the bias is
+    match sh[0].b {
+        Some(_) => {
+            let gb = g2.map(|t| t.sum(axis: 0))
+            var at = 0
+            for p in 0..n {
+                let k = sh[p].b.unwrap().shape[0]
+                if k > 0 {
+                    pg[p].push(average_grads(gb.map(|t| [t.narrow(0, at, k)]), owner: [p])[p][0])
+                }
+                at += k
+            }
+        }
+        None => {}
+    }
+    var gx = []
+    if need_input {
+        for i in 0..n {
+            gx.push(concat(gin[i], axis: -1).reshape(xs[i].shape))
+        }
+    }
+    return (pg, gx)
+}
+
+// layer `l` (owned by GPU `own`) on each of the n GPUs: [model, handle] per GPU
+fn fetch_all(l, own: i64, n: i64) {
+    var out = []
+    for i in 0..n {
+        if i == own {
+            out.push([l, 0])
+        } else {
+            let (m, hd) = fetch_layer(l, i, fp8: true)
+            out.push([m, hd])
+        }
+    }
+    return out
+}
+
+// layer `skel` joined on each of the n GPUs: [model, handle] per GPU
+fn join_all(skel, sh, n: i64) {
+    var out = []
+    for i in 0..n {
+        let (m, hd) = join_params(skel, sh, i)
+        out.push([m, hd])
+    }
+    return out
+}
+
+// checkpoints of fit_sharded(split: true): every layer's piece on each GPU, and each GPU's
+// optimizer state
+fn save_split(shards, opts, dir: str, step: i64, keep: i64) {
+    must(fs.mkdir(dir), "checkpoint {dir}")
+    let tmp = must(ckpt_begin(dir, step), "checkpoint {dir}")
+    for k in 0..shards.len() {
+        for i in 0..opts.len() {
+            must(shards[k][i].save("{tmp}/layer-{k}-part-{i}.zyth.model"), "checkpoint {tmp}")
+        }
+    }
+    for i in 0..opts.len() {
+        must(opts[i].save_state("{tmp}/optimizer-part-{i}.safetensors"), "checkpoint {tmp}")
+    }
+    must(fs.write("{tmp}/state.json", json.stringify({ step: step, rng: rng_state(), parts: opts.len() })), "checkpoint {tmp}")
+    must(ckpt_commit(dir, step, keep), "checkpoint {dir}")
+}
+
+fn load_split(shards, opts, dir: str) -> i64 {
+    let at = ckpt_latest(dir)
+    if at == "" {
+        return 0
+    }
+    let state = must(json.parse(must(fs.read("{at}/state.json"), "checkpoint {at}")), "checkpoint {at}/state.json")
+    let parts = state.get("parts")
+    if parts == None || parts.unwrap() != opts.len() {
+        panic("fit_sharded: the checkpoint {at} was not written by fit_sharded(split: true) on {opts.len()} GPUs; resume with the same gpus and split")
+    }
+    for k in 0..shards.len() {
+        for i in 0..opts.len() {
+            must(shards[k][i].load_weights("{at}/layer-{k}-part-{i}.zyth.model"), "checkpoint {at}")
+        }
+    }
+    for i in 0..opts.len() {
+        must(opts[i].load_state("{at}/optimizer-part-{i}.safetensors"), "checkpoint {at}")
+    }
+    restore_rng(state)
+    return state["step"]
 }
 
 // ------------------------------------------------------------------ fit_pipeline

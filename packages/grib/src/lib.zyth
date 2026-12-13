@@ -5,6 +5,7 @@
 //!     let u = find(msgs, "UGRD", level: 85000.0)?      // 850 hPa (isobaric levels in Pa)
 //!     print(u.name, u.level_name(), u.ni, u.nj, u.values.shape)  // values: f64 [Nj, Ni], NaN missing
 //!     let ll = u.latlons()?                             // [lats, lons], shaped like values
+//!     let e = earth_winds(u, v)?                        // grid-relative u, v turned to east, north
 //!
 //! What it reads: GRIB edition 2 messages (several per file, and several fields per message)
 //! and edition 1 messages; grids of template 3.0 (regular latitude/longitude), 3.10 (Mercator),
@@ -299,6 +300,34 @@ impl Message {
         }
         let shape = self.values.shape
         return Ok([tensor.from(la, dtype: f64).reshape(shape[0], shape[1]), tensor.from(lo, dtype: f64).reshape(shape[0], shape[1])])
+    }
+
+    /// The angle at every point (radians, shaped like `values`) from the grid's x axis to the
+    /// east, counterclockwise: the grid convergence of the map projection. 0 for latitude/
+    /// longitude, Gaussian and Mercator grids; n (lon - LoV) for Lambert conformal (n the cone
+    /// constant), (lon - LoV) for north polar stereographic and -(lon - LoV) for south. These
+    /// are exact for the conformal projections, on the sphere and on the ellipsoid.
+    pub fn turn_angles(self) -> Result<any, str> {
+        let tpl = self.grid_template
+        let shape = self.values.shape
+        if tpl == 0 || tpl == 10 || tpl == 40 {
+            return Ok(tensor.from([0.0] * (shape[0] * shape[1]), dtype: f64).reshape(shape[0], shape[1]))
+        }
+        if tpl != 20 && tpl != 30 {
+            return Err("no grid directions for grid template 3.{tpl} (3.0, 3.10, 3.20, 3.30 and 3.40 have them)")
+        }
+        let p = self.projection()?
+        let k = if tpl == 30 { p.n } else if self.south_pole { -1.0 } else { 1.0 }
+        let ll = self.latlons()?
+        let lo: f64[] = ll[1].reshape(ll[1].numel()).tolist()
+        var out: f64[] = []
+        for x in lo {
+            var d = (x - self.lov) % 360.0
+            if d > 180.0 { d -= 360.0 }
+            if d < -180.0 { d += 360.0 }
+            out.push(k * d * PI / 180.0)
+        }
+        return Ok(tensor.from(out, dtype: f64).reshape(shape[0], shape[1]))
     }
 
     /// The values with rows from south to north and columns from west to east, and the
@@ -944,6 +973,32 @@ pub fn parse(b: any) -> Result<Message[], str> {
 
 /// The first field named `name` (`UGRD`, `TMP`, ...), at `level` if given (Pa for isobaric
 /// levels, m above ground for heights).
+/// u and v turned to east and north. Grids whose winds are along the grid's x and y
+/// (resolution flag bit 5, `grid_relative`: Lambert and polar stereographic model grids such
+/// as HRRR and NAM) are rotated point by point by `turn_angles()`:
+/// u_east = u cos a + v sin a, v_north = -u sin a + v cos a. The two messages come back with
+/// the new values and `grid_relative` false; winds already east/north come back unchanged.
+/// `u` and `v` must be on the same grid.
+pub fn earth_winds(u: Message, v: Message) -> Result<Message[], str> {
+    if u.grid_template != v.grid_template || u.ni != v.ni || u.nj != v.nj || u.lat1 != v.lat1 || u.lon1 != v.lon1 || u.lov != v.lov || u.scan != v.scan {
+        return Err("earth_winds: u and v are on different grids")
+    }
+    if u.grid_relative != v.grid_relative {
+        return Err("earth_winds: one of u and v is along the grid and the other along east/north")
+    }
+    if !u.grid_relative { return Ok([u, v]) }
+    let a = u.turn_angles()?
+    let c = a.cos()
+    let s = a.sin()
+    var ue = u
+    var vn = v
+    ue.values = u.values * c + v.values * s
+    vn.values = v.values * c - u.values * s
+    ue.grid_relative = false
+    vn.grid_relative = false
+    return Ok([ue, vn])
+}
+
 pub fn find(msgs: Message[], name: str, level: f64 = -1.0) -> Result<Message, str> {
     for m in msgs {
         if m.name == name && (level < 0.0 || m.level == level) {

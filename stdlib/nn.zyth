@@ -82,6 +82,135 @@ pub model RowParallelLinear(in_features: i64, out_features: i64, n: i64 = 2, bia
     }
 }
 
+/// Multi-head self-attention split over `n` GPUs by heads (Megatron-LM's attention): GPU i
+/// holds the query, key and value weights of heads i·heads/n to (i+1)·heads/n (a column split
+/// of `MultiHeadAttention`'s `qkv`) and the matching rows of the output projection (a row
+/// split of `proj`). Each GPU runs attention for its own heads; the partial outputs are added
+/// on GPU 0 with the output bias, so one `[B, T, dim]` sum crosses between GPUs per layer.
+/// `heads` must be a multiple of `n`. `from: Some(attn)` copies a `MultiHeadAttention`'s
+/// weights (the same numbers as `attn`); otherwise they start as `MultiHeadAttention`'s do.
+/// The layer places its own pieces: do not move it with `.to(gpu)`. It trains with `fit`
+/// (one process; gradients reach every GPU's pieces through the copies).
+pub model ParallelAttention(dim: i64, heads: i64, n: i64 = 2, causal: bool = true, from = None) {
+    qkv_ws = (0..n).map(|i| tp_heads(match from { Some(a) => Some(a.qkv.w), None => None }, dim, n, i, true))
+    qkv_bs = (0..n).map(|i| tp_heads(match from { Some(a) => a.qkv.b, None => None }, dim, n, i, false))
+    proj_ws = (0..n).map(|i| tp_rows(match from { Some(a) => Some(a.proj.w), None => None }, dim, dim, n, i))
+    proj_b = match from {
+        Some(a) => (a.proj.b.unwrap().detach() * 1.0).to(gpu(0))
+        None => tensor.zeros(dim).to(gpu(0))
+    }
+
+    fn forward(self, x: tensor<f32, [B, T, dim]>) -> tensor<f32, [B, T, dim]> {
+        let k = self.qkv_ws.len()
+        var total = None
+        for i in 0..k {
+            let qkv = x.to(gpu(i)).linear(self.qkv_ws[i], bias: self.qkv_bs[i])
+            let part = (attention(qkv, heads: heads / k, causal: causal) @ self.proj_ws[i]).to(gpu(0))
+            total = match total {
+                Some(t) => Some(t + part)
+                None => Some(part)
+            }
+        }
+        return total.unwrap() + self.proj_b
+    }
+}
+
+/// A transformer MLP split over `n` GPUs (Megatron-LM's MLP): the first layer by columns, the
+/// second by rows, so the hidden activation never leaves its GPU and the GPUs' partial outputs
+/// are added on GPU 0. `hidden` must be a multiple of `n`; `from: Some(mlp)` copies an `MLP`.
+pub model ParallelMLP(dim: i64, hidden: i64, n: i64 = 2, from = None) {
+    fc_ws = (0..n).map(|i| tp_cols(match from { Some(m) => Some(m.fc.w), None => None }, dim, hidden, n, i))
+    fc_bs = (0..n).map(|i| tp_cols(match from { Some(m) => m.fc.b, None => None }, 0, hidden, n, i))
+    proj_ws = (0..n).map(|i| tp_rows(match from { Some(m) => Some(m.proj.w), None => None }, hidden, dim, n, i))
+    proj_b = match from {
+        Some(m) => (m.proj.b.unwrap().detach() * 1.0).to(gpu(0))
+        None => tensor.zeros(dim).to(gpu(0))
+    }
+
+    fn forward(self, x) {
+        var total = None
+        for i in 0..self.fc_ws.len() {
+            let h = gelu(x.to(gpu(i)).linear(self.fc_ws[i], bias: self.fc_bs[i]))
+            let part = (h @ self.proj_ws[i]).to(gpu(0))
+            total = match total {
+                Some(t) => Some(t + part)
+                None => Some(part)
+            }
+        }
+        return total.unwrap() + self.proj_b
+    }
+}
+
+/// `TransformerBlock` with its attention and MLP split over `n` GPUs (`ParallelAttention`,
+/// `ParallelMLP`); the layer norms and the residual stream stay on GPU 0. `from: Some(block)`
+/// copies a `TransformerBlock` (the same numbers).
+pub model ParallelBlock(dim: i64, heads: i64, n: i64 = 2, causal: bool = true, from = None) {
+    ln1_w = tp_copy(match from { Some(b) => Some(b.ln1.weight), None => None }, dim, 1.0)
+    ln1_b = tp_copy(match from { Some(b) => Some(b.ln1.bias), None => None }, dim, 0.0)
+    attn = ParallelAttention(dim, heads, n: n, causal: causal, from: match from { Some(b) => Some(b.attn), None => None })
+    ln2_w = tp_copy(match from { Some(b) => Some(b.ln2.weight), None => None }, dim, 1.0)
+    ln2_b = tp_copy(match from { Some(b) => Some(b.ln2.bias), None => None }, dim, 0.0)
+    mlp = ParallelMLP(dim, 4 * dim, n: n, from: match from { Some(b) => Some(b.mlp), None => None })
+
+    fn forward(self, x: tensor<f32, [B, T, dim]>) -> tensor<f32, [B, T, dim]> {
+        let x0 = x.to(gpu(0))
+        let h = x0 + self.attn(layer_norm(x0, self.ln1_w, self.ln1_b))
+        return h + self.mlp(layer_norm(h, self.ln2_w, self.ln2_b))
+    }
+}
+
+// GPU i's share of a qkv weight [dim, 3 dim] (or bias [3 dim]): its heads' columns of q, k, v
+fn tp_heads(src, dim: i64, n: i64, i: i64, matrix: bool) {
+    let c = dim / n
+    if dim % n != 0 {
+        panic("tensor parallel: {dim} features cannot be split into {n} equal shares of heads")
+    }
+    let axis = if matrix { 1 } else { 0 }
+    if src == None {
+        // (only this GPU's share is made)
+        let fresh = if matrix { (tensor.rand(dim, 3 * c) * 2.0 - 1.0) * (1.0 / sqrt(dim as f64)) } else { tensor.zeros(3 * c) }
+        return fresh.to(gpu(i))
+    }
+    let w = src.unwrap().detach()
+    let at = w.device
+    let piece = concat([w.narrow(axis, i * c, c), w.narrow(axis, dim + i * c, c).to(at), w.narrow(axis, 2 * dim + i * c, c).to(at)], axis: axis)
+    return (piece * 1.0).to(gpu(i))
+}
+
+// GPU i's columns of a weight [rows, cols] (a bias [cols] when rows is 0)
+fn tp_cols(src, rows: i64, cols: i64, n: i64, i: i64) {
+    if cols % n != 0 {
+        panic("tensor parallel: {cols} outputs cannot be split into {n} equal shares")
+    }
+    let c = cols / n
+    let axis = if rows == 0 { 0 } else { 1 }
+    if src == None {
+        let fresh = if rows == 0 { tensor.zeros(c) } else { (tensor.rand(rows, c) * 2.0 - 1.0) * (1.0 / sqrt(rows as f64)) }
+        return fresh.to(gpu(i))
+    }
+    return (src.unwrap().detach().narrow(axis, i * c, c) * 1.0).to(gpu(i))
+}
+
+// GPU i's rows of a weight [rows, cols]
+fn tp_rows(src, rows: i64, cols: i64, n: i64, i: i64) {
+    if rows % n != 0 {
+        panic("tensor parallel: {rows} inputs cannot be split into {n} equal shares")
+    }
+    let r = rows / n
+    if src == None {
+        return ((tensor.rand(r, cols) * 2.0 - 1.0) * (1.0 / sqrt(rows as f64))).to(gpu(i))
+    }
+    return (src.unwrap().detach().narrow(0, i * r, r) * 1.0).to(gpu(i))
+}
+
+// a copy of a vector on GPU 0 (or `dim` values `fill`)
+fn tp_copy(src, dim: i64, fill: f64) {
+    return match src {
+        Some(t) => (t.detach() * 1.0).to(gpu(0))
+        None => (tensor.ones(dim) * fill).to(gpu(0))
+    }
+}
+
 /// A lookup table of `num` vectors of size `dim`. Write `Embedding(vocab -> dim)`.
 pub model Embedding(num: i64, dim: i64) {
     weight: tensor<f32, [num, dim]> = tensor.randn(num, dim) * 0.02
@@ -438,53 +567,76 @@ pub model MoE(dim: i64, hidden: i64, experts: i64 = 8, top_k: i64 = 2, n: i64 = 
 }
 
 /// Attention over a sequence split between `n` GPUs (context parallelism, as ring attention):
-/// `q`, `k`, `v` are `[B, H, T, D]`; GPU i takes the i-th share of the positions' queries and
-/// meets every share of keys and values in turn (sent from GPU j), combining the partial
-/// softmaxes exactly (running maxima and sums). With `causal`, a query sees only earlier
-/// positions. Returns `[B, H, T, D]` on `q`'s device; the same numbers as `softmax(q k^T /
-/// sqrt(D)) v`. `T` must be a multiple of `n`.
-pub fn ring_attention(q, k, v, n: i64 = 2, causal: bool = false) {
+/// `q`, `k`, `v` are `[B, H, T, D]`; each GPU takes a share of the positions' queries and
+/// meets every share of keys and values in turn (each block sent once to each GPU that needs
+/// it), combining the partial softmaxes exactly (running maxima and sums). With `causal`, a
+/// query sees only earlier positions, and (with `balance`, the default) the sequence is cut
+/// into `2n` chunks, GPU i taking chunks i and 2n-1-i, so every GPU does the same work (the
+/// "zigzag" order of Megatron's context parallelism; without it the last GPU does n blocks
+/// and the first one). Returns `[B, H, T, D]` on `q`'s device; the same numbers as
+/// `softmax(q k^T / sqrt(D)) v`. `T` must be a multiple of `n` (of `2n` when balanced).
+pub fn ring_attention(q, k, v, n: i64 = 2, causal: bool = false, balance: bool = true) {
     let t = q.shape[2]
-    let c = t / n
+    let zig = causal && balance && n > 1
+    let parts = if zig { 2 * n } else { n }
+    if n < 1 || t % parts != 0 {
+        panic("ring_attention: the sequence ({t} positions) must be a multiple of {parts} (n: {n}{if zig { ", balanced: 2n chunks" } else { "" }})")
+    }
+    let c = t / parts
     let scale = 1.0 / sqrt(q.shape[3] as f64)
     let home = q.device
-    let ks = (0..n).map(|j| k.narrow(2, j * c, c).to(gpu(j)))
-    let vs = (0..n).map(|j| v.narrow(2, j * c, c).to(gpu(j)))
-    var outs = []
+    // chunk x lives on GPU at[x]
+    let at = (0..parts).map(|x| if zig && x >= n { 2 * n - 1 - x } else { x })
+    let ks = (0..parts).map(|y| k.narrow(2, y * c, c).to(gpu(at[y])))
+    let vs = (0..parts).map(|y| v.narrow(2, y * c, c).to(gpu(at[y])))
+    var outs = (0..parts).map(|_| q)
     for i in 0..n {
-        let qi = q.narrow(2, i * c, c).to(gpu(i))
-        var m = None
-        var acc = None
-        var l = None
-        let last = if causal { i } else { n - 1 }
-        for j in 0..last + 1 {
-            var s = (qi @ ks[j].to(gpu(i)).transpose(-2, -1)) * scale
-            if causal && j == i {
-                s = s.masked_fill(tensor.causal_mask(c, device: s.device), -1e9)
+        let mine = (0..parts).filter(|x| at[x] == i)
+        let qs = mine.map(|x| q.narrow(2, x * c, c).to(gpu(i)))
+        var ms = mine.map(|_| None)
+        var accs = mine.map(|_| None)
+        var ls = mine.map(|_| None)
+        for y in 0..parts {
+            // the chunks of this GPU that see chunk y
+            var users = []
+            for a in 0..mine.len() {
+                if !causal || y <= mine[a] { users.push(a) }
             }
-            // (the maxima only keep the exponentials in range: no gradient goes through them)
-            let mj = s.detach().max(axis: -1, keepdim: true)
-            let mn = match m {
-                Some(mo) => mo.maximum(mj)
-                None => mj
-            }
-            let e = (s - mn).exp()
-            let pv = e @ vs[j].to(gpu(i))
-            let se = e.sum(axis: -1, keepdim: true)
-            match m {
-                Some(mo) => {
-                    let f = (mo - mn).exp()
-                    acc = Some(acc.unwrap() * f + pv)
-                    l = Some(l.unwrap() * f + se)
+            if users.len() == 0 { continue }
+            // (one copy of the block for all of them; queued without holding up the host)
+            let kb = ks[y].to(gpu(i)).transpose(-2, -1)
+            let vb = vs[y].to(gpu(i))
+            for a in users {
+                var s = (qs[a] @ kb) * scale
+                if causal && y == mine[a] {
+                    s = s.masked_fill(tensor.causal_mask(c, device: s.device), -1e9)
                 }
-                None => {
-                    acc = Some(pv)
-                    l = Some(se)
+                // (the maxima only keep the exponentials in range: no gradient goes through them)
+                let mj = s.detach().max(axis: -1, keepdim: true)
+                let mn = match ms[a] {
+                    Some(mo) => mo.maximum(mj)
+                    None => mj
                 }
+                let e = (s - mn).exp()
+                let pv = e @ vb
+                let se = e.sum(axis: -1, keepdim: true)
+                match ms[a] {
+                    Some(mo) => {
+                        let f = (mo - mn).exp()
+                        accs[a] = Some(accs[a].unwrap() * f + pv)
+                        ls[a] = Some(ls[a].unwrap() * f + se)
+                    }
+                    None => {
+                        accs[a] = Some(pv)
+                        ls[a] = Some(se)
+                    }
+                }
+                ms[a] = Some(mn)
             }
-            m = Some(mn)
         }
-        outs.push((acc.unwrap() / l.unwrap()).to(home))
+        for a in 0..mine.len() {
+            outs[mine[a]] = (accs[a].unwrap() / ls[a].unwrap()).to(home)
+        }
     }
     return concat(outs, axis: 2)
 }

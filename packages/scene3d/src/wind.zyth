@@ -296,18 +296,28 @@ fn hash(x: u32) -> u32 {
 fn rand(i: u32, seed: u32) -> f32 { return f32(hash(i ^ hash(seed)) >> 8u) / 16777216.0; }
 """
 
-// sim: a (dt, steps, method, respawn), b (life, drop, seed, count), c (start all, 0, 0, 0)
+// sim: a (dt, steps, method, respawn), b (life, drop, seed, count), c (start all, region on,
+// 0, 0), d (the region particles start in and stay in: west, south, east, north)
 const STEP_WGSL: str = r"""
-struct Sim { a: vec4f, b: vec4f, c: vec4f }
+struct Sim { a: vec4f, b: vec4f, c: vec4f, d: vec4f }
 @group(0) @binding(2) var<uniform> sim: Sim;
 @group(0) @binding(3) var<storage, read_write> parts: array<vec4f>;
 @group(0) @binding(4) var<storage, read_write> prev: array<vec4f>;
 fn spawn(i: u32, seed: u32) -> vec4f {
-    let x = select(mix(fld.bounds.x, fld.bounds.z, rand(3u * i, seed)), fld.bounds.x + fld.more.x * rand(3u * i, seed), fld.more.x > 0.0);
-    var y = mix(fld.bounds.y, fld.bounds.w, rand(3u * i + 1u, seed));
+    var x = select(mix(fld.bounds.x, fld.bounds.z, rand(3u * i, seed)), fld.bounds.x + fld.more.x * rand(3u * i, seed), fld.more.x > 0.0);
+    var lo = fld.bounds.y;
+    var hi = fld.bounds.w;
+    if (sim.c.y > 0.5) {
+        // only in the region (the part of the field in view)
+        x = mix(sim.d.x, sim.d.z, rand(3u * i, seed));
+        if (fld.more.x > 0.0) { x = x - floor((x - fld.bounds.x) / fld.more.x) * fld.more.x; }
+        lo = sim.d.y;
+        hi = sim.d.w;
+    }
+    var y = mix(lo, hi, rand(3u * i + 1u, seed));
     if (fld.dims.z > 1.5) {
         // on the globe: as many per square metre everywhere (uniform in sin(latitude))
-        y = degrees(asin(mix(sin(radians(fld.bounds.y)), sin(radians(fld.bounds.w)), rand(3u * i + 1u, seed))));
+        y = degrees(asin(mix(sin(radians(lo)), sin(radians(hi)), rand(3u * i + 1u, seed))));
     }
     // ages spread over a life, so particles do not all start again at once
     let life = sim.b.x;
@@ -338,7 +348,13 @@ fn spawn(i: u32, seed: u32) -> vec4f {
         p.x = p.x - k * fld.more.x;
         was.x = was.x - k * fld.more.x;
     }
-    let lost = p.x != p.x || p.y != p.y || (fld.more.x <= 0.0 && (p.x < fld.bounds.x || p.x > fld.bounds.z)) || p.y < fld.bounds.y || p.y > fld.bounds.w;
+    var lost = p.x != p.x || p.y != p.y || (fld.more.x <= 0.0 && (p.x < fld.bounds.x || p.x > fld.bounds.z)) || p.y < fld.bounds.y || p.y > fld.bounds.w;
+    if (sim.c.y > 0.5) {
+        // out of the region: started again in it
+        var dx = p.x - sim.d.x;
+        if (fld.more.x > 0.0) { dx = dx - floor(dx / fld.more.x) * fld.more.x; }
+        lost = lost || dx > sim.d.z - sim.d.x || p.y < sim.d.y || p.y > sim.d.w;
+    }
     if (sim.a.w > 0.5 && (lost || age > sim.b.x || rand(3u * i + 7u, seed + 1u) < sim.b.y)) {
         let r = spawn(i, seed + 2u);
         parts[i] = r;
@@ -470,7 +486,9 @@ fn unit_step(p: vec2f, h: f32) -> vec2f {
         for (var k = 0u; k < n; k++) {
             var q = vec2f(1.0e30);
             if (ok) { q = unit_step(p, h); }
-            ok = ok && q.x < 1.0e29 && all(q >= fld.bounds.xy) && all(q <= fld.bounds.zw);
+            // (a field all the way round is crossed at its seam: the line goes on in
+            // longitudes past it, so each of its pieces stays short)
+            ok = ok && q.x < 1.0e29 && (fld.more.x > 0.0 || (q.x >= fld.bounds.x && q.x <= fld.bounds.z)) && q.y >= fld.bounds.y && q.y <= fld.bounds.w;
             let base = ((i * 2u + half) * n + k) * 2u;
             let s0 = length(wind(p));
             let s1 = length(wind(select(p, q, ok)));
@@ -488,12 +506,15 @@ struct View { m: mat4x4f, s: vec4f }
 @group(0) @binding(1) var<storage, read> verts: array<vec4f>;
 @group(0) @binding(2) var pal: texture_2d<f32>;
 struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
-@vertex fn vs(@builtin(vertex_index) k: u32) -> V {
+@vertex fn vs(@builtin(vertex_index) k: u32, @builtin(instance_index) c: u32) -> V {
     let q = verts[k];
     let x = clamp(i32(floor((q.z - view.s.x) / (view.s.y - view.s.x) * 256.0)), 0, 255);
     var v: V;
+    // (fields all the way round: copies 360 degrees west and east, view.s.w apart, so a line
+    // that went past the seam shows on the other side too)
+    let at = q.xy + vec2f((f32(c) - 1.0) * view.s.w, 0.0);
     // (the unused ends of lines that stopped early go off the surface)
-    v.pos = select(vec4f(-10.0, -10.0, 0.0, 1.0), view.m * vec4f(q.xy, 0.0, 1.0), q.w > 0.5);
+    v.pos = select(vec4f(-10.0, -10.0, 0.0, 1.0), view.m * vec4f(at, 0.0, 1.0), q.w > 0.5);
     v.c = vec4f(textureLoad(pal, vec2i(x, 0), 0).rgb, view.s.z);
     return v;
 }
@@ -523,6 +544,8 @@ pub struct Particles {
     prev: any,
     cs: any,
     steps_done: i64 = 0,
+    /// where particles start and stay (`set_region`; empty: the whole field)
+    region: f64[] = [],
 }
 
 fn method_code(m: str) -> f64 = if m == "euler" { 0.0 } else if m == "rk4" { 2.0 } else { 1.0 }
@@ -548,7 +571,19 @@ impl Particles {
         return p
     }
 
-    fn sim(self, dt: f64, steps: i64, start: bool) -> f64[] = [dt, steps as f64, method_code(self.method), if self.respawn { 1.0 } else { 0.0 }, self.life, self.drop, (self.seed % 16000000) as f64, self.count as f64, if start { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
+    fn sim(self, dt: f64, steps: i64, start: bool) -> f64[] {
+        let r = self.region
+        let on = r.len() == 4
+        return [dt, steps as f64, method_code(self.method), if self.respawn { 1.0 } else { 0.0 }, self.life, self.drop, (self.seed % 16000000) as f64, self.count as f64, if start { 1.0 } else { 0.0 }, if on { 1.0 } else { 0.0 }, 0.0, 0.0] + (if on { r } else { [0.0, 0.0, 0.0, 0.0] })
+    }
+
+    /// Keep the particles in `region` ([west, south, east, north] in field units; for a field
+    /// all the way round west may be past east's 360 degrees less, e.g. [300, 20, 420, 60]):
+    /// those that leave it, or start again, start again inside it (`[]`: the whole field again).
+    /// `GlobeWind` sets it to the part of the field in view.
+    pub fn set_region(mut self, region: f64[]) {
+        self.region = region
+    }
 
     /// Move every particle `steps` times by `dt` seconds (runs now, on the GPU).
     pub fn step(mut self, dt: f64, steps: i64 = 1) {
@@ -609,8 +644,10 @@ impl Trails {
     pub fn current(self) -> any = if self.flip { self.b } else { self.a }
 
     /// Fade the trails and draw the particles' last moves, seen through `view` (a matrix from
-    /// the field's units to clip space, e.g. `ortho(field.bounds)`).
-    pub fn update(mut self, parts: Particles, view: f64[]) {
+    /// the field's units to clip space, e.g. `ortho(field.bounds)`), and through each of
+    /// `also` too (more matrices: say the same view 360 degrees east, for a picture that goes
+    /// past a field's seam).
+    pub fn update(mut self, parts: Particles, view: f64[], also: f64[][] = []) {
         if self.pal == None {
             self.speeds = [0.0, max(parts.field.max_speed, 0.000001)]
             self.pal = speed_palette([], self.speeds[1])
@@ -628,6 +665,9 @@ impl Trails {
         dst.frame(clear: [0.0, 0.0, 0.0, 0.0]) { f ->
             f.draw(fade, count: 3, bind: [src, k])
             f.draw(dots, count: n, bind: [fl.info, fl.buffer, u, parts.parts, parts.prev, self.pal])
+            for m in also {
+                f.draw(dots, count: n, bind: [fl.info, fl.buffer, m + [self.speeds[0], self.speeds[1], self.alpha, if pts { 1.0 } else { 0.0 }], parts.parts, parts.prev, self.pal])
+            }
         }
     }
 
@@ -690,6 +730,9 @@ pub struct Streamlines {
     verts: any,
     alpha: f64,
     speeds: f64[],
+    /// the field goes all the way round: lines go on across the seam (in longitudes past it)
+    /// and are drawn three times, 360 degrees apart
+    wrap: bool = false,
 }
 
 impl Streamlines {
@@ -715,7 +758,7 @@ impl Streamlines {
         let n = pts.len() / 2
         let step = if h > 0.0 { h } else { min(b[2] - b[0], b[3] - b[1]) / 200.0 }
         let sp = if speeds.len() == 2 { speeds } else { [0.0, max(field.max_speed, 0.000001)] }
-        var s = Streamlines { cs: gfx.compute(gfx.shader(FIELD_WGSL + STREAM_WGSL), entry: "main"), pipe: surface.pipeline(gfx.shader(LINES_WGSL), topology: "lines", blend: "alpha"), pal: speed_palette(stops, sp[1]), seeds: gfx.buffer(pts), count: n, steps: steps, h: step, both: both, verts: gfx.buffer(tensor.zeros(n * 2 * steps * 2 * 4), type: "f32"), alpha: alpha, speeds: sp }
+        var s = Streamlines { cs: gfx.compute(gfx.shader(FIELD_WGSL + STREAM_WGSL), entry: "main"), pipe: surface.pipeline(gfx.shader(LINES_WGSL), topology: "lines", blend: "alpha"), pal: speed_palette(stops, sp[1]), seeds: gfx.buffer(pts), count: n, steps: steps, h: step, both: both, verts: gfx.buffer(tensor.zeros(n * 2 * steps * 2 * 4), type: "f32"), alpha: alpha, speeds: sp, wrap: field.wrap }
         s.trace(field)
         return s
     }
@@ -726,7 +769,8 @@ impl Streamlines {
     }
 
     /// The traced points of line `i` going forward (`back: true`: backward), as [[x, y], ...]
-    /// (read back from the GPU).
+    /// (read back from the GPU). Across the seam of a field all the way round the longitudes go
+    /// on past it (181, not -179), as `streamline` gives them.
     pub fn points(self, i: i64, back: bool = false) -> f64[][] {
         let v = self.verts.read()
         let half = if back { 1 } else { 0 }
@@ -741,7 +785,7 @@ impl Streamlines {
     }
 
     pub fn draw(self, f: any, view: f64[]) {
-        let u = view + [self.speeds[0], self.speeds[1], self.alpha, 0.0]
-        f.draw(self.pipe, count: self.count * 2 * self.steps * 2, bind: [u, self.verts, self.pal])
+        let u = view + [self.speeds[0], self.speeds[1], self.alpha, if self.wrap { 360.0 } else { 0.0 }]
+        f.draw(self.pipe, count: self.count * 2 * self.steps * 2, instances: if self.wrap { 3 } else { 1 }, bind: [u, self.verts, self.pal])
     }
 }

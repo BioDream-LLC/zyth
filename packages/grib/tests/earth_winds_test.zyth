@@ -1,0 +1,47 @@
+// Grid-relative winds turned to east and north (item 144): u and v along the grid's x and y on
+// Lambert (one and two parallels, north and south) and polar stereographic (north and south)
+// grids, written by ecCodes; the expected winds come from PROJ's directions at every point
+// (make_earth_winds.py), not from the formula `earth_winds` uses.
+use grib.{read, earth_winds}
+use grib.tests.earth_winds_reference.{cases}
+
+@test
+fn grid_winds_turned_to_east_and_north() {
+    let msgs = read("tests/data/grid_winds.grib2").unwrap()
+    let want = cases()
+    assert(msgs.len() == 2 * want.len(), "{msgs.len()} messages")
+    for k in 0..want.len() {
+        let r = want[k]
+        let u = msgs[2 * k]
+        let v = msgs[2 * k + 1]
+        assert(u.grid_relative && v.grid_relative, "{r["name"]}: not marked grid-relative")
+        let a: f64[] = u.turn_angles().unwrap().reshape(u.points).tolist()
+        let ev = earth_winds(u, v).unwrap()
+        assert(!ev[0].grid_relative && !ev[1].grid_relative, "{r["name"]}: still grid-relative")
+        let ue: f64[] = ev[0].data().tolist()
+        let vn: f64[] = ev[1].data().tolist()
+        var wa = 0.0
+        var wu = 0.0
+        for i in 0..ue.len() {
+            wa = max(wa, abs(a[i] * 180.0 / PI - r["angles"][i]))
+            wu = max(wu, max(abs(ue[i] - r["u"][i]), abs(vn[i] - r["v"][i])))
+        }
+        print("{r["name"]}: {ue.len()} points, angles within {wa < 1e-6} of 1e-6 degrees, winds within {wu < 1e-6} of 1e-6 m/s")
+        assert(wa < 1e-6, "{r["name"]}: angles differ by {wa} degrees")
+        assert(wu < 1e-6, "{r["name"]}: winds differ by {wu} m/s")
+        // the speed is kept
+        let su: f64[] = u.data().tolist()
+        let sv: f64[] = v.data().tolist()
+        for i in 0..ue.len() {
+            assert(abs(hypot(ue[i], vn[i]) - hypot(su[i], sv[i])) < 1e-9, "speed changed")
+        }
+    }
+}
+
+@test
+fn earth_winds_leave_east_north_winds_alone() {
+    let msgs = read("tests/data/wind850.grib2").unwrap()
+    let ev = earth_winds(msgs[0], msgs[1]).unwrap()
+    assert(ev[0].data().tolist() == msgs[0].data().tolist(), "u changed")
+    assert(earth_winds(msgs[0], read("tests/data/grid_winds.grib2").unwrap()[1]).is_err(), "different grids accepted")
+}
