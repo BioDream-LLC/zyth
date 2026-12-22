@@ -1,0 +1,72 @@
+// Benchmark peer for live aircraft data (STATUS item 205, bench/websocket/README.md "Live
+// aircraft"): ZT_AIRCRAFT invented aircraft (15,000) fly on; every second a tenth of them report
+// (a delta of those), every ten seconds all of them (a delta of every change) and a keyframe.
+// Each message is encoded once (zyth.net.pack) and published to every subscriber of /live.
+// ZT_SLOW: what a stalled subscriber gets ("drop_oldest", "drop" or "close"), ZT_BUFFER its
+// queue in bytes, ZT_SNDBUF the kernel's send buffer per connection (0: the system's own),
+// ZT_COMPRESS=0 for messages without deflate, ZT_KEYS=0 for no keyframes but the one a
+// subscriber gets when it joins.
+use zyth.net.{server}
+use zyth.net.pack
+use zyth.process
+use zyth.time
+
+// the reports of the aircraft at rows `sel`
+fn fields(lat: any, lon: any, alt: any, hdg: any, spd: any, sel: any) -> any {
+    {lat: lat[sel], lon: lon[sel], alt: alt[sel], heading: hdg[sel], speed: spd[sel], vrate: 0.0, flags: 0, age: 0.5}
+}
+
+fn main() {
+    let port = (process.env("ZT_PORT") ?? "9100").parse_int()?
+    let n = (process.env("ZT_AIRCRAFT") ?? "15000").parse_int()?
+    let policy = process.env("ZT_SLOW") ?? "drop_oldest"
+    let buffer = (process.env("ZT_BUFFER") ?? "4194304").parse_int()?
+    let compress = (process.env("ZT_COMPRESS") ?? "1") == "1"
+    let sndbuf = (process.env("ZT_SNDBUF") ?? "0").parse_int()?
+    let keys = (process.env("ZT_KEYS") ?? "1") == "1"
+    let e = pack.encoder(pack.aircraft(), compress: compress)
+    let k = tensor.arange(n).to(f64)
+    let ids = tensor.arange(n) * 13 + 0xa00000
+    var lat = (k * 0.0123).sin() * 55.0
+    var lon = (k * 0.0071).cos() * 175.0
+    let alt = (k * 37.0) % 41000.0
+    let hdg = (k * 13.0) % 360.0
+    let spd = (k % 400.0) + 120.0
+    let rad = hdg * (3.141592653589793 / 180.0)
+    let all = tensor.arange(n).to(i64)
+    let _ = e.update(ids, fields(lat, lon, alt, hdg, spd, all))
+    let srv = server(port: port, background: true) { app ->
+        app.ws("/live", max_buffer: buffer, slow: policy, send_buffer: sndbuf) { ws ->
+            ws.subscribe("planes")
+            ws.send(e.keyframe())
+            while let Some(_) = ws.recv() {}
+        }
+    }
+    print("serving", n, "aircraft on", srv.port, "slow:", policy, "buffer:", buffer, "send buffer:", sndbuf, "compress:", compress)
+    var tick = 0
+    var t_next = time.now() + 1.0
+    while true {
+        time.sleep(max(0.0, t_next - time.now()))
+        t_next += 1.0
+        tick += 1
+        // everyone flies on one second (nautical miles to degrees)
+        let d = spd / 3600.0 / 60.0
+        lat = lat + d * rad.cos()
+        lon = lon + d * rad.sin() / (lat * (3.141592653589793 / 180.0)).cos()
+        let t0 = time.now()
+        if tick % 10 == 0 {
+            let m = e.update(ids, fields(lat, lon, alt, hdg, spd, all))
+            let a = srv.publish("planes", m)
+            let key = e.keyframe()
+            let b = if keys { srv.publish("planes", key) } else { 0 }
+            print("tick", tick, "full delta", m.len, "bytes, keyframe", key.len, "bytes, to", a, b, "subscribers, encode and publish", int((time.now() - t0) * 1000.0), "ms")
+        } else {
+            let sel = tensor.arange(tick % 10, n, 10).to(i64)
+            let m = e.update(ids[sel], fields(lat, lon, alt, hdg, spd, sel), partial: true)
+            let a = srv.publish("planes", m)
+            if tick % 10 == 1 {
+                print("tick", tick, "small delta", m.len, "bytes to", a, "subscribers,", int((time.now() - t0) * 1000.0), "ms")
+            }
+        }
+    }
+}

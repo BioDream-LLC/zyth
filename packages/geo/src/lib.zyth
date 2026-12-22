@@ -1,4 +1,4 @@
-//! geo: geographic maths in plain Zyth (no GPU, no network). Angles are degrees, distances
+//! geo: geographic maths and map data in plain Zyth (no GPU). Angles are degrees, distances
 //! and heights metres, unless a name says otherwise.
 //!
 //!     use geo.{to_ecef, from_ecef, distance, bearing, destination, aer, attitude_matrix}
@@ -10,7 +10,9 @@
 //! attitude of an aircraft (heading, pitch, roll) as a model matrix.
 //! Other modules: `geo.geodesic` (shortest paths on the ellipsoid), `geo.proj` (map
 //! projections), `geo.tiles` (z/x/y map tiles), `geo.geojson`, `geo.mvt` (Mapbox vector
-//! tiles), `geo.earcut` (polygons cut into triangles).
+//! tiles), `geo.earcut` (polygons cut into triangles), and the map data files, which read
+//! files and the network: `geo.pmtiles` (PMTiles archives), `geo.elevation` (Terrarium and
+//! Terrain-RGB elevation tiles), `geo.gibs` (NASA GIBS satellite tiles), `geo.shapefile`.
 //!
 //! Checked against pyproj 3.8 (PROJ 9.8), GeographicLib 2.1 and pymap3d 3.2: see
 //! packages/geo/tests (the reference numbers are made by tests/make_reference.py).

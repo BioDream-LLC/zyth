@@ -1,0 +1,58 @@
+// Writes an invented aircraft feed in the shape of OpenSky's /states/all answers (one JSON
+// answer per line, a snapshot every 10 s): `zyth run make_feed.zyth`, with ZT_FEED (the file,
+// feed.jsonl), ZT_AIRCRAFT (2000) and ZT_SNAPSHOTS (12). Every aircraft, call sign and position
+// here is made up.
+//
+// Each state vector is OpenSky's list: [icao24, callsign, origin_country, time_position,
+// last_contact, longitude, latitude, baro_altitude (m), on_ground, velocity (m/s), true_track
+// (degrees), vertical_rate (m/s), sensors, geo_altitude (m), squawk, spi, position_source].
+use zyth.fs
+use zyth.process
+
+fn hex6(n: int) -> str {
+    let digits = "0123456789abcdef"
+    var s = ""
+    var x = n
+    for _ in 0..6 {
+        s = digits[x % 16] + s
+        x = x / 16
+    }
+    s
+}
+
+// a number from 0 to 1 that depends only on (i, k)
+fn noise(i: int, k: int) -> float {
+    let x = ((i * 7919 + k * 104729) % 10007) as f64
+    x / 10007.0
+}
+
+fn main() {
+    let out = process.env("ZT_FEED") ?? "feed.jsonl"
+    let n = (process.env("ZT_AIRCRAFT") ?? "2000").parse_int()?
+    let snaps = (process.env("ZT_SNAPSHOTS") ?? "12").parse_int()?
+    let t0 = 1798761600
+    var lines = []
+    for s in 0..snaps {
+        let t = t0 + 10 * s
+        var states = []
+        for i in 0..n {
+            // a few aircraft land and a few take off over the feed
+            if (i % 97 == 0 && s >= snaps / 2) || (i % 89 == 0 && s < 2) {
+                continue
+            }
+            let track = (i * 37 % 360) as f64
+            let v = 120.0 + 130.0 * noise(i, 1)
+            let rad = track * 3.141592653589793 / 180.0
+            let lat = 25.0 + 24.0 * noise(i, 2) + (v * 10.0 * s as f64 / 111320.0) * rad.cos()
+            let lon = -124.0 + 57.0 * noise(i, 3) + (v * 10.0 * s as f64 / 90000.0) * rad.sin()
+            let ground = i % 50 == 0
+            let baro = if ground { 0.0 } else { 300.0 + 11500.0 * noise(i, 4) }
+            let alt = if i % 31 == 0 { None } else { Some(baro) }
+            let vr = if ground { 0.0 } else { (noise(i, s + 5) - 0.5) * 20.0 }
+            states.push([hex6(0xa00000 + i * 11), "ZY" + str(1000 + i) + "  ", "Invented", t - (i % 4), t, lon, lat, alt, ground, v, track, vr, None, alt, None, false, 0])
+        }
+        lines.push(json.stringify({time: t, states: states}))
+    }
+    fs.write(out, lines.join("\n") + "\n")?
+    print("wrote", snaps, "snapshots of up to", n, "aircraft to", out)
+}

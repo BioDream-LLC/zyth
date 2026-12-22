@@ -112,11 +112,17 @@ pub fn unproject(x: f64, y: f64, width: f64, height: f64, depth: f64, rotation: 
     return [rotation[0] * vx + rotation[1] * vy + rotation[2] * vz, rotation[4] * vx + rotation[5] * vy + rotation[6] * vz, rotation[8] * vx + rotation[9] * vy + rotation[10] * vz]
 }
 
+/// The outputs a picking shader writes (`out(id, index, w)` gives them), for pipelines on a
+/// Picker's surface made elsewhere (`Picker.custom`; scene3d.aircraft).
+pub fn pick_outputs() -> str = OUT
+
 struct Job {
     pipe: any,
     vertices: any[],
     u: any,
     id: any,
+    count: i64 = 0,
+    instances: i64 = 0,
 }
 
 /// Picks things under a pixel (see the module's text).
@@ -207,13 +213,32 @@ impl Picker {
         self.jobs.push(Job { pipe: self.rte_pipe, vertices: [halves], u: u, id: i })
     }
 
+    /// Something drawn by its own `pipe` (made on `picker.surface` with `pick_outputs()`,
+    /// `blend: ["none", "none", "none", "none"]`): its vertex buffers, its uniform buffer
+    /// (group 0 binding 0; the picker's tile is `picker.tile`, to apply after the projection),
+    /// `id` (binding 1), `count` vertices and `instances` instances (the point's number is the
+    /// instance's).
+    pub fn custom(mut self, pipe: any, vertices: any[], uniforms: any, id: i64, count: i64, instances: i64) {
+        let k = self.jobs.len()
+        if k >= self.ibufs.len() {
+            self.ubufs.push(gfx.buffer([0.0] * 32))
+            self.ibufs.push(gfx.buffer([0, 0, 0, 0], type: "u32"))
+        }
+        self.ibufs[k].write([id, 0, 0, 0])
+        self.jobs.push(Job { pipe: pipe, vertices: vertices, u: uniforms, id: self.ibufs[k], count: count, instances: instances })
+    }
+
     /// Draw what was added and give the nearest point within `radius` pixels (the nearer one
     /// in depth when two are as near), else what is under the cursor, if anything.
     pub fn finish(mut self) -> ?Hit {
         let jobs = self.jobs
         self.surface.frame(clear: [0.0, 0.0, 0.0, 0.0]) { f ->
             for j in jobs {
-                f.draw(j.pipe, vertices: j.vertices, bind: [j.u, j.id])
+                if j.count > 0 {
+                    f.draw(j.pipe, vertices: j.vertices, count: j.count, instances: j.instances, bind: [j.u, j.id])
+                } else {
+                    f.draw(j.pipe, vertices: j.vertices, bind: [j.u, j.id])
+                }
             }
         }
         self.jobs = []

@@ -1,0 +1,81 @@
+// geo.elevation (item 210). data/terrarium.png and terrain_rgb.png were written by Pillow from
+// invented heights (make_elevation.py); the heights Pillow and NumPy read back from them are
+// the reference (elevation_reference.zyth).
+use zyth.fs
+use zyth.media
+use geo.elevation.{heights, terrarium, terrain_rgb, file_elevation, pmtiles_elevation, HeightTile}
+use geo.pmtiles.{TileData, build, open_with, bytes_reader}
+use geo.{degrees}
+use geo.tests.elevation_reference.{ELEVATION}
+
+@test
+fn pictures_decode_as_pillow_and_numpy_read_them() {
+    let ref = json.parse(ELEVATION).unwrap()
+    for (name, enc, key, step) in [("terrarium", "terrarium", "terrarium", 1.0 / 256.0), ("terrain_rgb", "terrain-rgb", "terrain_rgb", 0.1)] {
+        let bytes = fs.read_bytes("tests/data/{name}.png").unwrap()
+        let h = heights(bytes, encoding: enc).unwrap()
+        assert(h.shape == [ref["height"], ref["width"]], "{h.shape}")
+        let got = h.reshape(-1).tolist()
+        let want = ref[key]
+        var worst = 0.0
+        var off = 0.0
+        for i in 0..got.len() {
+            worst = worst.max((got[i] - want[i]).abs())
+            off = off.max((got[i] - ref["invented"][i]).abs())
+        }
+        // the same numbers as NumPy (the formulas in f64), within half a step of the invented heights
+        assert(worst < 1e-9, "{name}: {worst} m from NumPy")
+        assert(off <= step / 2.0 + 1e-6, "{name}: {off} m from the invented heights")
+        // the picture as an image and as a 0..255 tensor give the same
+        let img = media.image("tests/data/{name}.png")
+        assert(heights(img, encoding: enc).unwrap().reshape(-1).tolist() == got)
+        assert(heights((img.tensor() * 255.0).round(), encoding: enc).unwrap().reshape(-1).tolist() == got)
+    }
+    assert(heights(fs.read_bytes("tests/data/terrarium.png").unwrap(), encoding: "lidar").is_err())
+}
+
+@test
+fn heights_written_and_read_back() {
+    let h = tensor([[0.0, -10.5, 8848.86], [-432.0, 1.0 / 256.0, 32000.0]])
+    let t = terrarium(h)
+    assert(t.shape == [2, 3, 3] && t[0, 0, 0].item() == 128.0 && t[0, 0, 1].item() == 0.0)
+    let back = heights(t, encoding: "terrarium").unwrap().reshape(-1).tolist()
+    let want = h.reshape(-1).tolist()
+    for i in 0..6 { assert((back[i] - want[i]).abs() <= 1.0 / 512.0, "{back[i]} {want[i]}") }
+    let back2 = heights(terrain_rgb(h), encoding: "terrain-rgb").unwrap().reshape(-1).tolist()
+    for i in 0..6 { assert((back2[i] - want[i]).abs() <= 0.05 + 1e-6, "{back2[i]} {want[i]}") }
+    // through a PNG file
+    let _ = fs.mkdir(".zyth/tmp")
+    media.image_from(t.to(u8)).save(".zyth/tmp/elev_test.png")
+    let png = heights(fs.read_bytes(".zyth/tmp/elev_test.png").unwrap()).unwrap().reshape(-1).tolist()
+    assert(png == back)
+}
+
+@test
+fn tiles_by_place_from_files_and_pmtiles() {
+    // zoom 3 tile 2/3 holds this invented 48 x 40 picture stretched to the tile
+    let _ = fs.mkdir(".zyth/tmp/dem/3/2")
+    fs.write(".zyth/tmp/dem/3/2/3.png", fs.read_bytes("tests/data/terrarium.png").unwrap()).unwrap()
+    var dem = file_elevation(r".zyth/tmp/dem/{z}/{x}/{y}.png")
+    let t = dem.tile(3, 2, 3).unwrap()
+    assert(t.width == 48 && t.height == 40)
+    let ref = json.parse(ELEVATION).unwrap()
+    // a pixel's centre gives the pixel; halfway between two centres the mean
+    let lon_of = |u: f64| (2.0 + u) / 8.0 * 360.0 - 180.0
+    let lat_of = |v: f64| degrees(atan(sinh(PI * (1.0 - 2.0 * (3.0 + v) / 8.0))))
+    let c = dem.height_at(lat_of(12.5 / 40.0), lon_of(30.5 / 48.0), 3).unwrap()
+    assert((c - t.at(12, 30)).abs() < 1e-6 && (c - ref["terrarium"][12 * 48 + 30]).abs() < 1e-6, "{c}")
+    let m = dem.height_at(lat_of(12.5 / 40.0), lon_of(31.0 / 48.0), 3).unwrap()
+    assert((m - (t.at(12, 30) + t.at(12, 31)) / 2.0).abs() < 1e-6)
+    assert(dem.loads == 1)
+    let p = dem.profile(lat_of(0.1), lon_of(0.1), lat_of(0.9), lon_of(0.9), n: 9, z: 3).unwrap()
+    assert(p.len() == 9 && dem.loads == 1)
+    assert(t.range()[1] > 4400.0 && t.range()[0] < -400.0)
+    assert(dem.tile(3, 0, 0).is_err())
+    // the same picture from a PMTiles archive
+    let arch = build([TileData { z: 3, x: 2, y: 3, data: fs.read_bytes("tests/data/terrarium.png").unwrap() }], tile_type: "png", compression: "none").unwrap()
+    var pdem = pmtiles_elevation(open_with(bytes_reader(arch)).unwrap())
+    assert(pdem.height_at(lat_of(12.5 / 40.0), lon_of(30.5 / 48.0), 3).unwrap() == c)
+}
+
+fn sinh(v: f64) -> f64 = (exp(v) - exp(-v)) / 2.0

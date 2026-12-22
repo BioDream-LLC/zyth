@@ -1,0 +1,51 @@
+// Two radars' reflectivity gridded on the GPU and drawn by scene3d's volume ray marcher
+// (STATUS item 201): KATX and KLGX (tests/data holds the lowest sweep's first 360 radials of
+// each; give two whole volumes as arguments for the whole storm).
+//   zyth run examples/radar3d.zyth                       a window
+//   zyth run examples/radar3d.zyth --png out.png         one frame off screen
+//   zyth run examples/radar3d.zyth --png out.png KATX20261221_001245_V06 KLGX20261221_000932_V06
+use zyth.gfx
+use scene3d.{look_at}
+use scene3d.volume.{Volume, dbz_table}
+use nexrad.{read}
+use nexrad.grid.{box}
+use nexrad.gpu.{to_grid, texture}
+
+let a = args()
+let png = if a.len() >= 2 && a[0] == "--png" { Some(a[1]) } else { None }
+let rest = if png == None { a } else { a[2..] }
+let files = if rest.len() >= 2 { rest } else { ["tests/data/katx_part.ar2v", "tests/data/klgx_part.ar2v"] }
+var vols = files.map(|f| read(f).unwrap())
+// 300 x 300 km around the two radars, 0.25 to 12 km above sea level
+let g = box(47.66, -123.30, nx: 300, ny: 300, nz: 48, dx: 1000.0, dz: 250.0, z0: 250.0)
+let t0 = time.now()
+let dbz = to_grid(vols, "REF", g)?
+print("~ gridded {g.nx} x {g.ny} x {g.nz} in {time.now() - t0} s")
+let ok = dbz == dbz
+print("cells with echo above 20 dBZ: {(dbz.where(ok, -999.0) > 20.0).to(i64).sum().item() > 1000}")
+
+let s = match png {
+    Some(_) => gfx.surface(width: 480, height: 360),
+    None => gfx.window(title: "KATX + KLGX reflectivity, gridded by nexrad.gpu", width: 960, height: 720),
+}
+// the box: 300 km wide, 12 km high, drawn 12 times taller than it is
+var vol = Volume.new(s, texture(dbz), table: dbz_table(), size: [1.6, 1.6, 0.064 * 12.0], z_up: true)
+let (w, h) = s.size()
+s.run(frames: if png == None { 1000000 } else { 1 }) { f ->
+    for e in f.events {
+        if e["kind"] == "key_down" && e["key"] == "Escape" { f.stop() }
+    }
+    let t = 0.6 + f.time * 0.2
+    let view = look_at([1.8 * sin(t), 1.1, 1.8 * cos(t)], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    vol.draw(f, view, aspect: (w as f64) / (h as f64))
+}
+match png {
+    Some(p) => {
+        let px: tensor = s.read()
+        let lit = (px.to(f32).narrow(2, 0, 3).sum(axis: 2) > 0.0).to(f32).sum().item() as i64
+        print("drawn: {lit > 2000} pixels lit")
+        s.save(p)
+        print("saved {p}")
+    }
+    None => {},
+}

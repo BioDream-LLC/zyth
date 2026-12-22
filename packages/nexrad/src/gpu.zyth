@@ -1,0 +1,211 @@
+//! nexrad.gpu: the grid of `nexrad.grid` made by a `zyth.gfx` compute pass (one dispatch a
+//! radar, each cell's value accumulated in storage buffers), and grids as 3D textures for
+//! scene3d's volumes. The same formulas as `to_grid_cpu`, in f32.
+//!
+//!     use nexrad.grid.{box}
+//!     use nexrad.gpu.{to_grid, texture}
+//!     let dbz = to_grid([katx, klgx], "REF", box(47.66, -123.3, nx: 300, ny: 300, nz: 30))?
+//!     let vol = Volume.new(s, texture(dbz), table: dbz_table(), z_up: true)   // scene3d.volume
+
+use zyth.gfx
+use geo.{EARTH_RADIUS}
+use nexrad.{Volume}
+use nexrad.grid.{Box, prepare, columns, check_args}
+
+const KERNEL: str = r"""
+// params: nx ny nz nsweeps | z0 dz antenna re | beam_half min_weight linear radar_index | blend
+@group(0) @binding(0) var<storage, read> prm: array<f32>;
+@group(0) @binding(1) var<storage, read> fmeta: array<f32>;   // per sweep: elev first spacing max_gap
+@group(0) @binding(2) var<storage, read> umeta: array<u32>;   // per sweep: val_at az_at radials gates
+@group(0) @binding(3) var<storage, read> vals: array<f32>;
+@group(0) @binding(4) var<storage, read> azs: array<f32>;
+@group(0) @binding(5) var<storage, read> cols: array<f32>;    // per column: ground distance, bearing
+@group(0) @binding(6) var<storage, read_write> acc: array<f32>;
+@group(0) @binding(7) var<storage, read_write> wsum: array<f32>;
+@group(0) @binding(8) var<storage, read_write> best: array<f32>;  // blend nearest: range, value
+
+struct S { s: f32, wv: f32, wall: f32 }
+
+fn sample(k: u32, r: f32, az: f32, linear: bool) -> S {
+    var o = S(0.0, 0.0, 0.0);
+    let va = umeta[4u * k];
+    let aa = umeta[4u * k + 1u];
+    let n = umeta[4u * k + 2u];
+    let gates = umeta[4u * k + 3u];
+    let first = fmeta[4u * k + 1u];
+    let spacing = fmeta[4u * k + 2u];
+    let maxgap = fmeta[4u * k + 3u];
+    // the first radial after the bearing (azimuths sorted): binary search
+    var lo = 0u;
+    var hi = n;
+    loop {
+        if (lo >= hi) { break; }
+        let mid = (lo + hi) / 2u;
+        if (azs[aa + mid] <= az) { lo = mid + 1u; } else { hi = mid; }
+    }
+    let j0 = (lo + n - 1u) % n;
+    let j1 = lo % n;
+    let d0 = (az - azs[aa + j0] + 360.0) % 360.0;
+    let d1 = (azs[aa + j1] - az + 360.0) % 360.0;
+    let gap = d0 + d1;
+    let q = (r - first) / spacing;
+    let gl = f32(gates - 1u);
+    var rows: array<u32, 4>;
+    var wts: array<f32, 4>;
+    var m = 0u;
+    if (linear) {
+        let i0f = floor(q);
+        let inside = q >= -0.5 && q <= f32(gates) - 0.5;
+        let below = i0f < 0.0;
+        let above = i0f >= gl;
+        var t = q - i0f;
+        if (below || above) { t = 0.0; }
+        var ia = clamp(i0f, 0.0, gl);
+        if (below) { ia = 0.0; }
+        let ib = clamp(i0f + 1.0, 0.0, gl);
+        let near = gap <= maxgap;
+        var ta = 0.0;
+        if (near) { ta = d0 / clamp(gap, 1.0e-9, 1.0e9); }
+        if (!near && d1 < d0) { ta = 1.0; }
+        let okaz = near || d0 <= maxgap / 2.0 || d1 <= maxgap / 2.0;
+        if (!(inside && okaz)) { return o; }
+        rows[0] = j0 * gates + u32(ia); wts[0] = (1.0 - ta) * (1.0 - t);
+        rows[1] = j0 * gates + u32(ib); wts[1] = (1.0 - ta) * t;
+        rows[2] = j1 * gates + u32(ia); wts[2] = ta * (1.0 - t);
+        rows[3] = j1 * gates + u32(ib); wts[3] = ta * t;
+        m = 4u;
+    } else {
+        let i = round(q);
+        var jj = j1;
+        var dd = d1;
+        if (d0 <= d1) { jj = j0; dd = d0; }
+        if (!(i >= 0.0 && i <= gl && dd <= maxgap / 2.0)) { return o; }
+        rows[0] = jj * gates + u32(i); wts[0] = 1.0;
+        m = 1u;
+    }
+    for (var c = 0u; c < m; c = c + 1u) {
+        let v = vals[va + rows[c]];
+        let w = wts[c];
+        o.wall = o.wall + w;
+        if (v > -1.0e29) {
+            o.wv = o.wv + w;
+            o.s = o.s + w * v;
+        }
+    }
+    return o;
+}
+
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    let nx = u32(prm[0]);
+    let ny = u32(prm[1]);
+    let nz = u32(prm[2]);
+    if (id.x >= nx || id.y >= ny || id.z >= nz) { return; }
+    let ns = u32(prm[3]);
+    let col = id.y * nx + id.x;
+    let cell = (id.z * ny + id.y) * nx + id.x;
+    let s = cols[2u * col];
+    let az = cols[2u * col + 1u];
+    let h = prm[4] + f32(id.z) * prm[5] - prm[6];
+    let re = prm[7];
+    let phi = s / re;
+    let x = (h + re) * sin(phi);
+    let half = sin(phi / 2.0);
+    let y = h * cos(phi) - 2.0 * re * half * half;
+    let r = sqrt(x * x + y * y);
+    let theta = degrees(atan2(y, x));
+    let beam_half = prm[8];
+    let lo = fmeta[0];
+    let hi = fmeta[4u * (ns - 1u)];
+    if (theta < lo - beam_half || theta > hi + beam_half) { return; }
+    // the two sweeps around theta and their weights
+    var k0 = 0u;
+    var k1 = 0u;
+    var t = 0.0;
+    if (theta >= hi) {
+        k0 = ns - 1u; k1 = k0;
+    } else if (theta >= lo) {
+        var k = 0u;
+        loop {
+            if (k + 1u >= ns || fmeta[4u * (k + 1u)] > theta) { break; }
+            k = k + 1u;
+        }
+        k0 = k; k1 = k + 1u;
+        let e0 = fmeta[4u * k0];
+        let e1 = fmeta[4u * k1];
+        t = (theta - e0) / (e1 - e0);
+    }
+    let linear = prm[10] > 0.5;
+    var sum = 0.0;
+    var wv = 0.0;
+    var wall = 0.0;
+    let a = sample(k0, r, az, linear);
+    sum = sum + a.s * (1.0 - t); wv = wv + a.wv * (1.0 - t); wall = wall + a.wall * (1.0 - t);
+    if (k1 != k0 && t > 0.0) {
+        let b = sample(k1, r, az, linear);
+        sum = sum + b.s * t; wv = wv + b.wv * t; wall = wall + b.wall * t;
+    }
+    if (!(wall > 0.0 && wv >= wall * prm[9] && wv > 0.0)) { return; }
+    let v = sum / wv;
+    let rk = r / 1000.0;
+    let w = 1.0 / (rk * rk + 1.0);
+    acc[cell] = acc[cell] + v * w;
+    wsum[cell] = wsum[cell] + w;
+    if (prm[12] > 0.5) {
+        if (best[2u * cell + 1u] == 0.0 || r < best[2u * cell]) {
+            best[2u * cell] = r;
+            best[2u * cell + 1u] = 1.0;
+            acc[cell] = v;
+            wsum[cell] = 1.0;
+        }
+    }
+}
+""";
+
+/// The compute pipeline, made once.
+fn pipeline() -> any = gfx.compute(gfx.shader(KERNEL), entry: "main")
+
+/// The grid on the GPU (one compute pass a radar): f32 [nz, ny, nx], NaN where no radar has
+/// a value. Natively through wgpu, or WebGPU in a browser.
+pub fn to_grid(vols: Volume[], moment: str, g: Box, method: str = "linear", blend: str = "distance", k: f64 = 4.0 / 3.0, radius: f64 = EARTH_RADIUS, beam: f64 = 0.95, min_weight: f64 = 0.5) -> Result<tensor, str> {
+    let linear = check_args(method, blend)?
+    let cells = g.nz * g.ny * g.nx
+    let cs = pipeline()
+    let acc = gfx.buffer(tensor.zeros(cells).to(f32), type: "f32")
+    let wsum = gfx.buffer(tensor.zeros(cells).to(f32), type: "f32")
+    let best = gfx.buffer(tensor.zeros(2 * cells).to(f32), type: "f32")
+    for v in vols {
+        let p = prepare(v, moment)?
+        let ns = p.elev.len()
+        var fm: f64[] = []
+        var um: i64[] = []
+        for i in 0..ns {
+            fm = fm + [p.elev[i], p.first[i], p.spacing[i], p.max_gap[i]]
+            um = um + [p.val_at[i], p.az_at[i], p.radials[i], p.gates[i]]
+        }
+        let col = columns(g, p.lat, p.lon, radius)
+        let cols = tensor.stack([col[0].reshape(g.ny * g.nx), col[1].reshape(g.ny * g.nx)], axis: 1).reshape(2 * g.ny * g.nx).to(f32)
+        let prm = [g.nx as f64, g.ny as f64, g.nz as f64, ns as f64, g.z0, g.dz, p.antenna, k * radius, beam / 2.0, min_weight, if linear { 1.0 } else { 0.0 }, 0.0, if blend == "nearest" { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
+        gfx.dispatch(cs, groups: [(g.nx + 3) / 4, (g.ny + 3) / 4, (g.nz + 3) / 4], bind: [
+            gfx.buffer(tensor.from(prm, f64).to(f32), type: "f32"),
+            gfx.buffer(tensor.from(fm, f64).to(f32), type: "f32"),
+            gfx.buffer(tensor.from(um).to(i64), type: "u32"),
+            gfx.buffer(p.values, type: "f32"),
+            gfx.buffer(p.azimuths, type: "f32"),
+            gfx.buffer(cols, type: "f32"),
+            acc, wsum, best,
+        ])
+    }
+    let a = acc.read()
+    let w = wsum.read()
+    let ok = w > 0.0
+    let nan = tensor.zeros(cells).to(f32) / 0.0
+    return Ok((a / w.where(ok, 1.0)).where(ok, nan).reshape([g.nz, g.ny, g.nx]))
+}
+
+/// A grid as a 3D texture (`r16f`, NaN replaced by `fill`, below any colour table) that
+/// scene3d's `Volume.new(surface, data)` draws; x along the texture's width, y its height,
+/// z its depth (stand it up with `z_up: true`).
+pub fn texture(grid: tensor, fill: f64 = -999.0, format: str = "r16f") -> any {
+    let ok = grid == grid
+    return gfx.texture3d(grid.where(ok, fill).to(f32), format: format)
+}

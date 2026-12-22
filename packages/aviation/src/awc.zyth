@@ -1,0 +1,90 @@
+//! aviationweather.gov's public data API (the NWS Aviation Weather Center,
+//! https://aviationweather.gov/data/api/) and the FAA's TFR map service: METARs and TAFs
+//! (their JSON, with each report's text read by aviation.metar / aviation.taf), US SIGMETs and
+//! AIRMETs, international SIGMETs, G-AIRMETs and temporary flight restrictions as GeoJSON
+//! shapes (geo.geojson features). No key; both ask for a User-Agent that names the program
+//! (`agent`, or `net.user_agent(...)` once for the whole program), and AWC for at most 100
+//! requests a minute.
+//!
+//!     use aviation.awc.{metars, sigmets}
+//!     for (m, j) in metars(ids: ["KJFK", "KDEN"])? { print(m.station, m.flight_category, j["fltCat"]) }
+//!     let areas = sigmets()?               // polygons with hazard, severity, altitudes ...
+use zyth.net
+use geo.geojson.{Feature, parse as parse_geojson}
+use aviation.metar.{Metar, parse as parse_metar}
+use aviation.taf.{Taf, parse as parse_taf}
+
+pub const AWC: str = "https://aviationweather.gov/api/data"
+pub const FAA_TFR: str = "https://tfr.faa.gov/geoserver/TFR/ows?service=WFS&version=1.1.0&request=GetFeature&typeName=TFR:V_TFR_LOC&maxFeatures=1000&outputFormat=application/json"
+
+fn get(url: str, agent: str) -> Result<str, str> {
+    let h: map<str, str> = if agent == "" { {} } else { {"User-Agent": agent} }
+    let r = net.get(url, headers: h, timeout: 60)
+    if r.status == 204 { return Ok("[]") }
+    if r.status != 200 { return Err("{url}: HTTP {r.status}") }
+    return Ok(r.text())
+}
+
+fn query(ids: str[], bbox: f64[], hours: f64) -> str {
+    var q = "format=json"
+    if ids.len() > 0 { q += "&ids=" + net.url_encode(ids.join(",")) }
+    if bbox.len() == 4 { q += "&bbox={bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}" }
+    if hours > 0.0 { q += "&hours={hours}" }
+    return q
+}
+
+/// METARs (`ids` ICAO identifiers, or a `bbox` `[south, west, north, east]` in degrees; AWC
+/// answers at most 400 at a time): each report read from its text, with AWC's own JSON record
+/// beside it (`fltCat`, `temp`, `visib`, `clouds`, `lat`, `lon` ...). Reports whose text cannot
+/// be read are left out.
+pub fn metars(ids: str[] = [], bbox: f64[] = [], hours: f64 = 0.0, agent: str = "zyth-aviation/0.1", root: str = AWC) -> Result<(Metar, any)[], str> {
+    let body = get("{root}/metar?{query(ids, bbox, hours)}", agent)?
+    var out: (Metar, any)[] = []
+    for j in json.parse(body)? {
+        match parse_metar(j["rawOb"] ?? "") {
+            Ok(m) => out.push((m, j)),
+            Err(_) => {}
+        }
+    }
+    return Ok(out)
+}
+
+/// TAFs, as `metars` gives METARs (AWC's JSON has the periods it decoded in `fcsts`).
+pub fn tafs(ids: str[] = [], bbox: f64[] = [], agent: str = "zyth-aviation/0.1", root: str = AWC) -> Result<(Taf, any)[], str> {
+    let body = get("{root}/taf?{query(ids, bbox, 0.0)}", agent)?
+    var out: (Taf, any)[] = []
+    for j in json.parse(body)? {
+        match parse_taf(j["rawTAF"] ?? "") {
+            Ok(t) => out.push((t, j)),
+            Err(_) => {}
+        }
+    }
+    return Ok(out)
+}
+
+fn shapes(url: str, agent: str) -> Result<Feature[], str> {
+    let body = get(url, agent)?
+    if body.trim() == "[]" { return Ok([]) }
+    return parse_geojson(body)
+}
+
+/// US SIGMETs (convective and not) and AIRMETs in force: polygons with `airSigmetType`,
+/// `hazard` (CONVECTIVE, TURB, ICE, IFR, MTN OBSCN ...), `severity`, `altitudeLow1/2`,
+/// `altitudeHi1/2` (feet), `validTimeFrom`/`To`, `movementDir`/`Spd` and `rawAirSigmet`.
+pub fn sigmets(agent: str = "zyth-aviation/0.1", root: str = AWC) -> Result<Feature[], str> = shapes("{root}/airsigmet?format=geojson", agent)
+
+/// International SIGMETs: `firId`, `firName`, `hazard` (TS, TURB, ICE, VA, TC ...), `qualifier`,
+/// `base`/`top`, `rawSigmet`.
+pub fn international_sigmets(agent: str = "zyth-aviation/0.1", root: str = AWC) -> Result<Feature[], str> = shapes("{root}/isigmet?format=geojson", agent)
+
+/// G-AIRMETs (graphical AIRMETs, the forecast hours 0 to 12): `product` SIERRA (IFR, mountain
+/// obscuration), TANGO (turbulence, wind, LLWS), ZULU (icing, freezing level), `hazard`,
+/// `validTime`, `forecast`, `dueTo`. `product` limits them to one ("sierra", "tango", "zulu").
+pub fn gairmets(product: str = "", agent: str = "zyth-aviation/0.1", root: str = AWC) -> Result<Feature[], str> {
+    let p = if product == "" { "" } else { "&type={product}" }
+    return shapes("{root}/gairmet?format=geojson{p}", agent)
+}
+
+/// Temporary flight restrictions in force, from the FAA's TFR map service: polygons with
+/// `NOTAM_KEY`, `TITLE`, `LEGAL` (SECURITY, HAZARDS, VIP ...), `STATE`, `CNS_LOCATION_ID`.
+pub fn tfrs(agent: str = "zyth-aviation/0.1", url: str = FAA_TFR) -> Result<Feature[], str> = shapes(url, agent)

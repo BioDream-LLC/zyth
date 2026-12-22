@@ -1,0 +1,331 @@
+//! METAR and SPECI weather reports (WMO FM 15/16, with the US practices of FAA Order JO
+//! 7900.5 and the Federal Meteorological Handbook No. 1) read from their text: station and
+//! time, wind (direction, speed, gusts, variable directions; knots, m/s or km/h), visibility
+//! (statute miles with fractions, metres, CAVOK, P6SM/M1/4SM), runway visual range, present
+//! and recent weather, cloud layers and vertical visibility, temperature and dew point (the
+//! remarks' tenths when given), altimeter (inHg or hPa), trend and remarks; the ceiling and
+//! the flight category (VFR, MVFR, IFR, LIFR).
+//!
+//!     use aviation.metar.{parse}
+//!     let m = parse("METAR KJFK 220551Z 32012G18KT 10SM FEW250 05/M08 A3011 RMK AO2 SLP197")?
+//!     print(m.flight_category, m.wind_gust_kt, m.clouds[0].base_ft)     // VFR Some(18.0) Some(25000)
+//!
+//! Checked on live reports from aviationweather.gov against its own decoding (`fltCat`, wind,
+//! visibility, clouds), and on invented edge cases.
+
+/// One cloud layer: `cover` FEW, SCT, BKN, OVC (or SKC, CLR, NSC, NCD for none), its base in
+/// feet above the ground (None when not given: `///`), and `kind` "CB", "TCU" or "".
+pub struct Cloud {
+    cover: str,
+    base_ft: ?i64 = None,
+    kind: str = "",
+}
+
+/// Present (or recent) weather: `intensity` "-", "+", "" (moderate) or "VC" (in the
+/// vicinity), a `descriptor` (MI PR BC DR BL SH TS FZ or ""), the `phenomena` (RA, SN, BR ...)
+/// and the group as written.
+pub struct Weather {
+    intensity: str = "",
+    descriptor: str = "",
+    phenomena: str[] = [],
+    text: str = "",
+}
+
+/// Runway visual range: runway, metres or feet as written (`unit`), "M"/"P" for less/more than,
+/// the varying range's top, the tendency (U, D, N).
+pub struct Rvr {
+    runway: str,
+    value: i64,
+    high: ?i64 = None,
+    unit: str = "M",
+    prefix: str = "",
+    tendency: str = "",
+}
+
+/// The weather elements a METAR and a TAF period share.
+pub struct Conditions {
+    /// degrees true; None when variable (`wind_variable`) or not given
+    wind_dir: ?i64 = None,
+    wind_variable: bool = false,
+    wind_speed_kt: ?f64 = None,
+    wind_gust_kt: ?f64 = None,
+    /// the extremes of a varying direction (`280V350`)
+    wind_from: ?i64 = None,
+    wind_to: ?i64 = None,
+    /// statute miles; `visibility_more` for P6SM / 9999 (at least that), `visibility_less` for M1/4SM
+    visibility_sm: ?f64 = None,
+    visibility_m: ?f64 = None,
+    visibility_more: bool = false,
+    visibility_less: bool = false,
+    cavok: bool = false,
+    weather: Weather[] = [],
+    clouds: Cloud[] = [],
+    vertical_visibility_ft: ?i64 = None,
+    /// wind shear (TAF `WS020/31045KT`): height in feet, direction, speed
+    shear_ft: ?i64 = None,
+    shear_dir: ?i64 = None,
+    shear_kt: ?f64 = None,
+    /// "NSW": no significant weather (a TAF change group's end of weather)
+    no_weather: bool = false,
+    /// groups not understood
+    unparsed: str[] = [],
+}
+
+/// A METAR or SPECI.
+pub struct Metar {
+    raw: str,
+    kind: str = "METAR",
+    station: str = "",
+    day: i64 = 0,
+    hour: i64 = 0,
+    minute: i64 = 0,
+    auto: bool = false,
+    corrected: bool = false,
+    nil: bool = false,
+    wx: Conditions = Conditions {},
+    rvr: Rvr[] = [],
+    recent: Weather[] = [],
+    temp_c: ?f64 = None,
+    dewpoint_c: ?f64 = None,
+    altimeter_hpa: ?f64 = None,
+    altimeter_inhg: ?f64 = None,
+    sea_level_hpa: ?f64 = None,
+    trend: str = "",
+    remarks: str = "",
+    /// the lowest broken or overcast layer or the vertical visibility (feet), None for none
+    ceiling_ft: ?i64 = None,
+    /// "VFR", "MVFR", "IFR", "LIFR" ("" when neither visibility nor clouds are reported)
+    flight_category: str = "",
+}
+
+const DESCRIPTORS: str[] = ["MI", "PR", "BC", "DR", "BL", "SH", "TS", "FZ"]
+const PHENOMENA: str[] = ["DZ", "RA", "SN", "SG", "IC", "PL", "GR", "GS", "UP", "BR", "FG", "FU", "VA", "DU", "SA", "HZ", "PY", "PO", "SQ", "FC", "SS", "DS"]
+
+fn int_of(s: str) -> i64 = s.parse_int().unwrap_or(0)
+
+fn kt(v: f64, unit: str) -> f64 {
+    if unit == "MPS" { return v * 3600.0 / 1852.0 }
+    if unit == "KMH" { return v / 1.852 }
+    return v
+}
+
+/// A weather group (`-SHRA`, `+TSRAGR`, `VCFG`, `FZFG`, `TS`), or None.
+pub fn weather_group(tok: str) -> ?Weather {
+    var s = tok
+    var w = Weather { text: tok }
+    if s.starts_with("-") || s.starts_with("+") {
+        w.intensity = s[0..1]
+        s = s[1..s.len()]
+    } else if s.starts_with("VC") {
+        w.intensity = "VC"
+        s = s[2..s.len()]
+    }
+    if s.len() >= 2 && DESCRIPTORS.contains(s[0..2]) {
+        w.descriptor = s[0..2]
+        s = s[2..s.len()]
+    }
+    if s.len() % 2 != 0 { return None }
+    var i = 0
+    while i < s.len() {
+        let p = s[i..(i + 2)]
+        if !PHENOMENA.contains(p) { return None }
+        w.phenomena.push(p)
+        i += 2
+    }
+    if w.phenomena.len() == 0 && w.descriptor == "" { return None }
+    // (a lone descriptor is only weather for TS: "SH" or "BC" alone is not a group)
+    if w.phenomena.len() == 0 && w.descriptor != "TS" { return None }
+    return Some(w)
+}
+
+/// Reads the shared elements from `toks` starting at `i`, as far as they go; gives the index
+/// of the first token it did not take. `stop` tokens end the reading.
+pub fn read_conditions(toks: str[], start: i64, c: mut Conditions, stop: str[] = []) -> i64 {
+    var i = start
+    while i < toks.len() {
+        let t = toks[i]
+        if stop.contains(t) || t.starts_with("FM") && t.len() == 8 && t[2..8].chars().all(|ch| ch >= "0" && ch <= "9") || (t.starts_with("PROB") && t.len() == 6) { break }
+        if let Some(m) = re.fullmatch(r"(VRB|\d{3})(\d{2,3})(?:G(\d{2,3}))?(KT|MPS|KMH)", t) {
+            let unit = m.group(4)
+            if m.group(1) == "VRB" { c.wind_variable = true } else { c.wind_dir = Some(int_of(m.group(1))) }
+            c.wind_speed_kt = Some(kt(int_of(m.group(2)) as f64, unit))
+            if let Some(g) = m.group(3) { c.wind_gust_kt = Some(kt(int_of(g) as f64, unit)) }
+        } else if re.fullmatch(r"/////(KT|MPS)|/////G//KT", t) != None {
+            // wind not measured
+        } else if let Some(m) = re.fullmatch(r"(\d{3})V(\d{3})", t) {
+            c.wind_from = Some(int_of(m.group(1)))
+            c.wind_to = Some(int_of(m.group(2)))
+        } else if t == "CAVOK" {
+            c.cavok = true
+            c.visibility_m = Some(10000.0)
+            c.visibility_sm = Some(10000.0 / 1609.344)
+            c.visibility_more = true
+        } else if let Some(m) = re.fullmatch(r"([MP])?(\d{1,2})?(?:(\d)/(\d{1,2}))?SM", t) {
+            if m.group(2) == None && m.group(3) == None { c.unparsed.push(t); i += 1; continue }
+            var v = 0.0
+            if let Some(w) = m.group(2) { v = int_of(w) as f64 }
+            if let Some(n) = m.group(3) { v += (int_of(n) as f64) / (int_of(m.group(4)) as f64) }
+            // "1 1/2SM": a whole number in the token before
+            if m.group(2) == None && i > start && c.visibility_sm != None && c.visibility_m == None && re.fullmatch(r"\d", toks[i - 1]) != None {
+                v += c.visibility_sm.unwrap()
+            }
+            c.visibility_sm = Some(v)
+            c.visibility_more = m.group(1) == "P"
+            c.visibility_less = m.group(1) == "M"
+        } else if re.fullmatch(r"\d", t) != None && i + 1 < toks.len() && re.fullmatch(r"\d/\d{1,2}SM", toks[i + 1]) != None {
+            c.visibility_sm = Some(int_of(t) as f64)
+        } else if let Some(m) = re.fullmatch(r"(\d{4})(NDV|[NSEW]{1,2})?", t) {
+            if c.visibility_m == None && c.visibility_sm == None {
+                let v = int_of(m.group(1)) as f64
+                c.visibility_m = Some(if v == 9999.0 { 10000.0 } else { v })
+                c.visibility_sm = Some(c.visibility_m.unwrap() / 1609.344)
+                c.visibility_more = v == 9999.0
+            }
+            // (a second group is the lowest visibility in one direction)
+        } else if let Some(m) = re.fullmatch(r"(FEW|SCT|BKN|OVC)(\d{3}|///)(CB|TCU|///)?", t) {
+            let base = if m.group(2) == "///" { None } else { Some(int_of(m.group(2)) * 100) }
+            let k = m.group(3).unwrap_or("")
+            c.clouds.push(Cloud { cover: m.group(1), base_ft: base, kind: if k == "///" { "" } else { k } })
+        } else if let Some(m) = re.fullmatch(r"VV(\d{3}|///)", t) {
+            c.vertical_visibility_ft = if m.group(1) == "///" { Some(0) } else { Some(int_of(m.group(1)) * 100) }
+        } else if ["SKC", "CLR", "NSC", "NCD"].contains(t) {
+            c.clouds.push(Cloud { cover: t })
+        } else if t == "NSW" {
+            c.no_weather = true
+        } else if let Some(m) = re.fullmatch(r"WS(\d{3})/(\d{3})(\d{2,3})KT", t) {
+            c.shear_ft = Some(int_of(m.group(1)) * 100)
+            c.shear_dir = Some(int_of(m.group(2)))
+            c.shear_kt = Some(int_of(m.group(3)) as f64)
+        } else if let Some(w) = weather_group(t) {
+            c.weather.push(w)
+        } else if re.fullmatch(r"/+", t) != None {
+            // (a group not reported by an automatic station)
+        } else {
+            return i
+        }
+        i += 1
+    }
+    return i
+}
+
+/// The ceiling (feet): the lowest broken or overcast layer, or the vertical visibility.
+pub fn ceiling(c: Conditions) -> ?i64 {
+    var best: ?i64 = c.vertical_visibility_ft
+    for l in c.clouds {
+        if (l.cover == "BKN" || l.cover == "OVC") && l.base_ft != None {
+            let b = l.base_ft.unwrap()
+            if best == None || b < best.unwrap() { best = Some(b) }
+        }
+    }
+    return best
+}
+
+/// The flight category from a ceiling (feet) and a visibility (statute miles), the FAA's
+/// limits as aviationweather.gov uses them: LIFR below 500 ft or 1 SM, IFR below 1,000 ft or
+/// 3 SM, MVFR up to 3,000 ft or 5 SM, VFR above. "" when both are unknown.
+pub fn category(ceiling_ft: ?i64, visibility_sm: ?f64) -> str {
+    if ceiling_ft == None && visibility_sm == None { return "" }
+    let c = ceiling_ft.unwrap_or(100000)
+    let v = visibility_sm.unwrap_or(100.0)
+    if c < 500 || v < 1.0 { return "LIFR" }
+    if c < 1000 || v < 3.0 { return "IFR" }
+    if c <= 3000 || v <= 5.0 { return "MVFR" }
+    return "VFR"
+}
+
+/// The flight category of a set of conditions (CAVOK and SKC/CLR count as clear).
+pub fn conditions_category(c: Conditions) -> str {
+    let ceil = ceiling(c)
+    if ceil == None && c.visibility_sm == None && c.clouds.len() == 0 && !c.cavok { return "" }
+    return category(ceil, c.visibility_sm)
+}
+
+fn temp_of(s: str) -> f64 = if s.starts_with("M") { -(int_of(s[1..s.len()]) as f64) } else { int_of(s) as f64 }
+
+/// A METAR or SPECI from its text (a leading "METAR"/"SPECI" is optional; line breaks and
+/// a final "=" are allowed).
+pub fn parse(text: str) -> Result<Metar, str> {
+    let clean = text.replace("\n", " ").replace("\r", " ").trim().trim_end_matches("=").trim()
+    let toks = clean.split(" ").filter(|t| t != "")
+    var m = Metar { raw: clean }
+    var i = 0
+    if i < toks.len() && (toks[i] == "METAR" || toks[i] == "SPECI") {
+        m.kind = toks[i]
+        i += 1
+    }
+    if i < toks.len() && toks[i] == "COR" {
+        m.corrected = true
+        i += 1
+    }
+    if i >= toks.len() || re.fullmatch(r"[A-Z][A-Z0-9]{3}", toks[i]) == None { return Err("METAR: no station identifier in {clean}") }
+    m.station = toks[i]
+    i += 1
+    if i < toks.len() {
+        if let Some(t) = re.fullmatch(r"(\d{2})(\d{2})(\d{2})Z", toks[i]) {
+            m.day = int_of(t.group(1))
+            m.hour = int_of(t.group(2))
+            m.minute = int_of(t.group(3))
+            i += 1
+        }
+    }
+    while i < toks.len() && ["AUTO", "COR", "NIL", "CCA", "CCB", "RTD"].contains(toks[i]) {
+        if toks[i] == "AUTO" { m.auto = true }
+        if toks[i] == "NIL" { m.nil = true }
+        if toks[i].starts_with("C") { m.corrected = true }
+        i += 1
+    }
+    var wx = Conditions {}
+    loop {
+        i = read_conditions(toks, i, wx, stop: ["RMK", "NOSIG", "BECMG", "TEMPO"])
+        if i >= toks.len() { break }
+        let t = toks[i]
+        if t == "RMK" {
+            m.remarks = toks[(i + 1)..toks.len()].join(" ")
+            break
+        }
+        if t == "NOSIG" || t == "BECMG" || t == "TEMPO" {
+            var j = i
+            while j < toks.len() && toks[j] != "RMK" { j += 1 }
+            m.trend = toks[i..j].join(" ")
+            i = j
+            continue
+        }
+        if let Some(r) = re.fullmatch(r"R(\d{2}[LCR]?)/([MP])?(\d{4})(?:V([MP])?(\d{4}))?(FT)?/?([UDN])?", t) {
+            m.rvr.push(Rvr { runway: r.group(1), prefix: r.group(2).unwrap_or(""), value: int_of(r.group(3)), high: if r.group(5) == None { None } else { Some(int_of(r.group(5))) }, unit: if r.group(6) == None { "M" } else { "FT" }, tendency: r.group(7).unwrap_or("") })
+        } else if let Some(r) = re.fullmatch(r"(M?\d{2})/(M?\d{2})?", t) {
+            m.temp_c = Some(temp_of(r.group(1)))
+            if let Some(d) = r.group(2) { m.dewpoint_c = Some(temp_of(d)) }
+        } else if let Some(r) = re.fullmatch(r"A(\d{4})", t) {
+            m.altimeter_inhg = Some((int_of(r.group(1)) as f64) / 100.0)
+            m.altimeter_hpa = Some((int_of(r.group(1)) as f64) / 100.0 * 33.8639)
+        } else if let Some(r) = re.fullmatch(r"Q(\d{4})", t) {
+            m.altimeter_hpa = Some(int_of(r.group(1)) as f64)
+            m.altimeter_inhg = Some((int_of(r.group(1)) as f64) / 33.8639)
+        } else if t.starts_with("RE") && t.len() > 2 && weather_group(t[2..t.len()]) != None {
+            m.recent.push(weather_group(t[2..t.len()]).unwrap())
+        } else if t.starts_with("WS") || t == "ALL" || t == "RWY" || re.fullmatch(r"R\d{2}[LCR]?", t) != None {
+            // wind shear on runways ("WS R27", "WS ALL RWY"): kept as text
+            wx.unparsed.push(t)
+        } else {
+            wx.unparsed.push(t)
+        }
+        i += 1
+    }
+    // the remarks' exact temperatures (T01720083: 17.2 and 8.3) and sea level pressure
+    if let Some(r) = re.search(r"(?:^| )T([01])(\d{3})(?:([01])(\d{3}))?(?: |$)", m.remarks) {
+        let t = (int_of(r.group(2)) as f64) / 10.0
+        m.temp_c = Some(if r.group(1) == "1" { -t } else { t })
+        if let Some(d) = r.group(4) {
+            let dv = (int_of(d) as f64) / 10.0
+            m.dewpoint_c = Some(if r.group(3) == "1" { -dv } else { dv })
+        }
+    }
+    if let Some(r) = re.search(r"(?:^| )SLP(\d{3})(?: |$)", m.remarks) {
+        let v = (int_of(r.group(1)) as f64) / 10.0
+        m.sea_level_hpa = Some(if v < 50.0 { 1000.0 + v } else { 900.0 + v })
+    }
+    m.ceiling_ft = ceiling(wx)
+    m.flight_category = conditions_category(wx)
+    m.wx = wx
+    return Ok(m)
+}

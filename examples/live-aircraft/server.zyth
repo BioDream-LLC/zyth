@@ -1,0 +1,100 @@
+// Replays a feed in OpenSky's shape (make_feed.zyth) to every page: each snapshot becomes one
+// zyth.net.pack delta, encoded once and published to every subscriber of /live; a page that
+// joins gets the last keyframe first, and a keyframe goes out every ZT_KEY snapshots. Serves the
+// page built by `zyth build page.zyth --target web -o dist` from ZT_DIST (when it is there).
+// ZT_FEED (feed.jsonl), ZT_PORT (8090; 0: any), ZT_EVERY (seconds between snapshots, 10),
+// ZT_ONCE=1: wait for the first page, replay once, send "end", stop.
+use zyth.fs
+use zyth.net
+use zyth.net.{server}
+use zyth.net.pack
+use zyth.process
+use zyth.time
+
+fn hex(s: str) -> int {
+    var n = 0
+    for c in s.chars() {
+        n = n * 16 + "0123456789abcdef".find(c.lower()) ?? 0
+    }
+    n
+}
+
+fn num(v: any) -> float {
+    match v {
+        None => 0.0 / 0.0,
+        x => x as f64,
+    }
+}
+
+// one OpenSky answer as zyth.net.pack columns (feet, knots, feet a minute)
+fn columns(snap: any) -> any {
+    var ids = []
+    var lat = []
+    var lon = []
+    var alt = []
+    var hdg = []
+    var spd = []
+    var vr = []
+    var flags = []
+    var age = []
+    for s in snap["states"] {
+        if s[5] == None || s[6] == None {
+            continue
+        }
+        ids.push(hex(s[0]))
+        lon.push(num(s[5]))
+        lat.push(num(s[6]))
+        alt.push(num(s[7]) * 3.28084)
+        flags.push(if s[8] { 1 } else { 0 })
+        spd.push(num(s[9]) * 1.943844)
+        hdg.push(num(s[10]))
+        vr.push(num(s[11]) * 196.8504)
+        age.push((snap["time"] - (s[3] ?? snap["time"])) as f64)
+    }
+    (ids, {lat: lat, lon: lon, alt: alt, heading: hdg, speed: spd, vrate: vr, flags: flags, age: age})
+}
+
+fn main() {
+    let feed = fs.read(process.env("ZT_FEED") ?? "feed.jsonl")?.lines().filter(|l| l.len() > 0).map(|l| json.parse(l).unwrap())
+    let every = (process.env("ZT_EVERY") ?? "10").parse_float()?
+    let key_every = (process.env("ZT_KEY") ?? "6").parse_int()?
+    let once = (process.env("ZT_ONCE") ?? "") == "1"
+    let e = pack.encoder(pack.aircraft(), compress: true)
+    let dist = process.env("ZT_DIST") ?? "dist"
+    let srv = server(port: (process.env("ZT_PORT") ?? "8090").parse_int()?, background: true) { app ->
+        app.ws("/live", max_buffer: 4 << 20, slow: "drop_oldest") { ws ->
+            ws.subscribe("planes")
+            if e.seq > 0 {
+                ws.send(e.keyframe())
+            }
+            while let Some(_) = ws.recv() {}
+        }
+        // the page, once it is built
+        if fs.exists(dist) {
+            app.files(dist)
+        }
+    }
+    print("port", srv.port)
+    if once {
+        while srv.subscribers("planes") == 0 {
+            time.sleep(0.05)
+        }
+    }
+    var i = 0
+    while true {
+        let (ids, cols) = columns(feed[i % feed.len()])
+        let m = e.update(ids, cols)
+        srv.publish("planes", m)
+        if (i + 1) % key_every == 0 {
+            srv.publish("planes", e.keyframe())
+        }
+        i += 1
+        if once && i == feed.len() {
+            srv.publish("planes", "end")
+            time.sleep(0.5)
+            break
+        }
+        time.sleep(every)
+    }
+    srv.stop()
+}

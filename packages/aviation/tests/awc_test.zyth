@@ -1,0 +1,42 @@
+// aviation.awc (item 212) against invented answers shaped like aviationweather.gov's and the
+// FAA's (net.fake; the live run is tests/app/geodata/awc_live.zyth).
+use zyth.net
+use aviation.awc.{metars, tafs, sigmets, gairmets, tfrs, international_sigmets}
+
+@test
+fn metars_and_tafs_come_with_their_records() {
+    let fake = net.fake([
+        { host: "aviationweather.gov", path: "/api/data/metar", json: [
+            { icaoId: "KXYZ", rawOb: "METAR KXYZ 220551Z 32012G18KT 10SM FEW250 05/M08 A3011", fltCat: "VFR" },
+            { icaoId: "KABC", rawOb: "METAR KABC 220551Z 00000KT 1/2SM FG VV002 02/02 A3011", fltCat: "LIFR" },
+            { icaoId: "BAD", rawOb: "" },
+        ] },
+        { host: "aviationweather.gov", path: "/api/data/taf", json: [{ icaoId: "KXYZ", rawTAF: "TAF KXYZ 220527Z 2206/2312 31013G19KT P6SM SCT250 FM220900 32009KT 4SM BR BKN020", fcsts: [{}, {}] }] },
+    ])
+    let ms = metars(ids: ["KXYZ", "KABC"], agent: "invented-test/1.0").unwrap()
+    assert(ms.len() == 2 && ms[0].0.flight_category == ms[0].1["fltCat"] && ms[1].0.flight_category == "LIFR")
+    let call = fake.calls()[0]
+    assert(call["query"].contains("ids=KXYZ%2CKABC") && call["query"].contains("format=json"), "{call["query"]}")
+    assert(call["headers"]["user-agent"] == "invented-test/1.0")
+    let ts = tafs(bbox: [30.0, -100.0, 40.0, -90.0]).unwrap()
+    assert(ts.len() == 1 && ts[0].0.periods.len() == ts[0].1["fcsts"].len() && ts[0].0.periods[1].category == "MVFR")
+    assert(fake.calls()[1]["query"].contains("bbox=30.0,-100.0,40.0,-90.0") && fake.calls()[1]["headers"]["user-agent"] == "zyth-aviation/0.1")
+}
+
+@test
+fn hazard_shapes() {
+    let poly = { type: "Polygon", coordinates: [[[-118.2, 36.1], [-115.3, 32.7], [-117.0, 33.0], [-118.2, 36.1]]] }
+    let fake = net.fake([
+        { host: "aviationweather.gov", path: "/api/data/airsigmet", json: { type: "FeatureCollection", features: [{ type: "Feature", properties: { airSigmetType: "SIGMET", hazard: "TURB", severity: 5, altitudeHi2: 12000 }, geometry: poly }] } },
+        { host: "aviationweather.gov", path: "/api/data/gairmet", json: { type: "FeatureCollection", features: [{ type: "Feature", properties: { product: "SIERRA", hazard: "IFR" }, geometry: poly }, { type: "Feature", properties: { product: "ZULU", hazard: "FZLVL" }, geometry: { type: "LineString", coordinates: [[-100.0, 40.0], [-90.0, 41.0]] } }] } },
+        { host: "tfr.faa.gov", path: "/geoserver/TFR/ows", json: { type: "FeatureCollection", features: [{ type: "Feature", id: "V_TFR_LOC.1", properties: { NOTAM_KEY: "6/0001-1-FDC-F", LEGAL: "SECURITY" }, geometry: poly }] } },
+        { host: "aviationweather.gov", path: "/api/data/isigmet", status: 204, body: "" },
+    ])
+    let s = sigmets().unwrap()
+    assert(s.len() == 1 && s[0].properties["hazard"] == "TURB" && s[0].polygons[0][0].len() == 4)
+    let g = gairmets(product: "sierra").unwrap()
+    assert(g.len() == 2 && g[1].lines.len() == 1 && fake.calls()[1]["query"].contains("type=sierra"))
+    let t = tfrs().unwrap()
+    assert(t.len() == 1 && t[0].properties["LEGAL"] == "SECURITY" && t[0].id == "V_TFR_LOC.1")
+    assert(international_sigmets().unwrap().len() == 0)
+}

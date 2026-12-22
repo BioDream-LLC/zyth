@@ -1,0 +1,217 @@
+// nexrad (STATUS item 200, Hyper Radar HR2) against MetPy 1.7.1's Level II reader, field by
+// field, on real NOAA files (tests/data, made by make_fixtures.py; the numbers by
+// make_reference.py into reference.json): a part of a KATX and a KLGX volume in rain (message
+// 31, 8- and 16-bit moments), a whole KTLX clear-air volume (12 sweeps, split cuts), a whole
+// 1999 KTLX volume in the old format (ARCHIVE2, message 1), and the first four real-time chunks
+// of a KATX volume pushed one at a time. With ZYTH_TEST_NOAA=1 also three whole volumes fetched
+// anonymously from unidata-nexrad-level2 (reference_full.json) and the newest real-time volume
+// of the chunks bucket.
+
+use zyth.fs
+use zyth.process
+use nexrad.{read, parse, realtime, records, chunk_kind, chunk_number, Volume, Sweep}
+use nexrad.live.{fetch_volume, fetch_chunks, newest_chunk_volume}
+
+pub fn close(a: f64, b: f64, tol: f64) -> bool = abs(a - b) <= tol * max(abs(b), 1.0)
+
+pub fn num(x: any) -> f64 = if type_of(x) == "int" { (x as i64) as f64 } else { x as f64 }
+
+fn reference(name: str) -> any {
+    let all = json.parse(fs.read("tests/reference.json").unwrap()).unwrap()
+    return all[name]
+}
+
+/// Every number MetPy gives for a sweep, against ours.
+pub fn check_sweep(file: str, s: Sweep, r: any) {
+    let w = "{file} sweep {r["index"]}"
+    assert(s.radials == r["radials"], "{w}: {s.radials} radials, MetPy {r["radials"]}")
+    assert(s.number == r["el_num"], "{w}: elevation number {s.number}, MetPy {r["el_num"]}")
+    assert(s.message == r["message"], "{w}: message {s.message}, MetPy {r["message"]}")
+    assert(close(s.azimuths.sum().item(), num(r["az_sum"]), 1e-12), "{w}: azimuths sum to {s.azimuths.sum().item()}, MetPy {r["az_sum"]}")
+    assert(s.azimuths[0].item() == num(r["az_first"]) && s.azimuths[s.radials - 1].item() == num(r["az_last"]), "{w}: first/last azimuth")
+    assert(close(s.elevations.sum().item(), num(r["el_sum"]), 1e-12) && s.elevations[0].item() == num(r["el_first"]), "{w}: elevations")
+    assert(s.times[0].item() % 86400000 == r["time_first"] && s.times[s.radials - 1].item() % 86400000 == r["time_last"], "{w}: radial times")
+    if r.contains_key("nyquist") {
+        assert(close(s.nyquist, num(r["nyquist"]), 1e-12) && close(s.unambiguous_range / 1000.0, num(r["unamb_range"]), 1e-12), "{w}: Nyquist {s.nyquist} / {r["nyquist"]}, range {s.unambiguous_range}")
+    }
+    var names: str[] = []
+    for k in r["moments"].keys() { names.push(k) }
+    assert(s.names() == names.sorted(), "{w}: moments {s.names()}, MetPy {names.sorted()}")
+    for n in names {
+        let m = s.moment(n).unwrap()
+        let q = r["moments"][n]
+        let mw = "{w} {n}"
+        assert(m.gates == q["gates"] && m.radials == q["radials"], "{mw}: {m.gates} gates on {m.radials} radials, MetPy {q["gates"]} on {q["radials"]}")
+        assert(close(m.first / 1000.0, num(q["first"]), 1e-12) && close(m.spacing / 1000.0, num(q["spacing"]), 1e-12), "{mw}: first gate {m.first} m, spacing {m.spacing} m, MetPy {q["first"]} km, {q["spacing"]} km")
+        assert(m.scale == num(q["scale"]) && m.offset == num(q["offset"]), "{mw}: scale {m.scale} offset {m.offset}, MetPy {q["scale"]} {q["offset"]}")
+        if q.contains_key("word") { assert(m.word == q["word"], "{mw}: {m.word} bits, MetPy {q["word"]}") }
+        let d = m.data()
+        let ok = d == d
+        let count = ok.to(i64).sum().item()
+        assert(count == q["count"], "{mw}: {count} values, MetPy {q["count"]}")
+        let z = d.where(ok, 0.0)
+        assert(close(z.sum().item(), num(q["sum"]), 1e-12), "{mw}: sum {z.sum().item()}, MetPy {q["sum"]}")
+        assert(close((z * z).sum().item(), num(q["sum2"]), 1e-12), "{mw}: sum of squares {(z * z).sum().item()}, MetPy {q["sum2"]}")
+        if count > 0 {
+            let big = 1.0e300
+            assert(d.where(ok, big).min().item() == num(q["lo"]) && d.where(ok, -big).max().item() == num(q["hi"]), "{mw}: values from {d.where(ok, big).min().item()} to {d.where(ok, -big).max().item()}, MetPy {q["lo"]} to {q["hi"]}")
+        }
+        let every: i64 = q["every"]
+        let flat = d.reshape(d.numel())
+        let vals: any[] = q["values"]
+        for k in 0..vals.len() {
+            let ours = flat[k * every].item()
+            let theirs = vals[k]
+            if theirs == None {
+                assert(ours != ours, "{mw}: value {k * every} is {ours}, MetPy has none")
+            } else {
+                assert(ours == num(theirs), "{mw}: value {k * every} is {ours}, MetPy {theirs}")
+            }
+        }
+    }
+}
+
+pub fn check_volume(file: str, v: Volume, r: any) {
+    assert(v.version == r["version"], "{file}: version {v.version}, MetPy {r["version"]}")
+    assert(v.volume == r["volume"], "{file}: volume number {v.volume}, MetPy {r["volume"]}")
+    let site: str = r["site"]
+    assert(v.site == site.trim() || site.trim() == "", "{file}: site {v.site}, MetPy {site}")
+    let t = ((r["date"] as i64) - 1) as f64 * 86400.0 + num(r["time_ms"]) / 1000.0
+    assert(v.time == t, "{file}: time {v.time}, MetPy {t}")
+    assert(v.sweeps.len() == r["sweeps"].len(), "{file}: {v.sweeps.len()} sweeps, MetPy {r["sweeps"].len()}")
+    if r.contains_key("vcp") {
+        let q = r["vcp"]
+        let p = v.vcp.unwrap()
+        assert(p.number == q["number"] && p.pattern_type == q["pattern_type"] && p.cuts.len() == q["cuts"] && p.version == q["version"], "{file}: VCP {p.number} of {p.cuts.len()} cuts, MetPy {q["number"]} of {q["cuts"]}")
+        let waves = ["None", "Contiguous Surveillance", "Contig. Doppler with Ambiguity Res.", "Contig. Doppler without Ambiguity Res.", "Batch", "Staggered Pulse Pair"]
+        for k in 0..p.cuts.len() {
+            let c = p.cuts[k]
+            assert(c.elevation == num(q["elevations"][k]) && c.az_rate == num(q["az_rates"][k]) && c.thresholds[0] == num(q["ref_thresh"][k]), "{file}: VCP cut {k}: {c.elevation} at {c.az_rate}/s, MetPy {q["elevations"][k]} at {q["az_rates"][k]}")
+            assert(waves[c.waveform] == q["waveforms"][k] && c.surv_prf == q["surv_prf"][k] && c.surv_pulses == q["pulse_counts"][k], "{file}: VCP cut {k}: waveform {c.waveform_name()}, PRF {c.surv_prf}, MetPy {q["waveforms"][k]} {q["surv_prf"][k]}")
+        }
+    } else {
+        assert(v.vcp == None, "{file}: a VCP MetPy did not find")
+    }
+    if r.contains_key("status") {
+        let q = r["status"]
+        let s = v.status.unwrap()
+        assert(s.vcp == q["vcp"] && s.build == q["build"] && s.avg_tx_power == q["avg_tx_pwr"] && close(s.ref_calibration, num(q["ref_calib_cor"]), 1e-12), "{file}: status VCP {s.vcp} build {s.build} power {s.avg_tx_power} calibration {s.ref_calibration}, MetPy {q}")
+    }
+    let first = r["sweeps"][0]
+    if first.contains_key("lat") {
+        assert(v.lat == num(first["lat"]) && v.lon == num(first["lon"]) && v.height == num(first["site_amsl"]) && v.feedhorn == num(first["feedhorn"]) && v.vcp_number == first["vcp"], "{file}: site {v.lat}, {v.lon}, {v.height} m + {v.feedhorn} m, VCP {v.vcp_number}")
+    }
+    for k in 0..v.sweeps.len() {
+        check_sweep(file, v.sweeps[k], r["sweeps"][k])
+    }
+}
+
+@test
+fn message_31_volumes_match_metpy() {
+    for f in ["katx_part.ar2v", "klgx_part.ar2v", "ktlx_2025.ar2v"] {
+        check_volume(f, read("tests/data/{f}").unwrap(), reference(f))
+    }
+    let v = read("tests/data/ktlx_2025.ar2v").unwrap()
+    // split cuts: the 0.5 and 0.9 degree cuts twice (surveillance, then Doppler); sweeps_of
+    // keeps the first of each angle that has the moment
+    assert(v.sweeps_of("REF").len() == 9 && v.sweeps_of("VEL").len() == 9, "split cuts: {v.sweeps_of("REF").len()} REF and {v.sweeps_of("VEL").len()} VEL sweeps")
+    assert(v.sweeps_of("REF")[0].index == 0 && v.sweeps_of("VEL")[0].index == 1, "the first REF sweep is the surveillance cut, the first VEL one the Doppler cut")
+    assert(v.messages["31"] == 6480 && v.messages["5"] == 1 && v.messages["2"] == 4, "message counts {v.messages}")
+    let m = v.sweeps[1].moment("VEL").unwrap()
+    assert(m.folded().to(i64).sum().item() > 0 && m.ranges()[0].item() == 2125.0, "range folding is marked, ranges start at 2125 m")
+}
+
+@test
+fn message_1_volume_of_1999_matches_metpy() {
+    let v = read("tests/data/ktlx_1999.gz").unwrap()
+    check_volume("ktlx_1999.gz", v, reference("ktlx_1999.gz"))
+    assert(v.messages["1"] == 2569 && v.version == "ARCHIVE2.", "{v.messages}")
+    let s = v.sweeps[1]
+    let vel = s.moment("VEL").unwrap()
+    assert(vel.spacing == 250.0 && vel.first == -375.0 && vel.scale == 2.0 && vel.offset == 129.0, "message 1 velocity: {vel.spacing} m gates from {vel.first} m, scale {vel.scale}")
+}
+
+@test
+fn realtime_chunks_arrive_one_at_a_time() {
+    let names = ["katx_chunk_001_S", "katx_chunk_002_I", "katx_chunk_003_I", "katx_chunk_004_I"]
+    var rt = realtime()
+    var seen: i64[] = []
+    var all: i64[] = []
+    for n in names {
+        let b = fs.read_bytes("tests/data/{n}").unwrap()
+        all = all + b
+        seen.push(rt.push(tensor.from(b).to(u8)).unwrap())
+        let v = rt.volume()
+        assert(v.radials() == rt.radials, "{n}: the volume so far has {v.radials()} radials, {rt.radials} arrived")
+    }
+    assert(seen == [0, 120, 120, 120], "radials per chunk {seen}")
+    assert(!rt.done, "four chunks are not the whole volume")
+    let v = rt.volume()
+    check_volume("katx_chunks_4", v, reference("katx_chunks_4"))
+    // the chunks joined into one file read the same
+    let w = parse(all).unwrap()
+    assert(w.radials() == 360 && w.sweeps[0].moment("REF").unwrap().data().where(w.sweeps[0].moment("REF").unwrap().valid(), 0.0).sum().item() == v.sweeps[0].moment("REF").unwrap().data().where(v.sweeps[0].moment("REF").unwrap().valid(), 0.0).sum().item(), "joined chunks read as one file")
+    assert(chunk_kind("KATX/370/20261220-002100-001-S") == "S" && chunk_number("KATX/370/20261220-002100-067-E") == 67, "chunk names")
+    // an intermediate chunk first is refused
+    var r2 = realtime()
+    let e = r2.push(tensor.from(fs.read_bytes("tests/data/katx_chunk_002_I").unwrap()).to(u8))
+    assert(e.is_err(), "an I chunk before the S chunk: {e}")
+}
+
+@test
+fn bad_input_is_an_error() {
+    let not = parse(tensor.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]).to(u8))
+    assert(not.is_err() && "{not}".contains("not a NEXRAD Level II volume"), "{not}")
+    assert(parse(tensor.zeros(10).to(u8)).is_err(), "too short")
+    let b = tensor.from_file("tests/data/katx_part.ar2v", dtype: u8)
+    let cut = parse(b[0..100000])
+    assert(cut.is_err() && "{cut}".contains("LDM record"), "{cut}")
+    let recs = records(b).unwrap()
+    assert(recs.len() == 4 && recs[0].shape[0] == 325888, "records: {recs.len()}, metadata {recs[0].shape[0]} bytes")
+}
+
+/// Whole volumes from NOAA's bucket (about 14 MB each), against reference_full.json.
+@test
+fn whole_volumes_from_noaa_match_metpy() {
+    if (process.env("ZYTH_TEST_NOAA") ?? "") != "1" {
+        print("skipped: set ZYTH_TEST_NOAA=1 to fetch whole volumes from unidata-nexrad-level2")
+        return
+    }
+    let full = json.parse(fs.read("tests/reference_full.json").unwrap()).unwrap()
+    for key in ["2026/12/21/KATX/KATX20261221_001245_V06", "2026/12/21/KLGX/KLGX20261221_000932_V06", "2026/12/20/KATX/KATX20261220_002100_V06"] {
+        let name = key.split("/")[4]
+        let t0 = time.now()
+        let v = fetch_volume(key).unwrap()
+        print("~ {name}: {v.sweeps.len()} sweeps, {v.radials()} radials, fetched and read in {time.now() - t0} s")
+        check_volume(name, v, full[name])
+    }
+}
+
+/// The newest volume of the real-time chunks bucket, chunk by chunk, against the same chunks
+/// joined into one file.
+@test
+fn newest_realtime_volume_from_noaa() {
+    if (process.env("ZYTH_TEST_NOAA") ?? "") != "1" {
+        print("skipped: set ZYTH_TEST_NOAA=1 to follow the real-time chunks bucket")
+        return
+    }
+    let n = newest_chunk_volume("KATX").unwrap()
+    var rt = realtime()
+    var all: i64[] = []
+    var got = 0
+    for c in fetch_chunks("KATX", n).unwrap() {
+        all = all + c.bytes
+        got += rt.push(tensor.from(c.bytes).to(u8)).unwrap()
+    }
+    let v = rt.volume()
+    let w = parse(all).unwrap()
+    assert(got > 0 && v.radials() == w.radials() && v.sweeps.len() == w.sweeps.len(), "volume {n}: {v.radials()} radials chunk by chunk, {w.radials()} joined")
+    for k in 0..v.sweeps.len() {
+        for name in v.sweeps[k].names() {
+            let a = v.sweeps[k].moment(name).unwrap()
+            let b = w.sweeps[k].moment(name).unwrap()
+            assert(a.codes.to(i64).sum().item() == b.codes.to(i64).sum().item(), "sweep {k} {name}")
+        }
+    }
+    print("~ KATX real-time volume {n}: {rt.chunks} chunks, {v.sweeps.len()} sweeps, {v.radials()} radials, done {rt.done}")
+}

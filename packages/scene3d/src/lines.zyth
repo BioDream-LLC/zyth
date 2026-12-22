@@ -414,6 +414,11 @@ pub struct Labels {
     /// [x, y, z, r]: a sphere that hides what is behind it (the Earth); none when r <= 0
     occluder: f64[] = [0.0, 0.0, 0.0, 0.0],
     halo: f64[] = [0.0, 0.0, 0.0, 0.85],
+    /// the text's colour times this (not its alpha, not the halo's). Labels drawn into an HDR
+    /// frame before tone mapping (`post.hdr`'s, before `post.apply`) are tone mapped with the
+    /// scene, and above 1 (and `post.bloom_threshold`) they glow; drawn after it, on the
+    /// picture, they stay as their colour says
+    brightness: f64 = 1.0,
     /// the labels placed by the last `draw`
     placed: Placed[] = [],
 }
@@ -521,7 +526,8 @@ impl Labels {
         return out
     }
 
-    /// Lay the labels out and draw them in `f` (over what was drawn before).
+    /// Lay the labels out and draw them in `f` (over what was drawn before). Into an HDR frame
+    /// with TAA on, give the camera's `steady().view_proj()`: jittered labels would blur.
     pub fn draw(mut self, f: any, view_proj: f64[], eye: f64[] = [0.0, 0.0, 0.0]) {
         let placed = self.layout(view_proj, f.width as f64, f.height as f64, eye: eye)
         for p in placed {
@@ -531,7 +537,9 @@ impl Labels {
             for d in [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [0.0, -1.0], [0.0, 1.0], [-1.0, 0.0], [1.0, 0.0]] {
                 f.text(l.text, x: x + d[0], y: y + d[1], size: l.size, color: self.halo)
             }
-            f.text(l.text, x: x, y: y, size: l.size, color: l.color)
+            let k = self.brightness
+            let c = if k == 1.0 { l.color } else { [l.color[0] * k, l.color[1] * k, l.color[2] * k] + (if l.color.len() > 3 { [l.color[3]] } else { [] }) }
+            f.text(l.text, x: x, y: y, size: l.size, color: c)
         }
     }
 }

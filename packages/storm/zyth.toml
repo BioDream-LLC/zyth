@@ -1,0 +1,9 @@
+[project]
+name = "storm"
+version = "0.1.0"
+description = "Storm cores in 3D radar grids (connected components above a threshold, on the CPU or the GPU), their tracks from scan to scan with splits and merges, and how close flights' routes come to the moving storms (a distance field made on the GPU by jump flooding); needs the geo package beside it"
+
+[dependencies]
+geo = { path = "../geo" }
+# only the tests on real radar scans read volumes with it
+nexrad = { path = "../nexrad" }

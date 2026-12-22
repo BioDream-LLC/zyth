@@ -112,25 +112,37 @@ pub fn cube() -> Mesh {
 
 /// A sphere of radius 0.5, `rings` x `segments` quads.
 pub fn sphere(rings: i64 = 16, segments: i64 = 24) -> Mesh {
+    // (each ring's and each segment's sine and cosine once, and 36 numbers a quad at a time:
+    // the same numbers as a point-by-point build, 4.6 times faster, which is most of the time
+    // before a globe's first frame: STATUS item 204)
     let pi = 3.141592653589793
-    fn at(i: i64, j: i64, rings: i64, segments: i64) -> f64[] {
-        let t = 3.141592653589793 * (i as f64) / (rings as f64)
-        let p = 2.0 * 3.141592653589793 * (j as f64) / (segments as f64)
-        return [sin(t) * cos(p), cos(t), sin(t) * sin(p)]
+    var st: f64[] = []
+    var ct: f64[] = []
+    for i in 0..rings + 1 {
+        let t = pi * (i as f64) / (rings as f64)
+        st.push(sin(t))
+        ct.push(cos(t))
+    }
+    var sp: f64[] = []
+    var cp: f64[] = []
+    for j in 0..segments + 1 {
+        let p = 2.0 * pi * (j as f64) / (segments as f64)
+        sp.push(sin(p))
+        cp.push(cos(p))
     }
     var d: f64[] = []
     for i in 0..rings {
+        let (s0, c0, s1, c1) = (st[i], ct[i], st[i + 1], ct[i + 1])
         for j in 0..segments {
-            let a = at(i, j, rings, segments)
-            let b = at(i + 1, j, rings, segments)
-            let c = at(i + 1, j + 1, rings, segments)
-            let e = at(i, j + 1, rings, segments)
-            for p in [a, b, c, a, c, e] {
-                for x in [p[0] * 0.5, p[1] * 0.5, p[2] * 0.5, p[0], p[1], p[2]] { d.push(x) }
-            }
+            // the quad's corners a (i, j), b (i + 1, j), c (i + 1, j + 1), e (i, j + 1)
+            let (ax, az) = (s0 * cp[j], s0 * sp[j])
+            let (bx, bz) = (s1 * cp[j], s1 * sp[j])
+            let (cx, cz) = (s1 * cp[j + 1], s1 * sp[j + 1])
+            let (ex, ez) = (s0 * cp[j + 1], s0 * sp[j + 1])
+            // triangles a b c and a c e: position (radius 0.5), then normal
+            d.extend([ax * 0.5, c0 * 0.5, az * 0.5, ax, c0, az, bx * 0.5, c1 * 0.5, bz * 0.5, bx, c1, bz, cx * 0.5, c1 * 0.5, cz * 0.5, cx, c1, cz, ax * 0.5, c0 * 0.5, az * 0.5, ax, c0, az, cx * 0.5, c1 * 0.5, cz * 0.5, cx, c1, cz, ex * 0.5, c0 * 0.5, ez * 0.5, ex, c0, ez])
         }
     }
-    let _ = pi
     return Mesh { data: d, count: rings * segments * 6 }
 }
 

@@ -1,0 +1,63 @@
+// grib.remote (item 220): an .idx inventory and range requests, against net.fake serving a
+// local five-message file (tests/data/gfs_north_america_1p00.grib2) the way NOAA's buckets do:
+// 206 with only the bytes asked for. The live run on today's GFS is crates/zyth-cli/tests/geodata.rs
+// `grib_ranges_from_noaa` (ZYTH_TEST_GEODATA=1).
+use zyth.net
+use zyth.fs
+use grib.{read}
+use grib.remote.{parse_idx, ranges, fetch}
+
+const FILE: str = "tests/data/gfs_north_america_1p00.grib2"
+// (offsets of the file's five messages; the names are invented for the test)
+const IDX: str = "1:0:d=2026122200:TMP:850 mb:anl:\n2:4333:d=2026122200:UGRD:850 mb:anl:\n3:7388:d=2026122200:VGRD:850 mb:anl:\n4:10443:d=2026122200:HGT:500 mb:anl:\n4.2:10443:d=2026122200:HGT:500 mb:anl:\n5:14456:d=2026122200:RH:700 mb:anl:\n"
+
+@test
+fn inventory_lines_and_ranges() {
+    let es = parse_idx(IDX).unwrap()
+    assert(es.len() == 6 && es[1].param == "UGRD" && es[1].level == "850 mb" && es[1].offset == 4333 && es[1].end == 7388)
+    // a sub-message shares its message's bytes; the last one runs to the end of the file
+    assert(es[3].n == 4 && es[4].n == 4 && es[3].end == 14456 && es[4].end == 14456 && es[5].end == -1)
+    // neighbours join into one range, in file order
+    assert(ranges(es, ["VGRD:850 mb", "UGRD:850 mb"]).unwrap() == [[4333, 10443]])
+    assert(ranges(es, ["RH:700 mb", "TMP:850 mb"]).unwrap() == [[0, 4333], [14456, -1]])
+    assert(ranges(es, ["HGT:500 mb", "HGT:500 mb", "RH:700 mb"]).unwrap() == [[10443, -1]])
+    assert(ranges(es, ["UGRD:10 m above ground"]).is_err())
+    assert(parse_idx("not an inventory").is_err())
+}
+
+@test
+fn only_the_wanted_bytes_are_fetched() {
+    let whole = fs.read_bytes(FILE)
+    let all = read(FILE).unwrap()
+    let fake = net.fake([
+        { host: "files.example", path: "/gfs.grib2.idx", body: IDX },
+        { host: "files.example", path: "/gfs.grib2", reply: |req| {
+            let r = req["headers"]["range"].replace("bytes=", "").split("-")
+            let a = r[0].parse_int() ?? 0
+            let b = if r[1] == "" { whole.len() - 1 } else { r[1].parse_int() ?? 0 }
+            return { status: 206, body: whole[a:b + 1] }
+        } },
+    ])
+    let ms = fetch("https://files.example/gfs.grib2", ["UGRD:850 mb", "VGRD:850 mb", "RH:700 mb"], agent: "invented-test/1.0").unwrap()
+    assert(ms.len() == 3, "{ms.len()} messages")
+    // the same fields as reading the whole file
+    for (got, want) in [(ms[0], all[1]), (ms[1], all[2]), (ms[2], all[4])] {
+        assert(got.name == want.name && got.level == want.level && got.ni == want.ni && got.nj == want.nj)
+        assert(got.data().tolist() == want.data().tolist())
+    }
+    let c = fake.calls()
+    assert(c.len() == 3, "{c.len()} requests")
+    assert(c[1]["headers"]["range"] == "bytes=4333-10442" && c[2]["headers"]["range"] == "bytes=14456-")
+    assert(c[0]["headers"]["user-agent"] == "invented-test/1.0")
+}
+
+@test
+fn a_server_without_ranges_is_refused() {
+    let fake = net.fake([
+        { host: "files.example", path: "/g.grib2.idx", body: IDX },
+        { host: "files.example", path: "/g.grib2", body: "the whole file" },
+    ])
+    let r = fetch("https://files.example/g.grib2", ["TMP:850 mb"])
+    assert(r.is_err() && r.unwrap_err().contains("HTTP 200"), "{r}")
+    assert(fake.count() == 2)
+}

@@ -1,0 +1,592 @@
+//! PMTiles version 3 archives (Protomaps' one-file tile format: a whole tile pyramid, vector
+//! or raster, in a single static file read with HTTP range requests): the header, the
+//! directories (varints, run lengths, gzip-compressed), leaf directories, tiles found by z/x/y
+//! through their Hilbert tile id, the metadata JSON, and an archive writer. Tiles come from a
+//! local file (only the bytes needed are read), from a URL (`net.get` with a `Range` header),
+//! or from any `read(offset, length)` function (a web page passes its own fetch).
+//!
+//!     use geo.pmtiles.{open}
+//!     var pm = open("https://demo-bucket.protomaps.com/v4.pmtiles")?   // or a path
+//!     let layers = pm.vector(14, 8186, 5448)?        // decoded by geo.mvt
+//!     let png = pm.tile(10, 300, 400)?                // Some(bytes), uncompressed, or None
+//!
+//! Checked against the `pmtiles` Python package 3.8 (archives it wrote, with leaf
+//! directories, and one written here and read there) and against Protomaps' public basemap.
+//! The format: https://github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md
+use zyth.fs
+use zyth.net
+use zyth.gzip
+use geo.mvt.{Layer, decode}
+
+/// The 127-byte header. Offsets and lengths are bytes in the file; `bounds` is
+/// `[west, south, east, north]` in degrees, `center` `[lon, lat]`.
+pub struct Header {
+    root_offset: i64 = 127,
+    root_length: i64 = 0,
+    metadata_offset: i64 = 0,
+    metadata_length: i64 = 0,
+    leaf_offset: i64 = 0,
+    leaf_length: i64 = 0,
+    data_offset: i64 = 0,
+    data_length: i64 = 0,
+    addressed_tiles: i64 = 0,
+    tile_entries: i64 = 0,
+    tile_contents: i64 = 0,
+    clustered: bool = false,
+    /// how directories and metadata are compressed: "none", "gzip", "brotli", "zstd", "unknown"
+    internal_compression: str = "gzip",
+    /// how tiles are compressed (the same names)
+    tile_compression: str = "gzip",
+    /// "mvt", "png", "jpeg", "webp", "avif", "mlt" or "unknown"
+    tile_type: str = "mvt",
+    min_zoom: i64 = 0,
+    max_zoom: i64 = 0,
+    bounds: f64[] = [-180.0, -85.0, 180.0, 85.0],
+    center_zoom: i64 = 0,
+    center: f64[] = [0.0, 0.0],
+}
+
+/// One directory entry: tiles `tile_id` to `tile_id + run_length - 1` all have the bytes at
+/// `offset` (from the start of the tile data) and `length`; a `run_length` of 0 points at a
+/// leaf directory instead (`offset` from the start of the leaf directories).
+pub struct Entry {
+    tile_id: i64,
+    offset: i64,
+    length: i64,
+    run_length: i64,
+}
+
+const COMPRESSIONS: str[] = ["unknown", "none", "gzip", "brotli", "zstd"]
+const TILE_TYPES: str[] = ["unknown", "mvt", "png", "jpeg", "webp", "avif", "mlt"]
+
+/// The magic bytes, "PMTiles" and version 3.
+const MAGIC: i64[] = [0x50, 0x4D, 0x54, 0x69, 0x6C, 0x65, 0x73]
+
+// ------------------------------------------------------------------ Hilbert tile ids
+
+/// A tile's id in a PMTiles archive: the tiles of every lower zoom counted first, then the
+/// tile's place along the Hilbert curve over its zoom.
+pub fn zxy_to_tileid(z: i64, x: i64, y: i64) -> i64 {
+    var acc = ((1 << (z * 2)) - 1) / 3
+    var tx = x
+    var ty = y
+    var a = z - 1
+    while a >= 0 {
+        let s = 1 << a
+        let rx = s & tx
+        let ry = s & ty
+        acc += ((3 * rx) ^ ry) << a
+        let r = rotate(s, tx, ty, rx, ry)
+        tx = r[0]
+        ty = r[1]
+        a -= 1
+    }
+    return acc
+}
+
+fn rotate(n: i64, x: i64, y: i64, rx: i64, ry: i64) -> i64[] {
+    if ry != 0 { return [x, y] }
+    if rx != 0 { return [n - 1 - y, n - 1 - x] }
+    return [y, x]
+}
+
+/// The tile `[z, x, y]` of a tile id.
+pub fn tileid_to_zxy(id: i64) -> i64[] {
+    var z = 0
+    var acc = 0
+    loop {
+        let n = 1 << (2 * z)
+        if acc + n > id { break }
+        acc += n
+        z += 1
+    }
+    var pos = id - acc
+    var x = 0
+    var y = 0
+    var s = 1
+    let n = 1 << z
+    while s < n {
+        let rx = (pos / 2) & s
+        let ry = (pos ^ rx) & s
+        let r = rotate(s, x, y, rx, ry)
+        x = r[0] + rx
+        y = r[1] + ry
+        pos = pos >> 1
+        s = s << 1
+    }
+    return [z, x, y]
+}
+
+// ------------------------------------------------------------------ bytes
+
+fn le(b: i64[], at: i64, n: i64) -> i64 {
+    var v = 0
+    for i in 0..n { v = v | (b[at + i] << (8 * i)) }
+    return v
+}
+
+fn le_i32(b: i64[], at: i64) -> i64 {
+    let v = le(b, at, 4)
+    return if v >= (1 << 31) { v - (1 << 32) } else { v }
+}
+
+fn put_le(out: mut i64[], v: i64, n: i64) {
+    for i in 0..n { out.push((v >> (8 * i)) & 0xff) }
+}
+
+fn put_varint(out: mut i64[], v: i64) {
+    var x = v
+    while x >= 0x80 {
+        out.push((x & 0x7f) | 0x80)
+        x = x >> 7
+    }
+    out.push(x)
+}
+
+fn slice(b: i64[], from: i64, n: i64) -> i64[] = b[from..(from + n)]
+
+fn name_of(names: str[], k: i64) -> str = if k >= 0 && k < names.len() { names[k] } else { "unknown" }
+
+fn code_of(names: str[], name: str) -> Result<i64, str> {
+    for (i, n) in names.enumerate() {
+        if n == name { return Ok(i) }
+    }
+    return Err("PMTiles: unknown name {name}; one of {names}")
+}
+
+/// Bytes uncompressed as `how` says ("none", "gzip"); brotli and zstd are refused.
+pub fn uncompress(b: i64[], how: str) -> Result<i64[], str> {
+    if how == "none" || how == "unknown" { return Ok(b) }
+    if how == "gzip" { return gzip.decompress(b) }
+    return Err("PMTiles: {how} compression is not supported (gzip and none are)")
+}
+
+fn compress(b: i64[], how: str) -> Result<i64[], str> {
+    if how == "none" { return Ok(b) }
+    if how == "gzip" { return Ok(gzip.compress(b, level: 9)) }
+    return Err("PMTiles: cannot write {how} compression (gzip and none)")
+}
+
+// ------------------------------------------------------------------ header and directories
+
+/// The header from the first 127 (or more) bytes of an archive.
+pub fn parse_header(b: i64[]) -> Result<Header, str> {
+    if b.len() < 127 { return Err("PMTiles: the header needs 127 bytes, found {b.len()}") }
+    for i in 0..7 {
+        if b[i] != MAGIC[i] { return Err("not a PMTiles archive (no PMTiles magic bytes)") }
+    }
+    if b[7] != 3 { return Err("PMTiles: version {b[7]} (only version 3 is read)") }
+    let e7 = 10000000.0
+    return Ok(Header {
+        root_offset: le(b, 8, 8),
+        root_length: le(b, 16, 8),
+        metadata_offset: le(b, 24, 8),
+        metadata_length: le(b, 32, 8),
+        leaf_offset: le(b, 40, 8),
+        leaf_length: le(b, 48, 8),
+        data_offset: le(b, 56, 8),
+        data_length: le(b, 64, 8),
+        addressed_tiles: le(b, 72, 8),
+        tile_entries: le(b, 80, 8),
+        tile_contents: le(b, 88, 8),
+        clustered: b[96] == 1,
+        internal_compression: name_of(COMPRESSIONS, b[97]),
+        tile_compression: name_of(COMPRESSIONS, b[98]),
+        tile_type: name_of(TILE_TYPES, b[99]),
+        min_zoom: b[100],
+        max_zoom: b[101],
+        bounds: [(le_i32(b, 102) as f64) / e7, (le_i32(b, 106) as f64) / e7, (le_i32(b, 110) as f64) / e7, (le_i32(b, 114) as f64) / e7],
+        center_zoom: b[118],
+        center: [(le_i32(b, 119) as f64) / e7, (le_i32(b, 123) as f64) / e7],
+    })
+}
+
+/// The 127 bytes of a header.
+pub fn header_bytes(h: Header) -> Result<i64[], str> {
+    var out: i64[] = []
+    for c in MAGIC { out.push(c) }
+    out.push(3)
+    for v in [h.root_offset, h.root_length, h.metadata_offset, h.metadata_length, h.leaf_offset, h.leaf_length, h.data_offset, h.data_length, h.addressed_tiles, h.tile_entries, h.tile_contents] {
+        put_le(out, v, 8)
+    }
+    out.push(if h.clustered { 1 } else { 0 })
+    out.push(code_of(COMPRESSIONS, h.internal_compression)?)
+    out.push(code_of(COMPRESSIONS, h.tile_compression)?)
+    out.push(code_of(TILE_TYPES, h.tile_type)?)
+    out.push(h.min_zoom)
+    out.push(h.max_zoom)
+    let e7 = |d: f64| (d * 10000000.0).round() as i64
+    for d in h.bounds { put_le(out, e7(d) & 0xffffffff, 4) }
+    out.push(h.center_zoom)
+    put_le(out, e7(h.center[0]) & 0xffffffff, 4)
+    put_le(out, e7(h.center[1]) & 0xffffffff, 4)
+    return Ok(out)
+}
+
+/// A directory's entries from its uncompressed bytes.
+pub fn parse_directory(b: i64[]) -> Result<Entry[], str> {
+    var pos = 0
+    let end = b.len()
+    let next = || -> Result<i64, str> {
+        var v = 0
+        var shift = 0
+        loop {
+            if pos >= end { return Err("PMTiles: a directory ends inside a number") }
+            let c = b[pos]
+            pos += 1
+            v = v | ((c & 0x7f) << shift)
+            if c < 0x80 { break }
+            shift += 7
+            if shift > 63 { return Err("PMTiles: a directory number is too long") }
+        }
+        return Ok(v)
+    }
+    let n = next()?
+    if n < 0 || n > end { return Err("PMTiles: a directory says it has {n} entries in {end} bytes") }
+    var ids: i64[] = []
+    var last = 0
+    for _ in 0..n {
+        last += next()?
+        ids.push(last)
+    }
+    var runs: i64[] = []
+    for _ in 0..n { runs.push(next()?) }
+    var lens: i64[] = []
+    for _ in 0..n { lens.push(next()?) }
+    var out: Entry[] = []
+    for i in 0..n {
+        let v = next()?
+        let off = if v == 0 && i > 0 { out[i - 1].offset + out[i - 1].length } else { v - 1 }
+        out.push(Entry { tile_id: ids[i], offset: off, length: lens[i], run_length: runs[i] })
+    }
+    return Ok(out)
+}
+
+/// A directory's uncompressed bytes.
+pub fn directory_bytes(entries: Entry[]) -> i64[] {
+    var out: i64[] = []
+    put_varint(out, entries.len())
+    var last = 0
+    for e in entries {
+        put_varint(out, e.tile_id - last)
+        last = e.tile_id
+    }
+    for e in entries { put_varint(out, e.run_length) }
+    for e in entries { put_varint(out, e.length) }
+    for (i, e) in entries.enumerate() {
+        if i > 0 && e.offset == entries[i - 1].offset + entries[i - 1].length {
+            out.push(0)
+        } else {
+            put_varint(out, e.offset + 1)
+        }
+    }
+    return out
+}
+
+/// The entry for tile id `id` in a directory: the tile's run, a leaf directory that may hold
+/// it, or None.
+pub fn find_entry(entries: Entry[], id: i64) -> ?Entry {
+    var lo = 0
+    var hi = entries.len() - 1
+    while lo <= hi {
+        let k = (lo + hi) >> 1
+        let c = id - entries[k].tile_id
+        if c > 0 {
+            lo = k + 1
+        } else if c < 0 {
+            hi = k - 1
+        } else {
+            return Some(entries[k])
+        }
+    }
+    if hi >= 0 {
+        let e = entries[hi]
+        if e.run_length == 0 { return Some(e) }
+        if id - e.tile_id < e.run_length { return Some(e) }
+    }
+    return None
+}
+
+// ------------------------------------------------------------------ where bytes come from
+
+/// Reads `length` bytes at `offset` of a local file (only those bytes).
+pub fn file_reader(path: str) -> any {
+    return |offset: i64, length: i64| -> Result<i64[], str> {
+        let b = fs.read_bytes(path, offset: offset, length: length)?
+        return Ok(b)
+    }
+}
+
+/// Reads byte ranges of a URL with `Range` requests (`net.get`); `headers` go with each one
+/// (a User-Agent, a key). A server that answers 200 with the whole file is cut to the range.
+pub fn url_reader(url: str, headers: map<str, str> = {}, timeout: f64 = 30.0) -> any {
+    return |offset: i64, length: i64| -> Result<i64[], str> {
+        var h = headers
+        h["Range"] = "bytes={offset}-{offset + length - 1}"
+        let r = net.get(url, headers: h, timeout: timeout)
+        if r.status == 206 { return Ok(r.bytes()) }
+        if r.status == 200 {
+            let all = r.bytes()
+            let n = if offset + length > all.len() { all.len() - offset } else { length }
+            return Ok(slice(all, offset, n.max(0)))
+        }
+        if r.status == 416 { return Ok([]) }
+        return Err("{url}: HTTP {r.status} for bytes {offset}-{offset + length - 1}")
+    }
+}
+
+/// Reads byte ranges of bytes already in memory.
+pub fn bytes_reader(data: i64[]) -> any {
+    return |offset: i64, length: i64| -> Result<i64[], str> {
+        let a = offset.min(data.len())
+        let n = (data.len() - a).min(length)
+        return Ok(slice(data, a, n))
+    }
+}
+
+// ------------------------------------------------------------------ the archive
+
+/// An open archive. Directories read are kept (`max_directories` of them).
+pub struct PMTiles {
+    name: str = "",
+    read: any = None,
+    header: Header = Header {},
+    root: Entry[] = [],
+    dirs: map<i64, Entry[]> = {},
+    max_directories: i64 = 64,
+    /// requests made so far (byte ranges asked of the file or server)
+    requests: i64 = 0,
+}
+
+/// An archive at a path or an `http(s)://` URL. `headers` go with every range request.
+pub fn open(path_or_url: str, headers: map<str, str> = {}) -> Result<PMTiles, str> {
+    let rd = if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") { url_reader(path_or_url, headers: headers) } else { file_reader(path_or_url) }
+    return open_with(rd, name: path_or_url)
+}
+
+/// An archive read through `read(offset, length) -> Result<bytes>`: the first 16 KiB (the
+/// header and, as the format promises, the root directory) in one read.
+pub fn open_with(read: any, name: str = "") -> Result<PMTiles, str> {
+    let first = read(0, 16384)?
+    let h = parse_header(first)?
+    var p = PMTiles { name: name, read: read, header: h, requests: 1 }
+    let raw = if h.root_offset + h.root_length <= first.len() { slice(first, h.root_offset, h.root_length) } else {
+        p.requests += 1
+        read(h.root_offset, h.root_length)?
+    }
+    p.root = parse_directory(uncompress(raw, h.internal_compression)?)?
+    return Ok(p)
+}
+
+impl PMTiles {
+    fn bytes(mut self, offset: i64, length: i64) -> Result<i64[], str> {
+        let rd = self.read
+        self.requests += 1
+        let b = rd(offset, length)?
+        if b.len() != length { return Err("PMTiles {self.name}: asked for {length} bytes at {offset}, got {b.len()}") }
+        return Ok(b)
+    }
+
+    fn leaf(mut self, offset: i64, length: i64) -> Result<Entry[], str> {
+        if let Some(d) = self.dirs.get(offset) { return Ok(d) }
+        let raw = self.bytes(self.header.leaf_offset + offset, length)?
+        let d = parse_directory(uncompress(raw, self.header.internal_compression)?)?
+        if self.dirs.len() >= self.max_directories { self.dirs = {} }
+        self.dirs[offset] = d
+        return Ok(d)
+    }
+
+    /// The entry holding tile z/x/y (`offset` from the start of the tile data), or None.
+    pub fn entry(mut self, z: i64, x: i64, y: i64) -> Result<?Entry, str> {
+        if z < self.header.min_zoom || z > self.header.max_zoom { return Ok(None) }
+        let n = 1 << z
+        if x < 0 || y < 0 || x >= n || y >= n { return Ok(None) }
+        let id = zxy_to_tileid(z, x, y)
+        var dir = self.root
+        for _ in 0..4 {
+            match find_entry(dir, id) {
+                None => return Ok(None),
+                Some(e) => {
+                    if e.run_length > 0 { return Ok(Some(e)) }
+                    dir = self.leaf(e.offset, e.length)?
+                }
+            }
+        }
+        return Err("PMTiles {self.name}: leaf directories nested more than 3 deep")
+    }
+
+    /// Tile z/x/y's bytes as stored (still compressed as `header.tile_compression` says), or
+    /// None when the archive has no such tile.
+    pub fn tile_raw(mut self, z: i64, x: i64, y: i64) -> Result<?i64[], str> {
+        match self.entry(z, x, y)? {
+            None => return Ok(None),
+            Some(e) => return Ok(Some(self.bytes(self.header.data_offset + e.offset, e.length)?)),
+        }
+    }
+
+    /// Tile z/x/y's bytes uncompressed (an MVT, PNG, JPEG ... file), or None.
+    pub fn tile(mut self, z: i64, x: i64, y: i64) -> Result<?i64[], str> {
+        match self.tile_raw(z, x, y)? {
+            None => return Ok(None),
+            Some(b) => return Ok(Some(uncompress(b, self.header.tile_compression)?)),
+        }
+    }
+
+    /// A vector tile's layers (geo.mvt), none where the archive has no tile.
+    pub fn vector(mut self, z: i64, x: i64, y: i64) -> Result<Layer[], str> {
+        if self.header.tile_type != "mvt" { return Err("PMTiles {self.name}: its tiles are {self.header.tile_type}, not vector tiles") }
+        match self.tile(z, x, y)? {
+            None => return Ok([]),
+            Some(b) => return decode(b),
+        }
+    }
+
+    /// The metadata (JSON: `name`, `vector_layers`, `attribution` ...).
+    pub fn metadata(mut self) -> Result<any, str> {
+        if self.header.metadata_length == 0 { return Ok({}) }
+        let raw = self.bytes(self.header.metadata_offset, self.header.metadata_length)?
+        let b = uncompress(raw, self.header.internal_compression)?
+        return json.parse(str.from_utf8(b)?)
+    }
+
+    /// Every tile entry, leaf directories followed (in tile id order). Reads every directory:
+    /// for small archives and tests.
+    pub fn entries(mut self) -> Result<Entry[], str> {
+        var out: Entry[] = []
+        self.collect(self.root, out, 0)?
+        return Ok(out)
+    }
+
+    fn collect(mut self, dir: Entry[], out: mut Entry[], depth: i64) -> Result<(), str> {
+        if depth > 3 { return Err("PMTiles {self.name}: leaf directories nested more than 3 deep") }
+        for e in dir {
+            if e.run_length > 0 {
+                out.push(e)
+            } else {
+                let d = self.leaf(e.offset, e.length)?
+                self.collect(d, out, depth + 1)?
+            }
+        }
+        return Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ writing
+
+/// One tile to write: its place and its uncompressed bytes.
+pub struct TileData {
+    z: i64,
+    x: i64,
+    y: i64,
+    data: i64[],
+}
+
+/// A whole archive's bytes from tiles (any order; identical contents stored once, and runs of
+/// consecutive tile ids with the same contents in one entry). `tile_type` "mvt", "png" ...;
+/// `compression` how tiles are stored ("gzip" or "none"; directories and metadata are gzip);
+/// `bounds` and `center` (degrees) default to the tiles' extent.
+pub fn build(tiles: TileData[], tile_type: str = "mvt", compression: str = "gzip", metadata: any = {}, bounds: f64[] = [], center: f64[] = [], center_zoom: i64 = -1) -> Result<i64[], str> {
+    if tiles.len() == 0 { return Err("PMTiles: an archive needs at least one tile") }
+    var ts: (i64, i64[])[] = []
+    var minz = 99
+    var maxz = 0
+    for t in tiles {
+        ts.push((zxy_to_tileid(t.z, t.x, t.y), t.data))
+        minz = minz.min(t.z)
+        maxz = maxz.max(t.z)
+    }
+    ts.sort_by_key(|p| p.0)
+    // the tile data: each distinct content once
+    var data: i64[] = []
+    var seen: map<str, i64[]> = {}
+    var entries: Entry[] = []
+    var contents = 0
+    for (i, (id, raw)) in ts.enumerate() {
+        if i > 0 && ts[i - 1].0 == id { return Err("PMTiles: tile id {id} given twice") }
+        let stored = compress(raw, compression)?
+        let key = "{gzip.crc32(stored)}/{stored.len()}"
+        var off = -1
+        if let Some(cands) = seen.get(key) {
+            for c in cands {
+                if slice(data, c, stored.len()) == stored { off = c }
+            }
+        }
+        if off < 0 {
+            off = data.len()
+            var l = seen.get(key).unwrap_or([])
+            l.push(off)
+            seen[key] = l
+            for v in stored { data.push(v) }
+            contents += 1
+        }
+        let n = entries.len()
+        if n > 0 && entries[n - 1].offset == off && entries[n - 1].tile_id + entries[n - 1].run_length == id {
+            entries[n - 1].run_length += 1
+        } else {
+            entries.push(Entry { tile_id: id, offset: off, length: stored.len(), run_length: 1 })
+        }
+    }
+    // the root directory, with leaves when it does not fit the first 16 KiB
+    var root = compress(directory_bytes(entries), "gzip")?
+    var leaves: i64[] = []
+    if 127 + root.len() > 16384 {
+        var size = 4096
+        loop {
+            leaves = []
+            var top: Entry[] = []
+            var i = 0
+            while i < entries.len() {
+                let part = entries[i..(i + size).min(entries.len())]
+                let b = compress(directory_bytes(part), "gzip")?
+                top.push(Entry { tile_id: part[0].tile_id, offset: leaves.len(), length: b.len(), run_length: 0 })
+                for v in b { leaves.push(v) }
+                i += size
+            }
+            root = compress(directory_bytes(top), "gzip")?
+            if 127 + root.len() <= 16384 { break }
+            size = size * 2
+        }
+    }
+    let meta = compress(json.stringify(metadata).bytes(), "gzip")?
+    var addressed = 0
+    for e in entries { addressed += e.run_length }
+    var bb = bounds
+    if bb.len() != 4 {
+        var w = 180.0
+        var s = 90.0
+        var e = -180.0
+        var n = -90.0
+        for t in tiles {
+            let k = (1 << t.z) as f64
+            let west = (t.x as f64) / k * 360.0 - 180.0
+            let east = ((t.x + 1) as f64) / k * 360.0 - 180.0
+            let lat = |r: f64| degrees_(atan((exp(PI * (1.0 - 2.0 * r / k)) - exp(-PI * (1.0 - 2.0 * r / k))) / 2.0))
+            w = w.min(west)
+            e = e.max(east)
+            n = n.max(lat(t.y as f64))
+            s = s.min(lat((t.y + 1) as f64))
+        }
+        bb = [w, s, e, n]
+    }
+    let cz = if center_zoom >= 0 { center_zoom } else { minz }
+    let cc = if center.len() == 2 { center } else { [(bb[0] + bb[2]) / 2.0, (bb[1] + bb[3]) / 2.0] }
+    let ro = 127
+    let mo = ro + root.len()
+    let lo = mo + meta.len()
+    let dof = lo + leaves.len()
+    let h = Header {
+        root_offset: ro, root_length: root.len(), metadata_offset: mo, metadata_length: meta.len(),
+        leaf_offset: lo, leaf_length: leaves.len(), data_offset: dof, data_length: data.len(),
+        addressed_tiles: addressed, tile_entries: entries.len(), tile_contents: contents, clustered: true,
+        internal_compression: "gzip", tile_compression: compression, tile_type: tile_type,
+        min_zoom: minz, max_zoom: maxz, bounds: bb, center_zoom: cz, center: cc,
+    }
+    var out = header_bytes(h)?
+    for v in root { out.push(v) }
+    for v in meta { out.push(v) }
+    for v in leaves { out.push(v) }
+    for v in data { out.push(v) }
+    return Ok(out)
+}
+
+fn degrees_(r: f64) -> f64 = r * 180.0 / PI

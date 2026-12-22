@@ -1,0 +1,212 @@
+//! NASA GIBS (Global Imagery Browse Services) satellite imagery as web map tiles: WMTS REST
+//! addresses for the GOES-East and GOES-West ABI layers (GeoColor, clean infrared band 13,
+//! red visible band 2, air mass, dust, fire temperature) and any other GIBS layer, in Web
+//! Mercator (EPSG:3857) z/x/y tiles, with the time dimension: times snapped to the layers'
+//! 10-minute steps, and the times a layer has, asked of GIBS's "domains" service. No key and
+//! no account. GIBS asks for credit: "We acknowledge the use of imagery provided by services
+//! from NASA's Global Imagery Browse Services (GIBS), part of NASA's Earth Science Data and
+//! Information System (ESDIS)."
+//!
+//!     use geo.gibs.{GOES_EAST_GEOCOLOR, template, latest}
+//!     let t = latest(GOES_EAST_GEOCOLOR)?                  // "2026-12-22T05:50:00Z"
+//!     let url = template(GOES_EAST_GEOCOLOR, t)            // {z}/{x}/{y} for url_tiles
+//!
+//! scene3d's globe takes `template(...)` in `scene3d.tilenet.url_tiles` (natively) or
+//! `scene3d.pagetiles.page_tiles` (in a page; GIBS allows any origin), or `scene3d.gibs_tiles`.
+use zyth.net
+use geo.tiles.{Tile}
+
+/// A GIBS layer: its identifier, tile matrix set (which fixes its deepest zoom), picture
+/// format and whether it has a time dimension.
+pub struct Layer {
+    id: str,
+    matrix_set: str = "GoogleMapsCompatible_Level7",
+    max_zoom: i64 = 7,
+    format: str = "png",
+    timed: bool = true,
+    /// minutes between pictures (GOES full disk: 10)
+    step_minutes: i64 = 10,
+}
+
+pub const GOES_EAST_GEOCOLOR: Layer = Layer { id: "GOES-East_ABI_GeoColor" }
+pub const GOES_WEST_GEOCOLOR: Layer = Layer { id: "GOES-West_ABI_GeoColor" }
+pub const GOES_EAST_IR: Layer = Layer { id: "GOES-East_ABI_Band13_Clean_Infrared", matrix_set: "GoogleMapsCompatible_Level6", max_zoom: 6 }
+pub const GOES_WEST_IR: Layer = Layer { id: "GOES-West_ABI_Band13_Clean_Infrared", matrix_set: "GoogleMapsCompatible_Level6", max_zoom: 6 }
+pub const GOES_EAST_VISIBLE: Layer = Layer { id: "GOES-East_ABI_Band2_Red_Visible_1km" }
+pub const GOES_WEST_VISIBLE: Layer = Layer { id: "GOES-West_ABI_Band2_Red_Visible_1km" }
+pub const GOES_EAST_AIR_MASS: Layer = Layer { id: "GOES-East_ABI_Air_Mass", matrix_set: "GoogleMapsCompatible_Level6", max_zoom: 6 }
+pub const GOES_WEST_AIR_MASS: Layer = Layer { id: "GOES-West_ABI_Air_Mass", matrix_set: "GoogleMapsCompatible_Level6", max_zoom: 6 }
+pub const GOES_EAST_DUST: Layer = Layer { id: "GOES-East_ABI_Dust", matrix_set: "GoogleMapsCompatible_Level6", max_zoom: 6 }
+pub const GOES_EAST_FIRE: Layer = Layer { id: "GOES-East_ABI_FireTemp", matrix_set: "GoogleMapsCompatible_Level6", max_zoom: 6 }
+
+pub const ROOT: str = "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best"
+
+/// A URL template for the layer at `time` (an ISO 8601 UTC time or date; "default" for the
+/// layer's newest picture) with `{z}`, `{x}` and `{y}` (GIBS orders them z/row/column).
+pub fn template(layer: Layer, time: str = "default", root: str = ROOT) -> str {
+    let t = if layer.timed { time } else { "default" }
+    return "{root}/{layer.id}/default/{t}/{layer.matrix_set}/" + r"{z}/{y}/{x}." + layer.format
+}
+
+/// The address of one tile.
+pub fn tile_url(layer: Layer, time: str, t: Tile, root: str = ROOT) -> str = "{root}/{layer.id}/default/{time}/{layer.matrix_set}/{t.z}/{t.y}/{t.x}.{layer.format}"
+
+// ------------------------------------------------------------------ times
+
+/// Seconds since 1970 of an ISO 8601 UTC time: "2026-12-22T05:50:00Z", "2026-12-22T05:50Z",
+/// "2026-12-22" (midnight).
+pub fn parse_time(s: str) -> Result<i64, str> {
+    let t = s.trim().trim_end_matches("Z")
+    let parts = t.split("T")
+    let d = parts[0].split("-")
+    if d.len() != 3 { return Err("not an ISO 8601 date: {s}") }
+    let y = d[0].parse_int()?
+    let mo = d[1].parse_int()?
+    let day = d[2].parse_int()?
+    var secs = 0
+    if parts.len() > 1 {
+        let hms = parts[1].split(":")
+        secs = hms[0].parse_int()? * 3600
+        if hms.len() > 1 { secs += hms[1].parse_int()? * 60 }
+        if hms.len() > 2 { secs += (hms[2].parse_float()?).floor() as i64 }
+    }
+    return Ok(days_from_civil(y, mo, day) * 86400 + secs)
+}
+
+/// An ISO 8601 UTC time "YYYY-MM-DDTHH:MM:SSZ" from seconds since 1970.
+pub fn format_time(t: i64) -> str {
+    let days = floor_div(t, 86400)
+    let s = t - days * 86400
+    let (y, m, d) = civil_from_days(days)
+    return "{y:04}-{m:02}-{d:02}T{s / 3600:02}:{(s / 60) % 60:02}:{s % 60:02}Z"
+}
+
+/// The picture time at or before `time` on the layer's steps (10 minutes for GOES).
+pub fn snap(layer: Layer, time: str) -> Result<str, str> {
+    let t = parse_time(time)?
+    let step = layer.step_minutes * 60
+    return Ok(format_time(floor_div(t, step) * step))
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    return if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+// (Howard Hinnant's days_from_civil and civil_from_days, proleptic Gregorian)
+fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    return (y, m, d)
+}
+
+/// The times in a WMTS time domain ("start/end/PT10M" periods and single times, separated by
+/// commas, as GIBS's capabilities and domains give them), oldest first.
+pub fn expand_domain(domain: str) -> Result<str[], str> {
+    var out: str[] = []
+    for part in domain.split(",") {
+        let p = part.trim()
+        if p == "" { continue }
+        let f = p.split("/")
+        if f.len() == 1 {
+            out.push(format_time(parse_time(f[0])?))
+            continue
+        }
+        if f.len() != 3 { return Err("not a WMTS time period: {p}") }
+        let a = parse_time(f[0])?
+        let b = parse_time(f[1])?
+        let step = period_seconds(f[2])?
+        if step <= 0 { return Err("a time period with no step: {p}") }
+        if (b - a) / step > 100000 { return Err("a time period of more than 100,000 steps: {p}") }
+        var t = a
+        while t <= b {
+            out.push(format_time(t))
+            t += step
+        }
+    }
+    return Ok(out)
+}
+
+/// Seconds in an ISO 8601 duration of days, hours, minutes and seconds ("PT10M", "P1D").
+pub fn period_seconds(p: str) -> Result<i64, str> {
+    if !p.starts_with("P") { return Err("not an ISO 8601 duration: {p}") }
+    var total = 0
+    var num = ""
+    var in_time = false
+    for c in p.chars().skip(1) {
+        if c == "T" {
+            in_time = true
+        } else if c >= "0" && c <= "9" {
+            num += c
+        } else {
+            let n = num.parse_int()?
+            num = ""
+            if c == "D" { total += n * 86400 }
+            else if c == "H" && in_time { total += n * 3600 }
+            else if c == "M" && in_time { total += n * 60 }
+            else if c == "S" && in_time { total += n }
+            else { return Err("ISO 8601 duration {p}: years, months and weeks are not counted here") }
+        }
+    }
+    return Ok(total)
+}
+
+/// The domain text of a GIBS "Domains" answer (`<Domain>...</Domain>`).
+pub fn domain_of(xml: str) -> Result<str, str> {
+    let a = xml.find("<Domain>").unwrap_or(-1)
+    let b = xml.find("</Domain>").unwrap_or(-1)
+    if a < 0 || b < a { return Err("GIBS: no <Domain> in the answer") }
+    return Ok(xml[(a + 8)..b])
+}
+
+/// The times layer has between `start` and `end` (ISO 8601), asked of GIBS.
+pub fn times(layer: Layer, start: str, end: str, root: str = ROOT) -> Result<str[], str> {
+    let url = "{root}/1.0.0/{layer.id}/default/{layer.matrix_set}/all/{start}--{end}.xml"
+    let r = net.get(url, timeout: 30)
+    if r.status != 200 { return Err("{url}: HTTP {r.status}") }
+    return expand_domain(domain_of(r.text())?)
+}
+
+/// The newest picture time of a layer within the last `hours` (GIBS publishes GOES pictures
+/// some 20 to 40 minutes after they are taken).
+pub fn latest(layer: Layer, now: i64 = -1, hours: i64 = 6, root: str = ROOT) -> Result<str, str> {
+    let n = if now < 0 { time.now() as i64 } else { now }
+    let ts = times(layer, format_time(n - hours * 3600), format_time(n + 3600), root: root)?
+    if ts.len() == 0 { return Err("GIBS has no {layer.id} picture in the last {hours} hours") }
+    return Ok(ts[ts.len() - 1])
+}
+
+/// The newest time whose tile `probe` GIBS serves (200), going back from the newest listed
+/// time by at most `tries` pictures: GIBS lists a time a while before every tile of it can be
+/// fetched (on 2026-12-22 the two newest listed GOES-East times answered 404 for 40 minutes
+/// while older ones and "default" answered).
+pub fn latest_served(layer: Layer, probe: Tile = Tile { z: 2, x: 1, y: 1 }, tries: i64 = 8, hours: i64 = 6, root: str = ROOT) -> Result<str, str> {
+    let n = time.now() as i64
+    let ts = times(layer, format_time(n - hours * 3600), format_time(n + 3600), root: root)?
+    var i = ts.len() - 1
+    var asked = 0
+    while i >= 0 && asked < tries {
+        let r = net.get(tile_url(layer, ts[i], probe, root: root), timeout: 30)
+        if r.status == 200 { return Ok(ts[i]) }
+        i -= 1
+        asked += 1
+    }
+    return Err("GIBS serves none of the {asked} newest {layer.id} times")
+}

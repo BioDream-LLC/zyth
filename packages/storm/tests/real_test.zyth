@@ -1,0 +1,28 @@
+// Storm tracks on two real consecutive radar scans (STATUS item 214), with ZYTH_TEST_NOAA=1:
+// KTLX (Oklahoma City) on 2013-05-20 at 20:08:11 and 20:12:29 UTC, the Moore tornado's
+// supercell, fetched anonymously from the unidata-nexrad-level2 bucket and gridded by
+// nexrad.grid (240 x 240 km, 20 levels of 750 m). The supercell was about 18 km west of the
+// radar moving east-north-east at about 10 m/s (the tornado's path: 22.5 km in 39 minutes).
+use zyth.process
+use nexrad.grid.{box, to_grid_cpu}
+use nexrad.live.{fetch_volume}
+use storm.{grid_of, cores, tracker}
+
+@test
+fn the_moore_supercell_is_tracked() {
+    if process.env("ZYTH_TEST_NOAA") != Some("1") { return }
+    let b = box(35.333, -97.278, nx: 240, ny: 240, nz: 20, dx: 1000.0, dz: 750.0, z0: 500.0)
+    let g = grid_of(b)
+    var tr = tracker(g)
+    var u = tr.last
+    for (key, t) in [("2013/05/20/KTLX/KTLX20130520_200811_V06.gz", 0.0), ("2013/05/20/KTLX/KTLX20130520_201229_V06.gz", 258.0)] {
+        let d = to_grid_cpu([fetch_volume(key).unwrap()], "REF", b).unwrap()
+        let c = cores(d, g, threshold: 50.0, min_cells: 20)
+        assert(c.cores.len() >= 5, "{c.cores.len()} cores above 50 dBZ")
+        u = tr.update(c, t)
+    }
+    assert(u.continued >= 4 && u.started <= 2, "continued {u.continued}, started {u.started}")
+    let m = tr.tracks.min_by(|t| abs(t.x + 16000.0) + abs(t.y - 6000.0))
+    assert(m.scans == 2 && m.max >= 60.0 && m.top > 8000.0, "the supercell: {m.scans} scans, {m.max} dBZ, top {m.top}")
+    assert(m.speed > 5.0 && m.speed < 20.0 && m.heading > 30.0 && m.heading < 110.0, "the supercell moves {m.speed} m/s toward {m.heading}")
+}

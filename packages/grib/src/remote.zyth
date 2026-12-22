@@ -1,0 +1,102 @@
+//! grib.remote: only some fields of a big GRIB2 file on a web server, through its `.idx`
+//! inventory and HTTP range requests (STATUS item 220). NOAA's model output on the public
+//! open-data buckets (GFS: noaa-gfs-bdp-pds, HRRR: noaa-hrrr-bdp-pds, anonymous HTTPS) comes
+//! with an inventory beside each file, one line per message:
+//!
+//!     468:335193759:d=2026122200:UGRD:850 mb:anl:
+//!
+//! (message number, byte offset, run time, parameter, level, forecast). A message ends where
+//! the next one starts, so the 850 hPa wind of a 0.25 degree GFS file (500 MB) is two
+//! messages, about 1.9 MB, fetched in one request:
+//!
+//!     use grib.remote.{fetch}
+//!     let url = "https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.20261222/00/atmos/gfs.t00z.pgrb2.0p25.f000"
+//!     let msgs = fetch(url, ["UGRD:850 mb", "VGRD:850 mb"])?   // then grib.find(msgs, "UGRD", ...)
+//!
+//! Neighbouring messages are joined into one range; `wanted` items are `PARAM:LEVEL` exactly as
+//! the inventory writes them.
+use zyth.net
+use grib.{parse, Message}
+
+/// One line of an inventory: the message's number, its bytes (`end` is -1 for the last one:
+/// up to the end of the file), parameter, level and forecast as written there.
+pub struct Entry {
+    n: i64,
+    offset: i64,
+    end: i64,
+    param: str,
+    level: str,
+    forecast: str,
+}
+
+/// The lines of an `.idx` inventory (wgrib2's short inventory, as NOAA writes them).
+pub fn parse_idx(text: str) -> Result<Entry[], str> {
+    var out: Entry[] = []
+    for line in text.split("\n") {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        let p = l.split(":")
+        if p.len() < 6 { return Err("not an inventory line: {l}") }
+        // (sub-messages such as "12.1" share their message's bytes)
+        let n = p[0].split(".")[0].parse_int() ?? -1
+        let off = p[1].parse_int() ?? -1
+        if n < 0 || off < 0 { return Err("not an inventory line: {l}") }
+        out.push(Entry { n: n, offset: off, end: -1, param: p[3], level: p[4], forecast: p[5] })
+    }
+    // each message ends where the next one at another offset starts
+    for i in 0..out.len() {
+        var j = i + 1
+        while j < out.len() && out[j].offset == out[i].offset { j += 1 }
+        if j < out.len() { out[i].end = out[j].offset }
+    }
+    return Ok(out)
+}
+
+/// The byte ranges `[offset, end]` (end -1: to the end of the file) holding the `wanted`
+/// fields (`"UGRD:850 mb"`), neighbours joined, in file order; an `Err` naming what is not in
+/// the inventory.
+pub fn ranges(entries: Entry[], wanted: str[]) -> Result<i64[][], str> {
+    var picked: Entry[] = []
+    for w in wanted {
+        var found = false
+        for e in entries {
+            if "{e.param}:{e.level}" == w {
+                found = true
+                var dup = false
+                for q in picked { if q.offset == e.offset { dup = true } }
+                if !dup { picked.push(e) }
+                break
+            }
+        }
+        if !found { return Err("{w} is not in the inventory") }
+    }
+    picked = picked.sorted_by_key(|e: Entry| e.offset)
+    var out: i64[][] = []
+    for e in picked {
+        if out.len() > 0 && out[out.len() - 1][1] == e.offset {
+            out[out.len() - 1][1] = e.end
+        } else {
+            out.push([e.offset, e.end])
+        }
+    }
+    return Ok(out)
+}
+
+/// The `wanted` fields of the GRIB2 file at `url`, decoded: its inventory (`url + ".idx"`, or
+/// `idx:`) read, then only those messages' bytes fetched with `Range` requests (a server that
+/// answers 200 with the whole file is refused: that is the download this avoids).
+pub fn fetch(url: str, wanted: str[], idx: ?str = None, agent: str = "zyth-grib/0.1", timeout: f64 = 120.0) -> Result<Message[], str> {
+    let h = {"User-Agent": agent}
+    let iu = idx ?? (url + ".idx")
+    let r = net.get(iu, headers: h, timeout: timeout)
+    if r.status != 200 { return Err("{iu}: HTTP {r.status}") }
+    var out: Message[] = []
+    for rg in ranges(parse_idx(r.text())?, wanted)? {
+        var hh = h
+        hh["Range"] = if rg[1] < 0 { "bytes={rg[0]}-" } else { "bytes={rg[0]}-{rg[1] - 1}" }
+        let a = net.get(url, headers: hh, timeout: timeout)
+        if a.status != 206 { return Err("{url}: HTTP {a.status} for {hh["Range"]} (a range was asked for)") }
+        for m in parse(tensor.from(a.bytes(), dtype: u8))? { out.push(m) }
+    }
+    return Ok(out)
+}

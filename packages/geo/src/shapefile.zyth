@@ -1,0 +1,394 @@
+//! ESRI shapefiles (the 1998 ESRI Shapefile Technical Description): the shapes (`.shp`:
+//! points, multipoints, polylines, polygons with holes, and their Z and M forms), the index
+//! (`.shx`, for reading one record without the rest) and the attributes (`.dbf`, dBase III:
+//! text, numbers, logicals, dates; the `.cpg` file's encoding, UTF-8 or Latin-1), read into
+//! the same `Feature` shape as GeoJSON. For FAA NASR airspace (Class B, C, D, E shapefiles in
+//! the 28-day subscription), OpenAIP exports, Natural Earth and the like.
+//!
+//!     use geo.shapefile.{read}
+//!     let fs = read("Class_Airspace.shp")?            // .shx, .dbf, .cpg beside it
+//!     for f in fs { print(f.properties["NAME"], f.properties["CLASS"], f.polygons.len()) }
+//!
+//! Coordinates stay as stored (`[x, y]`, plus `z` and `m` when the type has them: `[x, y, z, m]`;
+//! M values that are all "no data", below -1e38, are left out);
+//! the `.prj` text is given by `projection`. Polygon rings are grouped as the format says:
+//! clockwise rings are outer rings, counter-clockwise ones are holes, each hole going to the
+//! outer ring that holds it. Checked against pyshp 3.0 (files it wrote, read here and there).
+use zyth.fs
+use geo.geojson.{Feature}
+use geo.mvt.{f64_from_halves}
+
+/// A shapefile's header: its shape type (1 Point, 3 PolyLine, 5 Polygon, 8 MultiPoint, and
+/// +10 for Z, +20 for M; 31 MultiPatch is not read) and bounding box `[xmin, ymin, xmax, ymax]`.
+pub struct ShpHeader {
+    shape_type: i64 = 0,
+    bbox: f64[] = [],
+    z_range: f64[] = [],
+    m_range: f64[] = [],
+    file_bytes: i64 = 0,
+}
+
+/// One attribute column of a `.dbf`: name, dBase type (C, N, F, L, D, ...), width, decimals.
+pub struct Field {
+    name: str,
+    kind: str,
+    width: i64,
+    decimals: i64,
+}
+
+const KINDS: map<i64, str> = {0: "", 1: "Point", 3: "LineString", 5: "Polygon", 8: "MultiPoint", 11: "Point", 13: "LineString", 15: "Polygon", 18: "MultiPoint", 21: "Point", 23: "LineString", 25: "Polygon", 28: "MultiPoint"}
+
+fn be32(b: i64[], at: i64) -> i64 = (b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3]
+
+fn le32(b: i64[], at: i64) -> i64 {
+    let v = b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)
+    return if v >= (1 << 31) { v - (1 << 32) } else { v }
+}
+
+fn le16(b: i64[], at: i64) -> i64 = b[at] | (b[at + 1] << 8)
+
+fn f64le(b: i64[], at: i64) -> f64 {
+    let lo = b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)
+    let hi = b[at + 4] | (b[at + 5] << 8) | (b[at + 6] << 16) | (b[at + 7] << 24)
+    return f64_from_halves(lo, hi)
+}
+
+/// The header of a `.shp` or `.shx` file's first 100 bytes.
+pub fn parse_header(b: i64[]) -> Result<ShpHeader, str> {
+    if b.len() < 100 { return Err("shapefile: the header needs 100 bytes, found {b.len()}") }
+    if be32(b, 0) != 9994 { return Err("not a shapefile (file code {be32(b, 0)}, not 9994)") }
+    if le32(b, 28) != 1000 { return Err("shapefile: version {le32(b, 28)} (1000 expected)") }
+    return Ok(ShpHeader {
+        shape_type: le32(b, 32),
+        bbox: [f64le(b, 36), f64le(b, 44), f64le(b, 52), f64le(b, 60)],
+        z_range: [f64le(b, 68), f64le(b, 76)],
+        m_range: [f64le(b, 84), f64le(b, 92)],
+        file_bytes: be32(b, 24) * 2,
+    })
+}
+
+// ------------------------------------------------------------------ rings
+
+/// Twice the signed area of a ring (positive counter-clockwise, x east and y north).
+pub fn ring_area2(r: f64[][]) -> f64 {
+    var s = 0.0
+    let n = r.len()
+    for i in 0..n {
+        let a = r[i]
+        let b = r[(i + 1) % n]
+        s += a[0] * b[1] - b[0] * a[1]
+    }
+    return s
+}
+
+fn inside(p: f64[], r: f64[][]) -> bool {
+    var c = false
+    let n = r.len()
+    var j = n - 1
+    for i in 0..n {
+        let a = r[i]
+        let b = r[j]
+        if ((a[1] > p[1]) != (b[1] > p[1])) && (p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]) { c = !c }
+        j = i
+    }
+    return c
+}
+
+/// Rings grouped into polygons: clockwise rings are outer rings, the others holes, each hole
+/// put with the smallest outer ring that holds its first point (a hole no ring holds becomes
+/// an outer ring of its own, as pyshp and GDAL do).
+pub fn group_rings(rings: f64[][][]) -> f64[][][][] {
+    var outers: f64[][][] = []
+    var holes: f64[][][] = []
+    for r in rings {
+        if r.len() == 0 { continue }
+        if ring_area2(r) <= 0.0 { outers.push(r) } else { holes.push(r) }
+    }
+    // (a file with only counter-clockwise rings: they are the outer rings)
+    if outers.len() == 0 {
+        outers = holes
+        holes = []
+    }
+    var polys: f64[][][][] = []
+    for o in outers { polys.push([o]) }
+    for h in holes {
+        var best = -1
+        var best_area = 0.0
+        for (k, o) in outers.enumerate() {
+            if inside(h[0], o) || inside(h[h.len() / 2], o) {
+                let a = ring_area2(o).abs()
+                if best < 0 || a < best_area {
+                    best = k
+                    best_area = a
+                }
+            }
+        }
+        if best < 0 { polys.push([h]) } else { polys[best].push(h) }
+    }
+    return polys
+}
+
+// ------------------------------------------------------------------ records
+
+/// One record's shape from its content bytes (from the record's shape type on).
+pub fn parse_shape(b: i64[], at: i64, length: i64) -> Result<Feature, str> {
+    let end = at + length
+    if length < 4 || end > b.len() { return Err("shapefile: a record goes past the end of the file") }
+    let t = le32(b, at)
+    var f = Feature { kind: KINDS.get(t).unwrap_or("?") }
+    if t == 0 { return Ok(f) }
+    if f.kind == "?" { return Err("shapefile: shape type {t} is not read (MultiPatch and unknown types)") }
+    let has_z = t >= 10 && t < 20
+    let has_m = has_z || (t >= 20 && t < 30)
+    let base = t % 10
+    if base == 1 {
+        var p = [f64le(b, at + 4), f64le(b, at + 12)]
+        if has_z && at + 28 <= end { p.push(f64le(b, at + 20)) }
+        if has_m && at + (if has_z { 36 } else { 28 }) <= end {
+            let m = f64le(b, at + (if has_z { 28 } else { 20 }))
+            if m > -1e38 { p.push(m) }
+        }
+        f.points = [p]
+        return Ok(f)
+    }
+    var parts: i64[] = []
+    var n = 0
+    var pts = at + 40
+    if base == 8 {
+        n = le32(b, at + 36)
+    } else {
+        let np = le32(b, at + 36)
+        n = le32(b, at + 40)
+        for i in 0..np { parts.push(le32(b, at + 44 + 4 * i)) }
+        pts = at + 44 + 4 * np
+    }
+    if pts + 16 * n > end { return Err("shapefile: a record has more points than bytes") }
+    var xy: f64[][] = []
+    for i in 0..n { xy.push([f64le(b, pts + 16 * i), f64le(b, pts + 16 * i + 8)]) }
+    var q = pts + 16 * n
+    if has_z && q + 16 + 8 * n <= end {
+        for i in 0..n { xy[i].push(f64le(b, q + 16 + 8 * i)) }
+        q += 16 + 8 * n
+    }
+    // (M values are optional in Z and M records; no-data is below -1e38)
+    if has_m && q + 16 + 8 * n <= end {
+        var ms: f64[] = []
+        for i in 0..n { ms.push(f64le(b, q + 16 + 8 * i)) }
+        // (kept unless every value is "no data")
+        if ms.any(|v| v > -1e38) {
+            for i in 0..n { xy[i].push(ms[i]) }
+        }
+    }
+    if base == 8 {
+        f.points = xy
+        return Ok(f)
+    }
+    var lines: f64[][][] = []
+    for (k, s) in parts.enumerate() {
+        let e = if k + 1 < parts.len() { parts[k + 1] } else { n }
+        if s < 0 || e > n || s > e { return Err("shapefile: a part starts outside its record") }
+        lines.push(xy[s..e])
+    }
+    if base == 3 {
+        f.lines = lines
+    } else {
+        f.polygons = group_rings(lines)
+    }
+    return Ok(f)
+}
+
+/// Every shape of a `.shp` file's bytes, in order (a Null shape gives a feature of kind "").
+pub fn parse_shp(b: i64[]) -> Result<Feature[], str> {
+    let h = parse_header(b)?
+    let end = min(h.file_bytes, b.len())
+    var out: Feature[] = []
+    var at = 100
+    while at + 8 <= end {
+        let len = be32(b, at + 4) * 2
+        out.push(parse_shape(b, at + 8, len)?)
+        at += 8 + len
+    }
+    return Ok(out)
+}
+
+/// The `.shx` index: each record's (offset in bytes, content length in bytes).
+pub fn parse_shx(b: i64[]) -> Result<(i64, i64)[], str> {
+    let h = parse_header(b)?
+    var out: (i64, i64)[] = []
+    var at = 100
+    let end = min(h.file_bytes, b.len())
+    while at + 8 <= end {
+        out.push((be32(b, at) * 2, be32(b, at + 4) * 2))
+        at += 8
+    }
+    return Ok(out)
+}
+
+// ------------------------------------------------------------------ attributes
+
+fn text_of(cs: i64[], utf8: bool) -> str {
+    if utf8 { return str.from_utf8_lossy(cs) }
+    var out = ""
+    for c in cs { out += chr(c) }
+    return out
+}
+
+fn value_of(f: Field, raw: str) -> any {
+    let t = raw.trim()
+    if f.kind == "N" || f.kind == "F" {
+        if t == "" || t.starts_with("*") { return None }
+        if f.decimals == 0 && !t.contains(".") && !t.contains("e") && !t.contains("E") {
+            match t.parse_int() {
+                Ok(i) => return i,
+                Err(_) => {}
+            }
+        }
+        return t.parse_float().unwrap_or(0.0)
+    }
+    if f.kind == "L" {
+        if t != "" && "TtYy".contains(t) { return true }
+        if t != "" && "FfNn".contains(t) { return false }
+        return None
+    }
+    if f.kind == "D" {
+        if t == "00000000" || t == "" { return None }
+        if t.len() == 8 { return "{t[0..4]}-{t[4..6]}-{t[6..8]}" }
+        if t == "" { return None }
+        return t
+    }
+    if f.kind == "C" { return raw.trim_end() }
+    return t
+}
+
+/// The columns and rows of a `.dbf` file's bytes: `(fields, rows)`, each row a map from column
+/// name to value (text trimmed; numbers as i64 when they have no decimals and as f64 otherwise,
+/// None when blank; logicals as bool or None; dates as "YYYY-MM-DD"). Deleted rows are kept as
+/// empty maps so rows stay in step with shapes. `encoding` "utf-8" or "latin-1".
+pub fn parse_dbf(b: i64[], encoding: str = "utf-8") -> Result<(Field[], map<str, any>[]), str> {
+    if b.len() < 32 { return Err("dbf: the header needs 32 bytes") }
+    let count = le32(b, 4)
+    let head = le16(b, 8)
+    let rec = le16(b, 10)
+    let utf8 = encoding.lower().replace("-", "") == "utf8"
+    var fields: Field[] = []
+    var at = 32
+    while at + 32 <= head && b[at] != 0x0D {
+        var name: i64[] = []
+        for i in 0..11 {
+            if b[at + i] == 0 { break }
+            name.push(b[at + i])
+        }
+        fields.push(Field { name: text_of(name, utf8), kind: chr(b[at + 11]), width: b[at + 16], decimals: b[at + 17] })
+        at += 32
+    }
+    var rows: map<str, any>[] = []
+    for r in 0..count {
+        let start = head + r * rec
+        if start + rec > b.len() { return Err("dbf: row {r} goes past the end of the file") }
+        var row: map<str, any> = {}
+        if b[start] == 0x2A {
+            rows.push(row)
+            continue
+        }
+        var p = start + 1
+        for f in fields {
+            let raw = text_of(b[p..(p + f.width)], utf8)
+            p += f.width
+            let v = value_of(f, raw)
+            row[f.name] = v
+        }
+        rows.push(row)
+    }
+    return Ok((fields, rows))
+}
+
+// ------------------------------------------------------------------ files
+
+fn sibling(path: str, ext: str) -> str {
+    let stem = if path.lower().ends_with(".shp") { path[0..(path.len() - 4)] } else { path }
+    for e in [ext, ext.upper()] {
+        if fs.exists(stem + e) { return stem + e }
+    }
+    return ""
+}
+
+/// A shapefile's features with their attributes (`path` the `.shp`, or the name without it).
+/// The `.dbf` is read when it is there, as `encoding` says, else as its `.cpg` file says, else
+/// as Latin-1.
+pub fn read(path: str, encoding: str = "") -> Result<Feature[], str> {
+    let shp = sibling(path, ".shp")
+    if shp == "" { return Err("no shapefile {path}") }
+    var fs_ = parse_shp(fs.read_bytes(shp)?)?
+    let dbf = sibling(path, ".dbf")
+    if dbf != "" {
+        var enc = encoding
+        let cpg = sibling(path, ".cpg")
+        if enc == "" && cpg != "" { enc = fs.read(cpg)?.trim() }
+        if enc == "" { enc = "latin-1" }
+        let (_, rows) = parse_dbf(fs.read_bytes(dbf)?, encoding: enc)?
+        for i in 0..min(rows.len(), fs_.len()) { fs_[i].properties = rows[i] }
+    }
+    return Ok(fs_)
+}
+
+/// Record `i` (from 0) alone, found through the `.shx` index (the `.shp` read only there).
+pub fn read_record(path: str, i: i64) -> Result<Feature, str> {
+    let shx = sibling(path, ".shx")
+    if shx == "" { return Err("no .shx index beside {path}") }
+    let shp = sibling(path, ".shp")
+    let idx = fs.read_bytes(shx, offset: 100 + 8 * i, length: 8)?
+    if idx.len() < 8 { return Err("{path}: no record {i}") }
+    let off = be32(idx, 0) * 2
+    let len = be32(idx, 4) * 2
+    let b = fs.read_bytes(shp, offset: off + 8, length: len)?
+    return parse_shape(b, 0, len)
+}
+
+/// The header of a shapefile (type and bounds) without reading its shapes.
+pub fn header(path: str) -> Result<ShpHeader, str> = parse_header(fs.read_bytes(sibling(path, ".shp"), offset: 0, length: 100)?)
+
+/// The number of records (from the `.shx` file's length).
+pub fn count(path: str) -> Result<i64, str> {
+    let h = parse_header(fs.read_bytes(sibling(path, ".shx"), offset: 0, length: 100)?)?
+    return Ok((h.file_bytes - 100) / 8)
+}
+
+/// The `.prj` text (OGC WKT of the coordinate system), "" when there is none.
+pub fn projection(path: str) -> str {
+    let p = sibling(path, ".prj")
+    if p == "" { return "" }
+    return fs.read(p).unwrap_or("")
+}
+
+/// The `.dbf` columns.
+pub fn fields(path: str, encoding: str = "latin-1") -> Result<Field[], str> {
+    let (f, _) = parse_dbf(fs.read_bytes(sibling(path, ".dbf"))?, encoding: encoding)?
+    return Ok(f)
+}
+
+/// The features whose attributes pass `keep(properties)`, reading only their records from the
+/// `.shp` (through the `.shx` index): for large files such as the FAA's Class_Airspace
+/// (300 MB of shapes), `select(path, |p| p["CLASS"] == "B")`.
+pub fn select(path: str, keep: any, encoding: str = "") -> Result<Feature[], str> {
+    let dbf = sibling(path, ".dbf")
+    if dbf == "" { return Err("no .dbf beside {path}") }
+    var enc = encoding
+    let cpg = sibling(path, ".cpg")
+    if enc == "" && cpg != "" { enc = fs.read(cpg)?.trim() }
+    if enc == "" { enc = "latin-1" }
+    let (_, rows) = parse_dbf(fs.read_bytes(dbf)?, encoding: enc)?
+    let shx = sibling(path, ".shx")
+    if shx == "" { return Err("no .shx index beside {path}") }
+    let idx = parse_shx(fs.read_bytes(shx)?)?
+    let shp = sibling(path, ".shp")
+    var out: Feature[] = []
+    for (i, row) in rows.enumerate() {
+        if row.len() > 0 && i < idx.len() && keep(row) {
+            let (off, len) = idx[i]
+            var f = parse_shape(fs.read_bytes(shp, offset: off + 8, length: len)?, 0, len)?
+            f.properties = row
+            out.push(f)
+        }
+    }
+    return Ok(out)
+}

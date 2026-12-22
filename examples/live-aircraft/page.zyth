@@ -1,0 +1,6 @@
+// The page (`zyth build page.zyth --target web`): the browser's WebSocket to the server that
+// served it, each message decoded straight into tensors (drawing them is STATUS item 208).
+use zyth.net
+use view.{follow}
+
+follow(net.websocket("/live"))

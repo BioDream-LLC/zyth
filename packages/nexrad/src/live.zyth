@@ -1,0 +1,108 @@
+//! nexrad.live: Level II data straight from NOAA's open data on AWS, anonymously over HTTPS
+//! (no account, no keys; `zyth.s3`'s anonymous mode). Native programs only (`zyth.s3` is not
+//! in the browser runtime).
+//!
+//!     use nexrad.live.{newest_volume, newest_chunk_volume, fetch_chunks}
+//!     let v = newest_volume("KATX")?                    // the newest whole volume of today
+//!     let n = newest_chunk_volume("KATX")?               // the newest real-time volume
+//!     var rt = realtime()
+//!     for c in fetch_chunks("KATX", n)? { rt.push(tensor.from(c.bytes).to(u8))? }
+//!
+//! Buckets (2026-12): `unidata-nexrad-level2` holds every volume as one file under
+//! `YYYY/MM/DD/SITE/SITEYYYYMMDD_HHMMSS_V06` (since 2025; `noaa-nexrad-level2`, the old name,
+//! answers AccessDenied now); `unidata-nexrad-level2-chunks` holds the volumes of the last few
+//! days as they are made, under `SITE/N/YYYYMMDD-HHMMSS-CCC-K` (N the volume number, 1 to 999
+//! and round again; CCC the chunk; K S, I or E).
+
+use zyth.s3
+use zyth.fs
+use zyth.process
+use zyth.datetime.{datetime, timezone}
+use nexrad.{parse, read, Volume, chunk_kind, chunk_number}
+
+pub const ARCHIVE: str = "unidata-nexrad-level2"
+pub const CHUNKS: str = "unidata-nexrad-level2-chunks"
+
+fn bucket(name: str) -> any = s3.bucket(name, region: "us-east-1", anonymous: true)
+
+/// A file of the archive bucket (a key such as `2026/12/21/KATX/KATX20261221_001245_V06`),
+/// downloaded into `dir` (TMPDIR, or /tmp) and read; the file is removed afterwards.
+pub fn fetch_volume(key: str, dir: ?str = None) -> Result<Volume, str> {
+    let d = dir ?? (process.env("TMPDIR") ?? "/tmp")
+    let parts = key.split("/")
+    let path = "{d}/nexrad-{process.pid()}-{parts[parts.len() - 1]}"
+    bucket(ARCHIVE).get_file(key, path)?
+    let v = read(path)
+    fs.remove(path)
+    return v
+}
+
+/// The key of the newest whole volume of `site` on a day (`"2026/12/21"`; today, UTC, when
+/// not given), or None.
+pub fn newest_volume_key(site: str, day: ?str = None) -> Result<?str, str> {
+    let d = day ?? datetime.now(timezone.utc).strftime("%Y/%m/%d")
+    match bucket(ARCHIVE).newest("{d}/{site}/", suffix: "_V06")? {
+        Some(o) => return Ok(Some(o.key)),
+        None => return Ok(None),
+    }
+}
+
+/// The newest whole volume of `site` today (UTC).
+pub fn newest_volume(site: str) -> Result<Volume, str> {
+    match newest_volume_key(site)? {
+        Some(k) => return fetch_volume(k),
+        None => return Err("no {site} volume in {ARCHIVE} yet today"),
+    }
+}
+
+/// One real-time chunk: its key, kind (S, I, E), number in the volume, and bytes.
+pub struct Chunk {
+    key: str,
+    kind: str,
+    number: i64,
+    bytes: i64[],
+}
+
+/// The keys of volume `n`'s chunks of `site`, in order.
+pub fn chunk_keys(site: str, n: i64) -> Result<str[], str> {
+    var keys: str[] = []
+    for o in bucket(CHUNKS).list(prefix: "{site}/{n}/")? {
+        keys.push(o.key)
+    }
+    return Ok(keys.sorted_by(|a, b| chunk_number(a) - chunk_number(b)))
+}
+
+/// The number of the newest real-time volume of `site` whose end chunk is there (`complete:
+/// true`), or of the one being made now (`complete: false`).
+pub fn newest_chunk_volume(site: str, complete: bool = true) -> Result<i64, str> {
+    let b = bucket(CHUNKS)
+    let newest = b.newest("{site}/")?
+    let o = match newest {
+        Some(x) => x,
+        None => return Err("no chunks of {site} in {CHUNKS}"),
+    }
+    var n = match o.key.split("/")[1].parse_int() {
+        Ok(x) => x,
+        Err(_) => return Err("a chunk key {o.key} without a volume number"),
+    }
+    if !complete { return Ok(n) }
+    for _ in 0..3 {
+        let keys = chunk_keys(site, n)?
+        if keys.len() > 0 && chunk_kind(keys[keys.len() - 1]) == "E" && chunk_kind(keys[0]) == "S" { return Ok(n) }
+        n = if n == 1 { 999 } else { n - 1 }
+    }
+    return Err("no complete real-time volume of {site} among the newest three")
+}
+
+/// Volume `n`'s chunks of `site` after chunk number `after` (0: all of them), downloaded in
+/// order: call it again with the last number to get the ones that arrived since.
+pub fn fetch_chunks(site: str, n: i64, after: i64 = 0) -> Result<Chunk[], str> {
+    let b = bucket(CHUNKS)
+    var out: Chunk[] = []
+    for k in chunk_keys(site, n)? {
+        let c = chunk_number(k)
+        if c <= after { continue }
+        out.push(Chunk { key: k, kind: chunk_kind(k), number: c, bytes: b.get(k)? })
+    }
+    return Ok(out)
+}

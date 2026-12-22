@@ -1,0 +1,17 @@
+//! NASA GIBS satellite imagery (geo.gibs, STATUS item 211) as a globe tile source: GOES-East
+//! or GOES-West pictures at one time, fetched natively through `scene3d.tilenet.url_tiles`
+//! (kept in `cache`, one folder per layer and time). In a web page use
+//! `scene3d.pagetiles.page_tiles(geo.gibs.template(layer, time))`; GIBS allows any origin.
+//!
+//!     use geo.gibs.{GOES_EAST_GEOCOLOR, latest}
+//!     use scene3d.gibs_tiles.{gibs_tiles}
+//!     var globe = Globe.new(w, gibs_tiles(GOES_EAST_GEOCOLOR, latest(GOES_EAST_GEOCOLOR)?))
+use geo.gibs.{Layer, template}
+use scene3d.globe.{TileSource}
+use scene3d.tilenet.{url_tiles}
+
+/// The layer's tiles at `time` ("default": the newest; snap a time with `geo.gibs.snap`).
+pub fn gibs_tiles(layer: Layer, time: str = "default", cache: str = "") -> TileSource {
+    let dir = if cache == "" { ".zyth/tiles/gibs/{layer.id}/{time.replace(":", "-")}" } else { cache }
+    return url_tiles(template(layer, time), cache: dir, max_zoom: layer.max_zoom)
+}

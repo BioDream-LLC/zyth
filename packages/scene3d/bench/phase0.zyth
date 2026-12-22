@@ -1,0 +1,81 @@
+// Hyper Radar's Phase 0 view as a frame-rate test (STATUS item 203): the globe (made-up
+// tiles, seen from 1500 km), 2,000 aircraft sprites (one instanced draw) and one radar
+// volume (a made-up storm of 256 x 256 x 40 voxels, ray-marched over a third of the frame),
+// off screen at 960 x 540 (or `--size`). Runs on whichever path zyth.gfx got (`ZYTH_GFX=cpu` asks for the
+// CPU renderer; `ZYTH_GFX_THREADS=4` gives it 4 threads); prints frames per second, the mean
+// of 30 frames each ended by a read-back (so the work is done).
+//   zyth run bench/phase0.zyth [--steps S] [--only globe|volume|aircraft] [--size WxH] [--png]
+// S: the volume's step in voxels (default 0.5)
+use zyth.gfx
+use scene3d.{mul, look_at, perspective}
+use scene3d.globe.{Globe, made_tiles, camera_at}
+use scene3d.lines.{Sprites}
+use scene3d.volume.{Volume}
+use scene3d.storms.{storm}
+
+let a = args()
+let opt = |k: str| -> str {
+    let i = a.find(k) ?? -1
+    return if i >= 0 && i + 1 < a.len() { a[i + 1] } else { "" }
+}
+let step = if opt("--steps") != "" { opt("--steps").parse_float().unwrap_or(0.5) } else { 0.5 }
+// `--only globe|volume|aircraft`: one part alone (to see what costs what)
+let only = opt("--only")
+// `--size 480x270`: a smaller frame (what an app on the CPU path draws and scales up)
+let size = if opt("--size") != "" { opt("--size").split("x") } else { ["960", "540"] }
+let W = size[0].parse_int().unwrap_or(960)
+let H = size[1].parse_int().unwrap_or(540)
+
+let info = gfx.renderer()
+print("renderer: {info["path"]}, {info["adapter"]}")
+let s = gfx.surface(width: W, height: H)
+
+fn tile(z: i64, x: i64, y: i64) -> any {
+    let c = [0.15 + 0.035 * (z as f32), if (x + y) % 2 == 0 { 0.55 } else { 0.4 }, 0.3]
+    return tensor.stack([tensor.ones(256, 256) * c[0], tensor.ones(256, 256) * c[1], tensor.ones(256, 256) * c[2]], axis: 2)
+}
+var globe = Globe.new(s, made_tiles(tile))
+let cam = camera_at(39.0, -97.0, 1500000.0, heading: 0.0, pitch: -70.0)
+// settle the tiles first (made-up tiles arrive at once, a few frames place them)
+for i in 0..40 {
+    globe.update(cam, W, H)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> globe.draw(f, cam) }
+    if globe.settled() { break }
+}
+
+// 2,000 aircraft over the frame, in their own view (a flat sky 20 x 11 units wide; its near
+// and far planes put them in front of the globe in the depth buffer)
+var planes = Sprites.new(s)
+var seed = 7
+let rnd = || -> f64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed as f64) / 2147483648.0
+}
+for i in 0..2000 {
+    planes.add([rnd() * 20.0 - 10.0, rnd() * 11.0 - 5.5, 0.0], size: 14.0, shape: "aircraft", heading: rnd() * 6.28, color: [1.0, 0.9, 0.2, 1.0])
+}
+let pview = look_at([0.0, 0.0, 10.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+let pvp = mul(perspective(1.0, (W as f64) / (H as f64), 9.9, 10.2), pview)
+
+// one volume: a storm over a third of the frame
+let dbz = storm(256, 256, 40)
+var vol = Volume.new(s, dbz, size: [2.0, 2.0, 0.3], z_up: true, density: 3.0, step: step)
+let vview = look_at([0.0, 1.6, 2.6], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+
+let frame = || {
+    globe.update(cam, W, H)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+        if only == "" || only == "globe" { globe.draw(f, cam) }
+        if only == "" || only == "volume" { vol.draw(f, vview, aspect: (W as f64) / (H as f64)) }
+        if only == "" || only == "aircraft" { planes.draw(f, pvp) }
+    }
+    let _ = s.read()
+}
+frame()
+let t0 = clock()
+// (30 frames; 5 on one thread, as in a browser, where the CPU renderer is slow)
+let n = if info["path"] == "cpu" && info["threads"] == 1 { 5 } else { 30 }
+for i in 0..n { frame() }
+let dt = (clock() - t0) / (n as f64)
+print("phase 0 view at {W} x {H}: {1.0 / dt:.1f} frames per second ({dt * 1000.0:.1f} ms a frame), {globe.stats.tiles} globe tiles, 2000 aircraft, a 256 x 256 x 40 volume, step {step}")
+if a.contains("--png") { s.save("phase0.png") }

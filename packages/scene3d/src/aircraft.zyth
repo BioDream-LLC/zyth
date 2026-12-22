@@ -1,0 +1,263 @@
+//! Thousands of aircraft moving smoothly over the globe (STATUS item 208, Hyper Radar HR10).
+//! Positions arrive every few seconds (zyth.net.pack's decoder gives them as tensors); the
+//! screen draws 60 or more times a second. Each aircraft is one instance of a small symbol:
+//! the vertex shader moves it along its great circle from where and when it was last reported
+//! (dead reckoning on the GPU, from heading, ground speed and vertical rate) and, when a new
+//! report lands, eases from where it was being shown to the new track over `ease` seconds. The
+//! CPU only writes the reports into one buffer when they change, so a frame costs one draw.
+//!
+//!     use scene3d.aircraft.{Aircraft}
+//!     var planes = Aircraft.new(w, capacity: 20000)
+//!     planes.update(d.tensors(), time: now)          // lat, lon, alt, heading, speed, vrate, id
+//!     w.run { f ->
+//!         globe.update(cam, f.width, f.height)
+//!         globe.draw(f, cam)
+//!         planes.draw(f, cam, globe.vp, time: now)
+//!     }
+//!     if let Some(h) = planes.pick(mx, my, f.width, f.height, cam, globe.vp, time: now) { ... }
+//!
+//! Units: lat/lon in degrees, altitude in metres above the WGS84 ellipsoid, heading in degrees
+//! clockwise from north, speed in metres per second, vertical rate in metres per second.
+//! Motion: the aircraft's normal to the ellipsoid moves along a great circle of the sphere of
+//! radius 6,371 km + altitude (so its geodetic latitude and longitude follow the great circle,
+//! within a few tenths of a percent of the distance over a few minutes), placed on the
+//! ellipsoid exactly; positions are computed in f32 relative to the eye (about a metre).
+//! Times are seconds on the program's own clock (any, given to `update` and `draw`); an
+//! aircraft is not moved more than `max_coast` seconds past its last report.
+
+use zyth.gfx
+use scene3d.pick.{Picker, Hit, pick_outputs}
+
+const COMMON: str = r"""
+struct U { vp: mat4x4f, tile: mat4x4f, eye: vec4f, t: vec4f, view: vec4f, color: vec4f, sel_color: vec4f, ground_color: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+const A: f32 = 6378137.0;
+const E2: f32 = 0.0066943799901;
+const RAD: f32 = 0.017453292519943295;
+// the symbol: wings, fuselage, tail (nose along +y), in units of half its size
+const SHAPE = array(vec2f(-1.0, -0.15), vec2f(1.0, -0.15), vec2f(0.0, 0.4),
+                    vec2f(-0.14, -0.85), vec2f(0.14, -0.85), vec2f(0.0, 1.0),
+                    vec2f(-0.45, -0.95), vec2f(0.45, -0.95), vec2f(0.0, -0.6));
+struct Place { p: vec3f, t: vec3f, alt: f32 }
+// where a report (lat, lon, alt, time; heading, speed, vertical rate) puts the aircraft at t
+fn reckon(a: vec4f, b: vec4f, now: f32) -> Place {
+    let la = a.x * RAD;
+    let lo = a.y * RAD;
+    let n0 = vec3f(cos(la) * cos(lo), cos(la) * sin(lo), sin(la));
+    let east = vec3f(-sin(lo), cos(lo), 0.0);
+    let north = cross(n0, east);
+    let h = b.x * RAD;
+    let dir = north * cos(h) + east * sin(h);
+    let dt = clamp(now - a.w, 0.0, u.view.z);
+    let alt = a.z + b.z * dt;
+    let d = b.y * dt / (6371000.0 + alt);
+    let n = n0 * cos(d) + dir * sin(d);
+    var o: Place;
+    o.t = -n0 * sin(d) + dir * cos(d);
+    o.alt = alt;
+    let s = n.z;
+    let N = A / sqrt(1.0 - E2 * s * s);
+    o.p = vec3f((N + alt) * n.x, (N + alt) * n.y, (N * (1.0 - E2) + alt) * n.z);
+    return o;
+}
+struct Shown { clip: vec4f, hidden: bool }
+// instance attributes: the report shown before (a0, a1) and the latest one (a2, a3; a3.w is
+// when it landed); corner `k` of the symbol
+fn shown(k: u32, a0: vec4f, a1: vec4f, a2: vec4f, a3: vec4f) -> Shown {
+    let now = u.t.x;
+    let fr = reckon(a0, a1, now);
+    let to = reckon(a2, a3, now);
+    let w = smoothstep(0.0, max(u.t.y, 1e-3), now - a3.w);
+    let p = mix(fr.p, to.p, w) - u.eye.xyz;
+    let tan = normalize(mix(fr.t, to.t, w));
+    var o: Shown;
+    // behind the Earth (a sphere a little inside the ellipsoid): not drawn
+    let e = u.eye.xyz;
+    let s = -dot(e, p) / max(dot(p, p), 1e-6);
+    let q = e + p * clamp(s, 0.0, 1.0);
+    o.hidden = s > 0.0 && s < 1.0 && dot(q, q) < 6350000.0 * 6350000.0;
+    let c = u.vp * vec4f(p, 1.0);
+    let c2 = u.vp * vec4f(p + tan * (0.01 * length(p) + 1.0), 1.0);
+    var dir = (c2.xy / c2.w - c.xy / c.w) * u.view.xy;
+    if (c2.w <= 0.0 || dot(dir, dir) < 1e-8) { dir = vec2f(0.0, 1.0); }
+    dir = normalize(dir);
+    let side = vec2f(dir.y, -dir.x);
+    let q2 = SHAPE[k % 9u];
+    let px = (side * q2.x + dir * q2.y) * u.t.z * 0.5;
+    o.clip = u.tile * vec4f(c.xy + px * 2.0 / u.view.xy * c.w, c.z, c.w);
+    if (o.hidden) { o.clip = vec4f(2.0, 2.0, 2.0, 1.0); }
+    return o;
+}
+"""
+
+const DRAW: str = r"""
+struct V { @builtin(position) pos: vec4f, @location(0) c: vec4f }
+@vertex fn vs(@builtin(vertex_index) k: u32, @builtin(instance_index) i: u32, @location(0) a0: vec4f, @location(1) a1: vec4f, @location(2) a2: vec4f, @location(3) a3: vec4f) -> V {
+    let s = shown(k, a0, a1, a2, a3);
+    var v: V;
+    v.pos = s.clip;
+    v.c = u.color;
+    if (a1.w > 0.5) { v.c = u.ground_color; }
+    if (f32(i) == u.t.w) { v.c = u.sel_color; }
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f { return v.c; }
+"""
+
+const PICK: str = r"""
+@group(0) @binding(1) var<uniform> id: vec4u;
+struct V { @builtin(position) pos: vec4f, @location(0) w: f32, @location(1) @interpolate(flat) i: u32 }
+@vertex fn vs(@builtin(vertex_index) k: u32, @builtin(instance_index) i: u32, @location(0) a0: vec4f, @location(1) a1: vec4f, @location(2) a2: vec4f, @location(3) a3: vec4f) -> V {
+    let s = shown(k, a0, a1, a2, a3);
+    var v: V;
+    v.pos = s.clip;
+    v.w = s.clip.w;
+    v.i = i;
+    return v;
+}
+@fragment fn fs(v: V) -> O { return out(id.x, v.i + 1u, v.w); }
+"""
+
+const IDENTITY: f64[] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+/// Floats per aircraft in the instance buffer.
+pub const FLOATS: i64 = 16
+
+/// The aircraft layer (see the module's text).
+pub struct Aircraft {
+    surface: any,
+    capacity: i64,
+    pipe: any,
+    instances: any,
+    uniforms: any,
+    pick_u: any,
+    picker: any = None,
+    pick_pipe: any = None,
+    count: i64 = 0,
+    /// the latest reports, one row an aircraft: lat, lon, alt, time, heading, speed, vrate, flags
+    state: any = None,
+    ids: any = None,
+    /// pixels across the symbol
+    size: f64 = 12.0,
+    /// seconds of easing from the old track to a new report
+    ease: f64 = 2.0,
+    /// seconds an aircraft is moved past its last report at most
+    max_coast: f64 = 120.0,
+    color: f64[] = [1.0, 0.85, 0.2, 1.0],
+    ground_color: f64[] = [0.6, 0.6, 0.6, 1.0],
+    selected_color: f64[] = [1.0, 0.2, 0.9, 1.0],
+    /// the row drawn in `selected_color` (-1: none)
+    selected: i64 = -1,
+    /// how many reports the last update matched with an aircraft already shown (eased)
+    matched: i64 = 0,
+}
+
+fn col(t: any, name: str, n: i64, def: f64) -> any {
+    if let Some(x) = t.get(name) { return x.to(f32).reshape([n]) }
+    return tensor.full([n], def).to(f32)
+}
+
+impl Aircraft {
+    /// A layer on `surface` for up to `capacity` aircraft.
+    pub fn new(surface: any, capacity: i64 = 20000, size: f64 = 12.0, ease: f64 = 2.0) -> Aircraft {
+        let pipe = surface.pipeline(gfx.shader(COMMON + DRAW), buffers: [{attrs: ["f32x4", "f32x4", "f32x4", "f32x4"], instance: true}], depth: true, cull: "none")
+        return Aircraft {
+            surface: surface, capacity: capacity, pipe: pipe,
+            instances: gfx.buffer(tensor.zeros([capacity * FLOATS])),
+            uniforms: gfx.buffer([0.0; 64]), pick_u: gfx.buffer([0.0; 64]),
+            size: size, ease: ease,
+        }
+    }
+
+    /// New reports at `time`: a map of tensors of one value per aircraft (`lat`, `lon`, `alt`,
+    /// `heading`, `speed`, `vrate`, `flags` (1: on the ground) and `id`, as zyth.net.pack's
+    /// `d.tensors()` gives them; missing ones are 0, a NaN altitude counts as 0). Aircraft
+    /// whose id was there before ease from where they are shown now to the new track; new
+    /// ones appear at their report. Rows may be in any order and change between updates.
+    pub fn update(mut self, t: any, time: f64) {
+        let n = t["lat"].shape[0]
+        if n > self.capacity { panic("{n} aircraft, but the layer was made for {self.capacity}") }
+        let tm = tensor.full([n], time).to(f32)
+        var alt = col(t, "alt", n, 0.0)
+        alt = alt.where(alt.eq(alt), 0.0)
+        let fl = col(t, "flags", n, 0.0).gt(0.5).to(f32)
+        let now = tensor.stack([col(t, "lat", n, 0.0), col(t, "lon", n, 0.0), alt, tm, col(t, "heading", n, 0.0), col(t, "speed", n, 0.0), col(t, "vrate", n, 0.0), fl], axis: 1)
+        let ids = if let Some(x) = t.get("id") { x.to(i64).reshape([n]) } else { tensor.arange(n).to(i64) }
+        // the report shown before for each aircraft: the same id's latest report (its row in
+        // the last update), or this one
+        var before = now
+        self.matched = 0
+        if self.count > 0 && n > 0 {
+            let order = self.ids.argsort()
+            let sorted = self.ids.index_select(order)
+            let at = tensor.searchsorted(sorted, ids).clamp(0, self.count - 1)
+            let found = sorted.index_select(at).eq(ids)
+            let rows = order.index_select(at)
+            let old = self.state.index_select(rows)
+            let m = found.reshape([n, 1]).to(f32)
+            before = old * m + now * (1.0 - m)
+            self.matched = found.to(i64).sum().item()
+        }
+        // the old report keeps its own time; the new one's last float holds when it landed
+        // (the ease starts then)
+        let land = tensor.full([n, 1], time).to(f32)
+        // (the new report's flags go into the first half, which the shader reads them from)
+        if n > 0 {
+            let both = tensor.concat([before.narrow(1, 0, 7), fl.reshape([n, 1]), now.narrow(1, 0, 7), land], axis: 1)
+            self.instances.write(both.reshape([n * FLOATS]))
+        }
+        self.state = now
+        self.ids = ids
+        self.count = n
+    }
+
+    fn uniform_block(self, f: any, eye: f64[], vp: f64[], time: f64, tile: f64[], width: f64, height: f64) -> f64[] {
+        return vp + tile + [eye[0], eye[1], eye[2], 0.0] + [time, self.ease, self.size, self.selected as f64] + [width, height, self.max_coast, 0.0] + self.color + self.selected_color + self.ground_color
+    }
+
+    /// Draw every aircraft as it is at `time`, seen from `cam` (a scene3d.globe Camera: its
+    /// `eye` in ECEF metres) through `vp` (the projection times the camera's rotation, as the
+    /// globe's `vp`).
+    pub fn draw(self, f: any, cam: any, vp: f64[], time: f64) {
+        if self.count == 0 { return }
+        self.uniforms.write(self.uniform_block(f, cam.eye, vp, time, IDENTITY, f.width as f64, f.height as f64))
+        f.draw(self.pipe, vertices: [self.instances], count: 9, instances: self.count, bind: [self.uniforms])
+    }
+
+    /// The aircraft at or within a few pixels of (x, y) in a `width` x `height` view as drawn
+    /// at `time`: a Hit whose `index` is its row and `id` its id (None if there is none).
+    pub fn pick(mut self, x: f64, y: f64, width: i64, height: i64, cam: any, vp: f64[], time: f64, radius: i64 = 4) -> ?Hit {
+        if self.count == 0 { return None }
+        if self.picker == None {
+            self.picker = Picker.new(radius: radius)
+            self.pick_pipe = self.picker.surface.pipeline(gfx.shader(pick_outputs() + COMMON + PICK), buffers: [{attrs: ["f32x4", "f32x4", "f32x4", "f32x4"], instance: true}], blend: ["none", "none", "none", "none"], depth: true, cull: "none")
+        }
+        var p = self.picker
+        p.begin(x, y, width, height)
+        self.pick_u.write(self.uniform_block(None, cam.eye, vp, time, p.tile, width as f64, height as f64))
+        p.custom(self.pick_pipe, [self.instances], self.pick_u, 1, 9, self.count)
+        let h = p.finish()
+        self.picker = p
+        if let Some(hit) = h {
+            return Some(Hit { id: self.ids[hit.index].item(), index: hit.index, depth: hit.depth, x: hit.x, y: hit.y, kind: "aircraft", item: hit.index })
+        }
+        return None
+    }
+
+    /// Where row `i` is drawn at `time` (computed on the CPU as the shader does, in f64): lat,
+    /// lon, alt. For tests and labels.
+    pub fn position(self, i: i64, time: f64) -> f64[] {
+        let s: f64[] = self.state[i].to(f64).tolist().map(|v| v as f64)
+        let dt = (time - s[3]).max(0.0).min(self.max_coast)
+        let alt = s[2] + s[6] * dt
+        let la = s[0] * PI / 180.0
+        let lo = s[1] * PI / 180.0
+        let n0 = [cos(la) * cos(lo), cos(la) * sin(lo), sin(la)]
+        let east = [-sin(lo), cos(lo), 0.0]
+        let north = [n0[1] * east[2] - n0[2] * east[1], n0[2] * east[0] - n0[0] * east[2], n0[0] * east[1] - n0[1] * east[0]]
+        let h = s[4] * PI / 180.0
+        let d = s[5] * dt / (6371000.0 + alt)
+        let n = [0, 1, 2].map(|k| n0[k] * cos(d) + (north[k] * cos(h) + east[k] * sin(h)) * sin(d))
+        return [asin(n[2]) * 180.0 / PI, atan2(n[1], n[0]) * 180.0 / PI, alt]
+    }
+}

@@ -1,0 +1,340 @@
+//! storm.gpu: the labelling and a distance field on the GPU (`zyth.gfx` compute passes).
+//!
+//!     use storm.gpu.{label, field}
+//!     let lab = label(dbz, threshold: 50.0, connectivity: 26)   // = dbz.label(...), on the GPU
+//!     let f = field(dbz, g, threshold: 50.0)                    // nearest core cell of every cell
+//!     let d = f.query(points, lab, velocities)                  // [P, 2]: metres to the nearest core, its label
+//!
+//! `label` is union-find in three passes (Playne and Hawick, "A New Algorithm for Parallel
+//! Connected-Component Labelling on GPUs", 2018): every cell above the threshold starts as its
+//! own root; each cell joins its earlier neighbours with `atomicMin` on the roots (a larger
+//! root always points at a smaller one), then every cell takes its root. A component's root is
+//! its first cell in raster order, so numbering the roots in order gives exactly the CPU's
+//! labels (SciPy's numbering). `field` is the jump flooding algorithm (Rong and Tan, 2006) with
+//! one extra pass of step 1 ("JFA+1"): log2(size) + 1 passes, each cell keeping the nearest of
+//! the seeds its 26 neighbours at the step's distance know; it can miss the true nearest cell
+//! for a few cells (measured in tests/gpu_test.zyth against the exact `distance_transform`).
+
+use zyth.gfx
+use storm.{Grid}
+
+const NONE: i64 = 4294967295
+
+const LABEL_INIT: str = r"""
+@group(0) @binding(0) var<storage, read> prm: array<u32>;      // nx ny nz full
+@group(0) @binding(1) var<storage, read> thr: array<f32>;
+@group(0) @binding(2) var<storage, read> val: array<f32>;
+@group(0) @binding(3) var<storage, read_write> lab: array<u32>;
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= prm[0] || id.y >= prm[1] || id.z >= prm[2]) { return; }
+    let i = (id.z * prm[1] + id.y) * prm[0] + id.x;
+    let v = val[i];
+    if (v >= thr[0]) { lab[i] = i; } else { lab[i] = 0xffffffffu; }
+}
+""";
+
+const LABEL_MERGE: str = r"""
+@group(0) @binding(0) var<storage, read> prm: array<u32>;
+@group(0) @binding(1) var<storage, read_write> lab: array<atomic<u32>>;
+const NONE: u32 = 0xffffffffu;
+fn find(x0: u32) -> u32 {
+    var x = x0;
+    loop {
+        let p = atomicLoad(&lab[x]);
+        if (p == x) { break; }
+        x = p;
+    }
+    return x;
+}
+fn unite(a0: u32, b0: u32) {
+    var a = a0;
+    var b = b0;
+    loop {
+        a = find(a);
+        b = find(b);
+        if (a < b) {
+            let old = atomicMin(&lab[b], a);
+            if (old == b) { break; }
+            b = old;
+        } else if (b < a) {
+            let old = atomicMin(&lab[a], b);
+            if (old == a) { break; }
+            a = old;
+        } else {
+            break;
+        }
+    }
+}
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    let nx = prm[0];
+    let ny = prm[1];
+    let nz = prm[2];
+    if (id.x >= nx || id.y >= ny || id.z >= nz) { return; }
+    let i = (id.z * ny + id.y) * nx + id.x;
+    if (atomicLoad(&lab[i]) == NONE) { return; }
+    let full = prm[3] == 1u;
+    for (var dz = -1; dz <= 0; dz = dz + 1) {
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                // the neighbours before this cell in raster order
+                if (dz == 0 && (dy > 0 || (dy == 0 && dx >= 0))) { continue; }
+                let n = abs(dz) + abs(dy) + abs(dx);
+                if (!full && n != 1) { continue; }
+                let z = i32(id.z) + dz;
+                let y = i32(id.y) + dy;
+                let x = i32(id.x) + dx;
+                if (z < 0 || y < 0 || x < 0 || y >= i32(ny) || x >= i32(nx)) { continue; }
+                let j = (u32(z) * ny + u32(y)) * nx + u32(x);
+                if (atomicLoad(&lab[j]) != NONE) { unite(i, j); }
+            }
+        }
+    }
+}
+""";
+
+const LABEL_FLATTEN: str = r"""
+@group(0) @binding(0) var<storage, read> prm: array<u32>;
+@group(0) @binding(1) var<storage, read_write> lab: array<u32>;
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= prm[0] || id.y >= prm[1] || id.z >= prm[2]) { return; }
+    let i = (id.z * prm[1] + id.y) * prm[0] + id.x;
+    var x = lab[i];
+    if (x == 0xffffffffu) { return; }
+    loop {
+        let p = lab[x];
+        if (p == x) { break; }
+        x = p;
+    }
+    lab[i] = x;
+}
+""";
+
+const JFA: str = r"""
+// prm: nx ny nz step; geo: dx dy dz
+@group(0) @binding(0) var<storage, read> prm: array<u32>;
+@group(0) @binding(1) var<storage, read> geo: array<f32>;
+@group(0) @binding(2) var<storage, read> src: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dst: array<u32>;
+const NONE: u32 = 0xffffffffu;
+fn pos(c: u32) -> vec3f {
+    let nx = prm[0];
+    let ny = prm[1];
+    return vec3f(f32(c % nx) * geo[0], f32((c / nx) % ny) * geo[1], f32(c / (nx * ny)) * geo[2]);
+}
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    let nx = prm[0];
+    let ny = prm[1];
+    let nz = prm[2];
+    if (id.x >= nx || id.y >= ny || id.z >= nz) { return; }
+    let k = i32(prm[3]);
+    let i = (id.z * ny + id.y) * nx + id.x;
+    let p = pos(i);
+    var best = src[i];
+    var bd = 3.0e38;
+    if (best != NONE) { let d = pos(best) - p; bd = dot(d, d); }
+    for (var dz = -1; dz <= 1; dz = dz + 1) {
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                let z = i32(id.z) + dz * k;
+                let y = i32(id.y) + dy * k;
+                let x = i32(id.x) + dx * k;
+                if (z < 0 || y < 0 || x < 0 || z >= i32(nz) || y >= i32(ny) || x >= i32(nx)) { continue; }
+                let s = src[(u32(z) * ny + u32(y)) * nx + u32(x)];
+                if (s == NONE) { continue; }
+                let d = pos(s) - p;
+                let dd = dot(d, d);
+                if (dd < bd || (dd == bd && s < best)) { bd = dd; best = s; }
+            }
+        }
+    }
+    dst[i] = best;
+}
+""";
+
+const DISTANCES: str = r"""
+@group(0) @binding(0) var<storage, read> prm: array<u32>;
+@group(0) @binding(1) var<storage, read> geo: array<f32>;
+@group(0) @binding(2) var<storage, read> near: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+fn pos(c: u32) -> vec3f {
+    let nx = prm[0];
+    let ny = prm[1];
+    return vec3f(f32(c % nx) * geo[0], f32((c / nx) % ny) * geo[1], f32(c / (nx * ny)) * geo[2]);
+}
+@compute @workgroup_size(4, 4, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
+    let nx = prm[0];
+    let ny = prm[1];
+    if (id.x >= nx || id.y >= ny || id.z >= prm[2]) { return; }
+    let i = (id.z * ny + id.y) * nx + id.x;
+    let s = near[i];
+    if (s == 0xffffffffu) { out[i] = 3.0e38; return; }
+    out[i] = length(pos(s) - pos(i));
+}
+""";
+
+// The query: for each point (x, y, z metres in the grid's frame, t seconds ahead), the cell it
+// is in, that cell's nearest core cell and that core's motion; then the same at the point moved
+// back by the motion over t (where the storm is then, seen from the storm's frame): the
+// distance from that point to the nearest core cell's box (0 inside it) and the core's label.
+const QUERY: str = r"""
+// prm: nx ny nz points | geo: dx dy dz x0 y0 z0
+@group(0) @binding(0) var<storage, read> prm: array<u32>;
+@group(0) @binding(1) var<storage, read> geo: array<f32>;
+@group(0) @binding(2) var<storage, read> near: array<u32>;
+@group(0) @binding(3) var<storage, read> lab: array<u32>;
+@group(0) @binding(4) var<storage, read> vel: array<f32>;
+@group(0) @binding(5) var<storage, read> pts: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+const NONE: u32 = 0xffffffffu;
+fn cell_of(p: vec3f) -> u32 {
+    let nx = prm[0];
+    let ny = prm[1];
+    let nz = prm[2];
+    let i = u32(clamp(round((p.x - geo[3]) / geo[0]), 0.0, f32(nx - 1u)));
+    let j = u32(clamp(round((p.y - geo[4]) / geo[1]), 0.0, f32(ny - 1u)));
+    let k = u32(clamp(round((p.z - geo[5]) / geo[2]), 0.0, f32(nz - 1u)));
+    return (k * ny + j) * nx + i;
+}
+fn centre(c: u32) -> vec3f {
+    let nx = prm[0];
+    let ny = prm[1];
+    return vec3f(geo[3] + f32(c % nx) * geo[0], geo[4] + f32((c / nx) % ny) * geo[1], geo[5] + f32(c / (nx * ny)) * geo[2]);
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) nw: vec3u) {
+    let q = id.x + id.y * nw.x * 64u;
+    if (q >= prm[3]) { return; }
+    let p = vec3f(pts[4u * q], pts[4u * q + 1u], pts[4u * q + 2u]);
+    let t = pts[4u * q + 3u];
+    let s = near[cell_of(p)];
+    if (s == NONE) { out[2u * q] = 3.0e38; out[2u * q + 1u] = 0.0; return; }
+    let l = lab[s];
+    let back = p - vec3f(vel[2u * l] * t, vel[2u * l + 1u] * t, 0.0);
+    let s2 = near[cell_of(back)];
+    let half = vec3f(geo[0], geo[1], geo[2]) * 0.5;
+    let d = max(abs(back - centre(s2)) - half, vec3f(0.0));
+    out[2u * q] = length(d);
+    out[2u * q + 1u] = f32(lab[s2]);
+}
+""";
+
+/// The pipelines, made once.
+fn pipe(src: str) -> any = gfx.compute(gfx.shader(src), entry: "main")
+
+fn groups3(nx: i64, ny: i64, nz: i64) -> i64[] = [(nx + 3) / 4, (ny + 3) / 4, (nz + 3) / 4]
+
+fn dims(t: tensor) -> i64[] {
+    let s = t.shape
+    if s.len() == 3 { return [s[2], s[1], s[0]] }
+    if s.len() == 2 { return [s[1], s[0], 1] }
+    return [s[0], 1, 1]
+}
+
+fn u32s(xs: i64[]) -> any = gfx.buffer(tensor.from(xs).to(i64), type: "u32")
+fn f32s(xs: f64[]) -> any = gfx.buffer(tensor.from(xs, f64).to(f32), type: "f32")
+
+/// Root numbers (u32, NONE where no component) to labels 1..n in raster order of the roots,
+/// i64 in the tensor's shape.
+fn renumber(roots: tensor, shape: i64[]) -> tensor {
+    let n = roots.numel()
+    let r = roots.to(i64).reshape([n])
+    let fg = r != NONE
+    let is_root = (r == tensor.arange(n).to(i64)) & fg
+    let rank = is_root.to(i64).cumsum()
+    let safe = r.where(fg, 0)
+    return rank.index_select(safe).where(fg, 0).reshape(shape)
+}
+
+/// The roots of `t`'s components above `threshold` as a gfx buffer of u32 (cell index of each
+/// component's first cell; 0xffffffff elsewhere), on the GPU.
+pub fn roots(t: tensor, threshold: f64, connectivity: i64 = 26) -> any {
+    let d = dims(t)
+    let n = d[0] * d[1] * d[2]
+    let full = if connectivity == 26 || connectivity == 8 { 1 } else if connectivity == 6 || connectivity == 4 || connectivity == 2 { 0 } else { panic("storm.gpu.label: connectivity is 6 or 26 (4 or 8 in 2-D)") }
+    let prm = u32s([d[0], d[1], d[2], full])
+    let lab = gfx.buffer(tensor.zeros(n).to(i64), type: "u32")
+    let g = groups3(d[0], d[1], d[2])
+    let vals = t.to(f32).reshape([n]).where(t.reshape([n]) == t.reshape([n]), -3.0e38)
+    gfx.dispatch(pipe(LABEL_INIT), groups: g, bind: [prm, f32s([threshold]), gfx.buffer(vals, type: "f32"), lab])
+    gfx.dispatch(pipe(LABEL_MERGE), groups: g, bind: [prm, lab])
+    gfx.dispatch(pipe(LABEL_FLATTEN), groups: g, bind: [prm, lab])
+    return lab
+}
+
+/// `t.label(threshold:, connectivity:)` computed on the GPU: the same i64 labels.
+pub fn label(t: tensor, threshold: f64 = 50.0, connectivity: i64 = 26) -> tensor {
+    return renumber(roots(t, threshold, connectivity).read(), t.shape)
+}
+
+/// A distance field: every cell's nearest cell at or above the threshold, kept on the GPU.
+pub struct Field {
+    g: Grid,
+    /// u32 gfx buffer, a cell index per cell (0xffffffff: no cell above the threshold anywhere)
+    near: any,
+    cells: i64,
+    passes: i64,
+}
+
+/// The distance field of `t` (f32 [nz, ny, nx] on grid `g`): jump flooding on the GPU.
+pub fn field(t: tensor, g: Grid, threshold: f64 = 50.0) -> Field {
+    let n = g.nx * g.ny * g.nz
+    let vals = t.to(f32).reshape([n])
+    let seeds = tensor.arange(n).to(i64).where(vals >= threshold, NONE)
+    var a = gfx.buffer(seeds, type: "u32")
+    var b = gfx.buffer(seeds, type: "u32")
+    let geo = f32s([g.dx, g.dy, g.dz])
+    let gr = groups3(g.nx, g.ny, g.nz)
+    let big = max(g.nx, max(g.ny, g.nz))
+    var k = 1
+    while k * 2 < big { k = k * 2 }
+    var steps: i64[] = []
+    while k >= 1 { steps.push(k)  k = k / 2 }
+    steps.push(1)
+    let cs = pipe(JFA)
+    for s in steps {
+        gfx.dispatch(cs, groups: gr, bind: [u32s([g.nx, g.ny, g.nz, s]), geo, a, b])
+        let c = a
+        a = b
+        b = c
+    }
+    return Field { g: g, near: a, cells: n, passes: steps.len() }
+}
+
+impl Field {
+    /// Every cell's distance (metres, between cell centres) to its nearest cell above the
+    /// threshold: f32 [nz, ny, nx] (3e38 when there is none).
+    pub fn distances(self) -> tensor {
+        let out = gfx.buffer(tensor.zeros(self.cells).to(f32), type: "f32")
+        gfx.dispatch(pipe(DISTANCES), groups: groups3(self.g.nx, self.g.ny, self.g.nz), bind: [u32s([self.g.nx, self.g.ny, self.g.nz, 0]), f32s([self.g.dx, self.g.dy, self.g.dz]), self.near, out])
+        return out.read().reshape([self.g.nz, self.g.ny, self.g.nx])
+    }
+
+    /// The nearest cell of every cell (i64 [nz, ny, nx], -1 when there is none).
+    pub fn nearest(self) -> tensor {
+        let r = self.near.read().to(i64)
+        return r.where(r != NONE, -1).reshape([self.g.nz, self.g.ny, self.g.nx])
+    }
+
+    /// For each point of `points` (f32 [P, 4]: x, y, z metres in the grid's frame, t seconds
+    /// ahead) how far (metres) it is from the nearest core where that core will be after t
+    /// (moved by its label's motion in `velocities`, f32 [labels + 1, 2], m/s east and north; 0
+    /// inside a core cell), and that core's label: f32 [P, 2]. `labels` is i64 [nz, ny, nx]
+    /// (`label` or `t.label`) or a gfx u32 buffer of the same.
+    pub fn query(self, points: tensor, labels: any, velocities: tensor) -> tensor {
+        let p = points.shape[0]
+        let o = self.g.origin()
+        let lab = if type_of(labels).starts_with("tensor") { gfx.buffer(labels.reshape([self.cells]).to(i64), type: "u32") } else { labels }
+        let out = gfx.buffer(tensor.zeros(2 * p).to(f32), type: "f32")
+        let groups = (p + 63) / 64
+        let gx = min(groups, 32768)
+        let gy = (groups + gx - 1) / gx
+        gfx.dispatch(pipe(QUERY), groups: [gx, gy, 1], bind: [
+            u32s([self.g.nx, self.g.ny, self.g.nz, p]),
+            f32s([self.g.dx, self.g.dy, self.g.dz, o[0], o[1], o[2]]),
+            self.near, lab,
+            gfx.buffer(velocities.to(f32).reshape([velocities.numel()]), type: "f32"),
+            gfx.buffer(points.to(f32).reshape([4 * p]), type: "f32"),
+            out,
+        ])
+        return out.read().reshape([p, 2])
+    }
+}

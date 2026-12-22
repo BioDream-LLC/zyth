@@ -5,12 +5,16 @@
 //     zyth run packages/scene3d/examples/wind_globe.zyth                    a window (drag to turn, wheel to zoom)
 //     zyth run packages/scene3d/examples/wind_globe.zyth -- --png           120 frames off screen, saved as wind_globe.png
 //     zyth run packages/scene3d/examples/wind_globe.zyth -- --grib FILE     another file's 850 hPa wind (e.g. ECMWF open data)
+//     zyth run packages/scene3d/examples/wind_globe.zyth -- --gfs           today's GFS run (0.25 degree) from NOAA's open-data bucket
+//     zyth run packages/scene3d/examples/wind_globe.zyth -- --url URL       any GRIB2 file with an .idx beside it (only UGRD/VGRD at 850 mb are fetched)
 //
 // Keys: s evenly spaced streamlines, b barbs, h particle heads. Needs the grib and geo packages
 // beside scene3d (`.zyth/pkg/grib`, `.zyth/pkg/geo`; inside this repository link them to
 // ../../../grib and ../../../geo).
 use zyth.gfx
-use grib.{read, find}
+use zyth.datetime.{datetime, timezone, timedelta}
+use grib.{read, find, Message}
+use grib.remote.{fetch}
 use scene3d.globe.{Globe, GlobeControl, made_tiles}
 use scene3d.wind.{WindField}
 use scene3d.globewind.{GlobeWind, Drape, latlon_view}
@@ -19,10 +23,21 @@ use scene3d.windmarks.{EvenStreamlines, Barbs}
 let png = args().contains("--png")
 let a = args()
 var file = "packages/grib/tests/data/gfs_wind850_1p00.grib2"
+var url = ""
 for i in 0..a.len() {
     if a[i] == "--grib" && i + 1 < a.len() { file = a[i + 1] }
+    if a[i] == "--url" && i + 1 < a.len() { url = a[i + 1] }
 }
-let msgs = read(file)?
+if a.contains("--gfs") {
+    // the newest GFS analysis a few hours old (runs at 00, 06, 12, 18 UTC; each takes ~4 h to appear)
+    let t = datetime.now(timezone.utc) - timedelta(hours: 6)
+    let run = (t.hour / 6) * 6
+    let day = t.strftime("%Y%m%d")
+    let hh = if run < 10 { "0{run}" } else { "{run}" }
+    url = "https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{day}/{hh}/atmos/gfs.t{hh}z.pgrb2.0p25.f000"
+}
+let msgs: Message[] = if url != "" { fetch(url, ["UGRD:850 mb", "VGRD:850 mb"])? } else { read(file)? }
+if url != "" { print("fetched {msgs.len()} fields from {url}: {msgs[0].ni} x {msgs[0].nj}") }
 let su = find(msgs, "UGRD", level: 85000.0)?.south_up()
 let sv = find(msgs, "VGRD", level: 85000.0)?.south_up()
 let s = if png { gfx.surface(width: 1280, height: 800) } else { gfx.window(title: "wind on the globe", width: 1280, height: 800) }

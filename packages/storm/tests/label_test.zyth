@@ -1,0 +1,108 @@
+// t.label, labels.components and t.distance_transform (the stdlib's CPU versions, STATUS item
+// 214) against scipy.ndimage 1.18 on made-up smooth random fields (tests/make_reference.py
+// wrote tests/data/*.u8 and tests/reference.json): the same labels (each component numbered
+// as SciPy numbers it, checked by count and two checksums), the same cells, centroids,
+// value-weighted centroids, maxima and bounding boxes, and the same distances.
+use zyth.fs
+
+fn reference() -> any = json.parse(fs.read("tests/reference.json").unwrap()).unwrap()
+
+fn load(name: str, shape: i64[]) -> tensor = tensor.from_file("tests/data/{name}.u8", dtype: u8, shape: shape).to(f64)
+
+fn close(a: f64, b: f64, tol: f64 = 1.0e-9) -> bool = abs(a - b) <= tol * max(1.0, abs(b))
+
+fn checksums(lab: tensor) -> i64[] {
+    let n = lab.numel()
+    let idx = tensor.arange(n).to(i64) % 9973
+    let flat = lab.reshape([n])
+    return [flat.sum().item() as i64, (flat * idx).sum().item() as i64]
+}
+
+@test
+fn labels_and_components_match_scipy() {
+    let r = reference()
+    var checked = 0
+    for name in ["cube", "flat", "rough", "plane"] {
+        let shape: i64[] = r[name]["shape"].map(|x| x as i64)
+        let v = load(name, shape)
+        let rank = shape.len()
+        for (conn, c) in [("faces", if rank == 3 { 6 } else { 4 }), ("full", if rank == 3 { 26 } else { 8 })] {
+            let want = r[name][conn]
+            let lab = v.label(threshold: 50.0, connectivity: c)
+            let n = lab.max().item() as i64
+            assert(n == want["n"], "{name} {conn}: {n} components, SciPy {want["n"]}")
+            let cs = checksums(lab)
+            assert(cs[0] == want["sum"] && cs[1] == want["weighted"], "{name} {conn}: labels differ from SciPy's ({cs} against {want["sum"]}, {want["weighted"]})")
+            let comps = lab.components(v)
+            for k in 0..n {
+                let a = comps[k]
+                let b = want["components"][k]
+                assert(a.cells == b["cells"] && a.lo == b["lo"] && a.hi == b["hi"] && close(a.max, b["max"]), "{name} {conn} {k + 1}: {a} against {b}")
+                for d in 0..rank {
+                    assert(close(a.centroid[d], b["centroid"][d]) && close(a.mass_centroid[d], b["mass_centroid"][d]), "{name} {conn} {k + 1}: centroid {a.centroid} {a.mass_centroid} against {b}")
+                }
+                checked += 1
+            }
+        }
+    }
+    assert(checked == 35 + 31 + 26 + 26 + 227 + 100 + 103 + 100, "{checked} components checked")
+}
+
+@test
+fn distances_match_scipy() {
+    let r = reference()
+    for name in ["cube", "flat", "rough", "plane"] {
+        let shape: i64[] = r[name]["shape"].map(|x| x as i64)
+        let v = load(name, shape)
+        let want = r[name]["distance"]
+        let samp: f64[] = want["sampling"].map(|x| x as f64)
+        let d = v.distance_transform(threshold: 60.0, sampling: samp)
+        assert(close(d.sum().item(), want["sum"], tol: 1.0e-12) && close(d.max().item(), want["max"]), "{name}: sum {d.sum().item()} max {d.max().item()} against {want["sum"]} {want["max"]}")
+        let flat = d.reshape([d.numel()])
+        let every = want["every_499th"]
+        for (i, w) in every.enumerate() {
+            assert(close(flat[i * 499].item(), w, tol: 1.0e-12), "{name}: cell {i * 499} {flat[i * 499].item()} against {w}")
+        }
+        // the nearest cell's index gives the same distance
+        let pair = v.distance_transform(threshold: 60.0, sampling: samp, index: true)
+        let d2: tensor = pair.0
+        let idx: tensor = pair.1
+        let n = d.numel()
+        let fl = idx.reshape([n])
+        let ok = fl >= 0
+        assert(ok.all(), "{name}: every cell has a nearest cell")
+        let rank = shape.len()
+        var sq = tensor.zeros(n).to(f64)
+        var stride = 1
+        var a = tensor.arange(n).to(i64)
+        var b = fl
+        for k in 0..rank {
+            let dim = shape[rank - 1 - k]
+            let ca = (a // stride) % dim
+            let cb = (b // stride) % dim
+            let dd = (ca - cb).to(f64) * samp[rank - 1 - k]
+            sq = sq + dd * dd
+            stride = stride * dim
+        }
+        assert(((sq.sqrt() - flat).abs().max().item()) < 1.0e-9 && close(d2.sum().item(), d.sum().item()), "{name}: the nearest cells are not that far")
+    }
+}
+
+@test
+fn small_cases() {
+    // a 1-D row, a bool mask, connectivity names, NaN never counts, no components at all
+    let row = tensor.from([0.0, 55.0, 60.0, 0.0, 51.0, 0.0 / 0.0, 70.0]).to(f64)
+    assert(row.label(threshold: 50.0).tolist() == [0, 1, 1, 0, 2, 0, 3], "row")
+    let m = tensor.from([[true, false], [false, true]])
+    assert(m.label().max().item() == 2 && m.label(connectivity: "full").max().item() == 1, "bool mask")
+    let none = tensor.zeros(3, 4, 5).label(threshold: 1.0)
+    assert(none.max().item() == 0 && none.components().len() == 0, "nothing above the threshold")
+    let c = tensor.from([[0, 1, 1], [0, 0, 1]]).components(tensor.from([[0.0, 5.0, 7.0], [0.0, 0.0, 9.0]]).to(f64), cell: [2.0, 0.5])
+    assert(c.len() == 1 && c[0].cells == 3 && c[0].volume == 3.0 && c[0].max == 9.0 && c[0].max_at == [1, 2] && c[0].lo == [0, 1] && c[0].hi == [1, 2], "{c}")
+    let e = tensor.zeros(4).distance_transform()
+    assert(e.tolist().all(|x| x == 1.0 / 0.0), "an empty mask is infinitely far")
+    let y = tensor.from([1.0, -1.0, 0.0]).to(f64)
+    let x = tensor.from([0.0, 0.0, -1.0]).to(f64)
+    let a = y.atan2(x).tolist()
+    assert(a == [PI / 2.0, -PI / 2.0, PI] && tensor.from([1.0]).to(f64).asin().item() == PI / 2.0 && tensor.from([1.0]).to(f64).acos().item() == 0.0, "trigonometry {a}")
+}

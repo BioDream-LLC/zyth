@@ -1,0 +1,354 @@
+//! nexrad.grid: radar sweeps into a 3D box of cells (polar to Cartesian; STATUS item 201,
+//! Hyper Radar HR3), on the CPU (tensor operations; this module) or on the GPU (a `zyth.gfx`
+//! compute pass; `nexrad.gpu`), the two giving the same grid.
+//!
+//!     use nexrad.{read}
+//!     use nexrad.grid.{box, to_grid_cpu}
+//!     use nexrad.gpu.{to_grid, texture}
+//!     let a = read("KATX20261221_001245_V06")?
+//!     let b = read("KLGX20261221_000932_V06")?
+//!     let g = box(47.6, -123.0, nx: 300, ny: 300, nz: 30, dx: 1000.0, dz: 500.0)
+//!     let dbz = to_grid([a, b], "REF", g)?             // f32 [nz, ny, nx], NaN where nothing
+//!     let vol = texture(dbz)                           // an r16f 3D texture for scene3d's Volume
+//!
+//! The box: `nx` x `ny` cells `dx` x `dy` metres on an azimuthal equidistant plane around
+//! (`lat`, `lon`) (x east, y north), and `nz` levels from `z0` up by `dz` (metres above sea
+//! level). A cell's centre is turned into latitude and longitude, and its distance along the
+//! ground and bearing from each radar are taken on the sphere. The beam: the standard 4/3
+//! effective Earth radius for refraction (Doviak and Zrnic 2.28): from the antenna at height
+//! H, a point at ground distance s and height z is seen at elevation theta and slant range r
+//! with
+//!
+//!     phi = s / (k R),  x = (k R + h) sin phi,  y = h cos phi - 2 k R sin^2(phi / 2),  h = z - H
+//!     r = sqrt(x^2 + y^2),  theta = atan2(y, x)
+//!
+//! (the exact inverse of `geo.beam_height` and `geo.beam_ground_range`). The value: in each
+//! of the two sweeps whose elevations bracket theta, the gate at range r on the radial at the
+//! bearing, nearest (`method: "nearest"`) or bilinear in range and azimuth (`"linear"`), then
+//! linear between the two elevations; below the lowest and above the highest sweep by more
+//! than half a beam width (`beam: 0.95` degrees, the WSR-88D's) there is none. Gates with no
+//! value count as missing: a cell gets a value when the samples that have one carry at least
+//! `min_weight` (0.5) of the interpolation weight, and it is their weighted mean. Where several
+//! radars see a cell, each radar's value is weighted by 1 / (1 + (r / 1 km)^2), so the
+//! nearer radar (the lower, narrower beam) counts most (`blend: "distance"`), or the nearest
+//! radar alone (`blend: "nearest"`).
+
+use geo.{EARTH_RADIUS}
+use nexrad.{Volume, Sweep}
+
+// ------------------------------------------------------------------ inverse trigonometry on tensors
+
+/// atan of every item (f64 tensors; tensors have no atan of their own): two halvings of the
+/// angle (atan z = 2 atan(z / (1 + sqrt(1 + z^2)))) bring |z| below tan(pi / 16), where 13
+/// terms of the series are exact to the last bit or two.
+pub fn tatan(x: tensor) -> tensor {
+    let a = x.abs()
+    let inv = a > 1.0
+    var z = (a.where(inv == false, 1.0) / a.where(inv, 1.0)).where(inv, a)
+    z = z / ((z * z + 1.0).sqrt() + 1.0)
+    z = z / ((z * z + 1.0).sqrt() + 1.0)
+    let u2 = z * z
+    var s = z * 0.0 + 1.0 / 25.0
+    var n = 11
+    while n >= 0 {
+        let c = (if n % 2 == 0 { 1.0 } else { -1.0 }) / ((2 * n + 1) as f64)
+        s = s * u2 + c
+        n -= 1
+    }
+    let r = z * s * 4.0
+    let full = (r * -1.0 + PI / 2.0).where(inv, r)
+    return full.where(x >= 0.0, full * -1.0)
+}
+
+/// atan2(y, x) of every pair of items, radians in (-pi, pi].
+pub fn tatan2(y: tensor, x: tensor) -> tensor {
+    let zero = x == 0.0
+    let base = tatan(y / x.where(zero == false, 1.0))
+    let left = base + PI
+    let left2 = left.where(y >= 0.0, base - PI)
+    let side = (y * 0.0 + PI / 2.0).where(y >= 0.0, y * 0.0 - PI / 2.0)
+    let side2 = side.where(y != 0.0, y * 0.0)
+    return base.where(x > 0.0, left2.where(x < 0.0, side2))
+}
+
+/// asin of every item (radians).
+pub fn tasin(x: tensor) -> tensor = tatan2(x, (x * x * -1.0 + 1.0).clamp(0.0, 1.0).sqrt())
+
+/// Where a radar sees a point `s` metres away along the ground and `h` metres above the
+/// antenna: `[slant range (m), elevation (degrees)]`, for the effective Earth radius `k` R.
+pub fn beam_inverse(s: f64, h: f64, k: f64 = 4.0 / 3.0, radius: f64 = EARTH_RADIUS) -> f64[] {
+    let re = k * radius
+    let phi = s / re
+    let x = (re + h) * sin(phi)
+    let half = sin(phi / 2.0)
+    let y = h * cos(phi) - 2.0 * re * half * half
+    return [sqrt(x * x + y * y), atan2(y, x) * 180.0 / PI]
+}
+
+/// The box of cells.
+pub struct Box {
+    lat: f64,
+    lon: f64,
+    nx: i64,
+    ny: i64,
+    nz: i64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    /// the lowest level's height above sea level (metres)
+    z0: f64,
+}
+
+/// A box of `nx` x `ny` x `nz` cells centred on (`lat`, `lon`).
+pub fn box(lat: f64, lon: f64, nx: i64 = 200, ny: i64 = 200, nz: i64 = 20, dx: f64 = 1000.0, dy: f64 = 0.0, dz: f64 = 500.0, z0: f64 = 500.0) -> Box {
+    return Box { lat: lat, lon: lon, nx: nx, ny: ny, nz: nz, dx: dx, dy: if dy > 0.0 { dy } else { dx }, dz: dz, z0: z0 }
+}
+
+impl Box {
+    /// The cells' centres east of the centre (metres), f64 [nx].
+    pub fn xs(self) -> tensor = (tensor.arange(self.nx).to(f64) - ((self.nx - 1) as f64) / 2.0) * self.dx
+    /// north of the centre, f64 [ny]
+    pub fn ys(self) -> tensor = (tensor.arange(self.ny).to(f64) - ((self.ny - 1) as f64) / 2.0) * self.dy
+    /// heights above sea level, f64 [nz]
+    pub fn zs(self) -> tensor = tensor.arange(self.nz).to(f64) * self.dz + self.z0
+
+    /// Latitude and longitude of every column's centre: two f64 tensors [ny, nx] (the
+    /// azimuthal equidistant projection on the sphere, inverted).
+    pub fn latlons(self, radius: f64 = EARTH_RADIUS) -> tensor[] {
+        let x = self.xs().reshape([1, self.nx]) + tensor.zeros(self.ny, 1).to(f64)
+        let y = self.ys().reshape([self.ny, 1]) + tensor.zeros(1, self.nx).to(f64)
+        let d = (x * x + y * y).sqrt() / radius
+        let th = tatan2(x, y)
+        let p1 = self.lat * PI / 180.0
+        let sp2 = (d.cos() * sin(p1) + d.sin() * th.cos() * cos(p1)).clamp(-1.0, 1.0)
+        let lat = tasin(sp2)
+        let dl = tatan2(th.sin() * d.sin() * cos(p1), d.cos() - sp2 * sin(p1))
+        return [lat * (180.0 / PI), dl * (180.0 / PI) + self.lon]
+    }
+}
+
+/// One radar's sweeps of one moment, ready for gridding: values in sweep order (lowest
+/// elevation first), each sweep's radials sorted by azimuth; NaN-free (missing = -1e30).
+pub struct Prepared {
+    elev: f64[],
+    first: f64[],
+    spacing: f64[],
+    gates: i64[],
+    radials: i64[],
+    max_gap: f64[],
+    val_at: i64[],
+    az_at: i64[],
+    values: tensor,
+    azimuths: tensor,
+    antenna: f64,
+    lat: f64,
+    lon: f64,
+}
+
+const MISSING: f64 = -1.0e30
+
+pub fn prepare(v: Volume, moment: str) -> Result<Prepared, str> {
+    let sw = v.sweeps_of(moment)
+    if sw.len() == 0 { return Err("the {v.site} volume has no {moment}") }
+    var p = Prepared { elev: [], first: [], spacing: [], gates: [], radials: [], max_gap: [], val_at: [], az_at: [], values: tensor.zeros(0).to(f32), azimuths: tensor.zeros(0).to(f32), antenna: v.antenna_height(), lat: v.lat, lon: v.lon }
+    var vals: tensor[] = []
+    var azs: tensor[] = []
+    var nv = 0
+    var na = 0
+    for s in sw {
+        let m = s.moment(moment)?
+        let order = tensor.argsort(s.azimuths)
+        let d = m.data().index_select(order)
+        let ok = d == d
+        vals.push(d.where(ok, MISSING).reshape(s.radials * m.gates).to(f32))
+        azs.push(s.azimuths.index_select(order).to(f32))
+        p.elev.push(s.elevation)
+        p.first.push(m.first)
+        p.spacing.push(m.spacing)
+        p.gates.push(m.gates)
+        p.radials.push(s.radials)
+        p.max_gap.push(2.0 * (if s.az_spacing > 0.0 { s.az_spacing } else { 360.0 / (s.radials as f64) }))
+        p.val_at.push(nv)
+        p.az_at.push(na)
+        nv += s.radials * m.gates
+        na += s.radials
+    }
+    p.values = tensor.concat(vals)
+    p.azimuths = tensor.concat(azs)
+    return Ok(p)
+}
+
+/// Each column's ground distance (metres) and bearing (degrees) from a radar: f64 [ny, nx].
+pub fn columns(g: Box, lat: f64, lon: f64, radius: f64) -> tensor[] {
+    let ll = g.latlons(radius)
+    let p1 = lat * PI / 180.0
+    let p2 = ll[0] * (PI / 180.0)
+    let dl = (ll[1] - lon) * (PI / 180.0)
+    let a = ((p2 - p1) / 2.0).sin()
+    let b = (dl / 2.0).sin()
+    let h = (a * a + p2.cos() * cos(p1) * b * b).clamp(0.0, 1.0)
+    let s = tasin(h.sqrt()) * (2.0 * radius)
+    let brg = tatan2(dl.sin() * p2.cos(), p2.sin() * cos(p1) - p2.cos() * dl.cos() * sin(p1)) * (180.0 / PI)
+    return [s, (brg + 360.0) % 360.0]
+}
+
+// ------------------------------------------------------------------ the CPU version
+
+/// One sweep's sample for every cell: [sum of w * v, weight with a value, all weight], each
+/// f64 [cells]; `r`, `az` the cells' slant ranges and bearings.
+fn sample_sweep(p: Prepared, k: i64, r: tensor, az: tensor, linear: bool) -> tensor[] {
+    let n = p.radials[k]
+    let gates = p.gates[k]
+    let azs = p.azimuths[p.az_at[k]..p.az_at[k] + n].to(f64)
+    let vals = p.values[p.val_at[k]..p.val_at[k] + n * gates]
+    let cells = r.shape[0]
+    let zero = tensor.zeros(cells).to(f64)
+    // azimuth: the radial at or before the bearing (wrapping round), and the one after
+    let j_after = tensor.searchsorted(azs, az, right: true)
+    let j0 = (j_after - 1 + n) % n
+    let j1 = j_after % n
+    let a0 = azs.index_select(j0)
+    let a1 = azs.index_select(j1)
+    let d0 = (az - a0 + 360.0) % 360.0
+    let d1 = (a1 - az + 360.0) % 360.0
+    let gap = d0 + d1
+    let maxgap = p.max_gap[k]
+    // range
+    let q = (r - p.first[k]) / p.spacing[k]
+    var rows: tensor[] = []
+    var wts: tensor[] = []
+    if linear {
+        let i0f = q.floor()
+        let t = q - i0f
+        let below = i0f < 0.0
+        let above = i0f >= ((gates - 1) as f64)
+        let inside = (q >= -0.5) & (q <= (gates as f64) - 0.5)
+        let ia = i0f.clamp(0.0, ((gates - 1) as f64))
+        let ib = (i0f + 1.0).clamp(0.0, ((gates - 1) as f64))
+        let edge = below | above
+        let tr = t.where(edge == false, 0.0)
+        let ia2 = ia.where(below == false, 0.0)
+        let wa_near = gap <= maxgap
+        let ta = (d0 / gap.clamp(1.0e-9, 1.0e9)).where(wa_near, 0.0)
+        // when the radials are too far apart, the nearer one alone (if within half the gap)
+        let use1 = (wa_near == false) & (d1 < d0)
+        let ok_far = (d0 <= maxgap / 2.0) | (d1 <= maxgap / 2.0)
+        let ta2 = ta.where(use1 == false, 1.0)
+        let okaz = wa_near | ok_far
+        let ok = inside & okaz
+        for (jj, wa) in [(j0, ta2 * -1.0 + 1.0), (j1, ta2)] {
+            for (ii, wr) in [(ia2, tr * -1.0 + 1.0), (ib, tr)] {
+                rows.push(jj * gates + ii.to(i64))
+                wts.push((wa * wr).where(ok, 0.0))
+            }
+        }
+    } else {
+        let i = q.round()
+        let inside = (i >= 0.0) & (i <= ((gates - 1) as f64))
+        let near0 = d0 <= d1
+        let jj = j0.where(near0, j1)
+        let dd = d0.where(near0, d1)
+        let ok = inside & (dd <= maxgap / 2.0)
+        rows.push(jj * gates + i.clamp(0.0, ((gates - 1) as f64)).to(i64))
+        wts.push(zero.where(ok == false, 1.0))
+    }
+    var s = zero
+    var wv = zero
+    var wall = zero
+    for m in 0..rows.len() {
+        let v = vals.index_select(rows[m]).to(f64)
+        let has = v > -1.0e29
+        let w = wts[m]
+        wall = wall + w
+        wv = wv + w.where(has, 0.0)
+        s = s + (w * v).where(has, 0.0)
+    }
+    return [s, wv, wall]
+}
+
+/// One radar's value in every cell (f64 [cells], NaN where none) and its slant range.
+fn radar_cpu(p: Prepared, g: Box, linear: bool, k: f64, radius: f64, beam: f64, min_weight: f64) -> tensor[] {
+    let col = columns(g, p.lat, p.lon, radius)
+    let cells = g.nz * g.ny * g.nx
+    let s = (col[0].reshape([1, g.ny, g.nx]) + tensor.zeros(g.nz, 1, 1).to(f64)).reshape(cells)
+    let az = (col[1].reshape([1, g.ny, g.nx]) + tensor.zeros(g.nz, 1, 1).to(f64)).reshape(cells)
+    let h = (g.zs().reshape([g.nz, 1, 1]) + tensor.zeros(1, g.ny, g.nx).to(f64)).reshape(cells) - p.antenna
+    let re = k * radius
+    let phi = s / re
+    let x = (h + re) * phi.sin()
+    let half = (phi / 2.0).sin()
+    let y = h * phi.cos() - half * half * (2.0 * re)
+    let r = (x * x + y * y).sqrt()
+    let theta = tatan2(y, x) * (180.0 / PI)
+    let ns = p.elev.len()
+    let zero = tensor.zeros(cells).to(f64)
+    var sum = zero
+    var wv = zero
+    var wall = zero
+    let lo = p.elev[0]
+    let hi = p.elev[ns - 1]
+    let seen = (theta >= lo - beam / 2.0) & (theta <= hi + beam / 2.0)
+    for kk in 0..ns {
+        // this sweep's weight in each cell: linear between it and its neighbours
+        let e = p.elev[kk]
+        var w = zero
+        if kk + 1 < ns {
+            let up = p.elev[kk + 1]
+            let t = (theta - e) / (up - e)
+            w = w + (t * -1.0 + 1.0).where((theta >= e) & (theta < up), 0.0)
+        } else {
+            w = w + zero.where(theta < e, 1.0)
+        }
+        if kk > 0 {
+            let dn = p.elev[kk - 1]
+            let t = (theta - dn) / (e - dn)
+            w = w + t.where((theta >= dn) & (theta < e), 0.0)
+        } else {
+            w = w + zero.where(theta >= e, 1.0)
+        }
+        w = w.where(seen, 0.0)
+        if (w > 0.0).to(i64).sum().item() == 0 { continue }
+        let part = sample_sweep(p, kk, r, az, linear)
+        sum = sum + part[0] * w
+        wv = wv + part[1] * w
+        wall = wall + part[2] * w
+    }
+    let ok = (wall > 0.0) & (wv >= wall * min_weight) & (wv > 0.0)
+    let nan = zero / 0.0
+    return [(sum / wv.where(ok, 1.0)).where(ok, nan), r]
+}
+
+pub fn check_args(method: str, blend: str) -> Result<bool, str> {
+    if method != "nearest" && method != "linear" { return Err("method is \"nearest\" or \"linear\", not \"{method}\"") }
+    if blend != "distance" && blend != "nearest" { return Err("blend is \"distance\" or \"nearest\", not \"{blend}\"") }
+    return Ok(method == "linear")
+}
+
+/// The grid on the CPU: f32 [nz, ny, nx], NaN where no radar has a value.
+pub fn to_grid_cpu(vols: Volume[], moment: str, g: Box, method: str = "linear", blend: str = "distance", k: f64 = 4.0 / 3.0, radius: f64 = EARTH_RADIUS, beam: f64 = 0.95, min_weight: f64 = 0.5) -> Result<tensor, str> {
+    let linear = check_args(method, blend)?
+    let cells = g.nz * g.ny * g.nx
+    let zero = tensor.zeros(cells).to(f64)
+    var acc = zero
+    var wsum = zero
+    var best = zero + 1.0e30
+    var nearest = zero / 0.0
+    for v in vols {
+        let p = prepare(v, moment)?
+        let out = radar_cpu(p, g, linear, k, radius, beam, min_weight)
+        let val = out[0]
+        let has = val == val
+        let rk = out[1] / 1000.0
+        let w = (rk * rk + 1.0).reciprocal().where(has, 0.0)
+        acc = acc + (val * w).where(has, 0.0)
+        wsum = wsum + w
+        let closer = has & (out[1] < best)
+        nearest = val.where(closer, nearest)
+        best = out[1].where(closer, best)
+    }
+    let ok = wsum > 0.0
+    let mean = (acc / wsum.where(ok, 1.0)).where(ok, zero / 0.0)
+    let res = if blend == "nearest" { nearest } else { mean }
+    return Ok(res.to(f32).reshape([g.nz, g.ny, g.nx]))
+}
+

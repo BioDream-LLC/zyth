@@ -1,0 +1,107 @@
+//! storm.route: how close flights will come to moving storm cores (Hyper Radar HR17).
+//!
+//!     use geo.routes.{ahead}
+//!     use storm.route.{points, near_cpu, hazards}
+//!     let a = ahead(lat, lon, dest_lat, dest_lon, speed, alt, n: 60, step: 60.0)   // [F, 60]
+//!     let pts = points(g, a)                          // f32 [F * 60, 4]: x, y, z, t
+//!     let f = storm.gpu.field(dbz, g, threshold: 50.0)  // once per scan
+//!     let d = f.query(pts, labels, tr.velocities())   // [P, 2] metres, core label (GPU)
+//!     let h = hazards(d, a, within: 10000.0)           // per flight: first sample within 10 km
+//!
+//! The storms move: a sample t seconds ahead is compared with the cores where they will be
+//! then, each core moved by its track's motion (`Tracker.velocities`). Since the cores are
+//! one field, the motion is taken from the core nearest the sample now, and the sample is moved
+//! back by that core's motion over t (the same as moving the core forward); the distance is
+//! to the nearest core cell's box (0 inside it). `near_cpu` does the same with the exact
+//! distance transform; storm.gpu's field comes from jump flooding (equal for 99.99% of cells).
+
+use storm.{Grid}
+use geo.routes.{Ahead}
+
+/// The samples of `a` as points in grid `g`'s frame: f32 [flights * samples, 4] (x, y, z
+/// metres, t seconds ahead), flight by flight.
+pub fn points(g: Grid, a: Ahead) -> tensor {
+    let xy = g.xy(a.lat, a.lon)
+    let n = a.lat.numel()
+    return tensor.stack([xy[0].reshape([n]), xy[1].reshape([n]), a.alt.reshape([n]), a.t.reshape([n])], axis: 1).to(f32)
+}
+
+/// The nearest cells of the field of `dbz` (at or above `threshold`), on the CPU: i64 flat
+/// indices [cells], -1 where there is none (the exact distance transform's).
+pub fn nearest_cpu(dbz: tensor, g: Grid, threshold: f64 = 50.0) -> tensor {
+    let pair = dbz.distance_transform(threshold: threshold, sampling: [g.dz, g.dy, g.dx], index: true)
+    let idx: tensor = pair.1
+    return idx.reshape([g.nx * g.ny * g.nz])
+}
+
+fn cell_of(g: Grid, x: tensor, y: tensor, z: tensor) -> tensor {
+    let o = g.origin()
+    let i = ((x - o[0]) / g.dx).round().clamp(0.0, (g.nx - 1) as f64).to(i64)
+    let j = ((y - o[1]) / g.dy).round().clamp(0.0, (g.ny - 1) as f64).to(i64)
+    let k = ((z - o[2]) / g.dz).round().clamp(0.0, (g.nz - 1) as f64).to(i64)
+    return (k * g.ny + j) * g.nx + i
+}
+
+/// `Field.query` on the CPU: f32 [P, 2] (metres to the nearest core where it will be, its
+/// label), from `nearest` (`nearest_cpu`, or a field's `nearest()` flattened).
+pub fn near_cpu(g: Grid, nearest: tensor, points: tensor, labels: tensor, velocities: tensor) -> tensor {
+    let p = points.shape[0]
+    let pts = points.to(f64)
+    let x = pts.select(1, 0)
+    let y = pts.select(1, 1)
+    let z = pts.select(1, 2)
+    let t = pts.select(1, 3)
+    let near = nearest.reshape([nearest.numel()])
+    let lab = labels.reshape([labels.numel()]).to(i64)
+    let vel = velocities.to(f64)
+    let s = near.index_select(cell_of(g, x, y, z))
+    let has = s >= 0
+    let l = lab.index_select(s.clamp(0, near.numel() - 1))
+    let v = vel.index_select(l)
+    let bx = x - v.select(1, 0) * t
+    let by = y - v.select(1, 1) * t
+    let s2 = near.index_select(cell_of(g, bx, by, z)).clamp(0, near.numel() - 1)
+    let o = g.origin()
+    let ci = s2 % g.nx
+    let cj = (s2 // g.nx) % g.ny
+    let ck = s2 // (g.nx * g.ny)
+    let dx = ((bx - (ci.to(f64) * g.dx + o[0])).abs() - g.dx / 2.0).clamp(0.0, 1.0e30)
+    let dy = ((by - (cj.to(f64) * g.dy + o[1])).abs() - g.dy / 2.0).clamp(0.0, 1.0e30)
+    let dz = ((z - (ck.to(f64) * g.dz + o[2])).abs() - g.dz / 2.0).clamp(0.0, 1.0e30)
+    let d = (dx * dx + dy * dy + dz * dz).sqrt().where(has, 3.0e38)
+    let l2 = lab.index_select(s2).to(f64).where(has, 0.0)
+    return tensor.stack([d, l2], axis: 1).to(f32)
+}
+
+/// What a flight will meet.
+pub struct Hazard {
+    flight: i64,
+    /// the first sample within reach, its time (seconds ahead) and distance (metres)
+    sample: i64,
+    t: f64,
+    distance: f64,
+    /// the core's label in the latest scan (its track: `Tracker.tracks` with that label)
+    label: i64,
+    lat: f64,
+    lon: f64,
+}
+
+/// The flights whose route comes within `within` metres of a core (`d` from `query` or
+/// `near_cpu`, flight by flight as `points` lays them out): the first such sample of each.
+pub fn hazards(d: tensor, a: Ahead, within: f64 = 10000.0) -> Hazard[] {
+    let f = a.lat.shape[0]
+    let n = a.lat.shape[1]
+    let dist = d.select(1, 0).reshape([f, n]).to(f64)
+    let close = dist <= within
+    var out: Hazard[] = []
+    let rows = close.to(i64).sum(axis: 1) > 0
+    if !rows.any() { return out }
+    let ids = rows.nonzero().reshape([-1]).tolist()
+    let lab = d.select(1, 1).reshape([f, n])
+    for fl in ids {
+        let row = close[fl].to(i64)
+        let s = row.argmax()
+        out.push(Hazard { flight: fl, sample: s, t: a.t[fl, s].item(), distance: dist[fl, s].item(), label: lab[fl, s].item() as i64, lat: a.lat[fl, s].item(), lon: a.lon[fl, s].item() })
+    }
+    return out
+}

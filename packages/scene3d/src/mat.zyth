@@ -83,6 +83,16 @@ pub fn ortho(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) 
 }
 
 /// The 3 x 3 part of `m`, inverted and transposed, as a 4 x 4 matrix (turns normals).
+/// The determinant of a 4 x 4 (column-major) matrix's upper 3 x 3: negative for a mirroring
+/// transform (an odd number of negative scales).
+pub fn det3(m: f64[]) -> f64 =
+    m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2])
+
+/// Whether a model matrix mirrors (its determinant is negative): its triangles then wind the
+/// other way on screen, and what the GPU calls their front face is their back (glTF 2.0
+/// 3.7.2.1).
+pub fn mirrored(m: f64[]) -> bool = det3(m) < 0.0
+
 pub fn normal_matrix(m: f64[]) -> f64[] {
     let a = [m[0], m[1], m[2], 0.0, m[4], m[5], m[6], 0.0, m[8], m[9], m[10], 0.0, 0.0, 0.0, 0.0, 1.0]
     return transpose(invert(a))

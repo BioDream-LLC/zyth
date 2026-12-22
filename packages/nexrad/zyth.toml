@@ -1,0 +1,9 @@
+[project]
+name = "nexrad"
+version = "0.1.0"
+description = "Read NEXRAD Level II weather radar volumes (message 31 and the older message 1, messages 2 and 5, real-time chunks) into tensors, and grid sweeps into a 3D box on the GPU or the CPU (needs the geo package beside it)"
+
+[dependencies]
+geo = { path = "../geo" }
+# only examples/radar3d.zyth draws with it
+scene3d = { path = "../scene3d" }

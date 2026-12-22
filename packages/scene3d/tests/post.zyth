@@ -6,6 +6,7 @@ use scene3d.{mul, translate, scale}
 use scene3d.mat.{quat_axis_angle, trs}
 use scene3d.pbr.{Renderer, Camera, Environment, Material, geometry}
 use scene3d.post.{Post, halton}
+use scene3d.lines.{Labels}
 
 let W = 64
 let out = gfx.surface(width: W, height: W, format: "rgba8")
@@ -190,3 +191,112 @@ for y in 2..62 {
     }
 }
 print("TAA after a move: ghost pixels {ghost} of {away} where the square is not")
+
+// 6. "neutral" against Khronos PBR Neutral as published (KhronosGroup/ToneMapping,
+// PBR_Neutral/pbrNeutral.glsl), computed by tests/ref/neutral_ref.py: near-blacks (the curve's
+// toe, 6.25 x^2 below 0.08), the shoulder and colours, read back from a half-float picture, and
+// the same curve inside the renderer (`Renderer.new(exposure:)`, an unlit material)
+let tone_in = [[0.0, 0.0, 0.0], [0.0010004043579101562, 0.0010004043579101562, 0.0010004043579101562], [0.0025005340576171875, 0.0025005340576171875, 0.0025005340576171875], [0.005001068115234375, 0.005001068115234375, 0.005001068115234375], [0.01000213623046875, 0.01000213623046875, 0.01000213623046875], [0.0200042724609375, 0.0200042724609375, 0.0200042724609375], [0.040008544921875, 0.040008544921875, 0.040008544921875], [0.05999755859375, 0.05999755859375, 0.05999755859375], [0.0789794921875, 0.0789794921875, 0.0789794921875], [0.08001708984375, 0.08001708984375, 0.08001708984375], [0.0999755859375, 0.0999755859375, 0.0999755859375], [0.199951171875, 0.199951171875, 0.199951171875], [0.5, 0.5, 0.5], [0.759765625, 0.759765625, 0.759765625], [0.7998046875, 0.7998046875, 0.7998046875], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0], [4.0, 4.0, 4.0], [16.0, 16.0, 16.0], [0.01000213623046875, 0.04998779296875, 0.199951171875], [0.0200042724609375, 0.300048828125, 0.89990234375], [1.5, 0.199951171875, 0.04998779296875], [0.0, 0.0, 0.029998779296875], [0.004001617431640625, 0.00800323486328125, 0.0020008087158203125]]
+let tone_ref = [[0.0, 0.0, 0.0], [6.2550554957852e-06, 6.2550554957852e-06, 6.2550554957852e-06], [3.9079191083146725e-05, 3.9079191083146725e-05, 3.9079191083146725e-05], [0.0001563167643325869, 0.0001563167643325869, 0.0001563167643325869], [0.0006252670573303476, 0.0006252670573303476, 0.0006252670573303476], [0.0025010682293213904, 0.0025010682293213904, 0.0025010682293213904], [0.010004272917285562, 0.010004272917285562, 0.010004272917285562], [0.022498168982565403, 0.022498168982565403, 0.022498168982565403], [0.038986001163721085, 0.038986001163721085, 0.038986001163721085], [0.04001708984375, 0.04001708984375, 0.04001708984375], [0.0599755859375, 0.0599755859375, 0.0599755859375], [0.159951171875, 0.159951171875, 0.159951171875], [0.46, 0.46, 0.46], [0.719765625, 0.719765625, 0.719765625], [0.7598046875, 0.7598046875, 0.7598046875], [0.8690909090909091, 0.8690909090909091, 0.8690909090909091], [0.96, 0.96, 0.96], [0.9832558139534884, 0.9832558139534884, 0.9832558139534884], [0.9962694300518135, 0.9962694300518135, 0.9962694300518135], [0.0006252670573303476, 0.0406109237956116, 0.1905743027018616], [0.007552459294441035, 0.27283208603118037, 0.8410592252604451], [0.9390881997502415, 0.16706927582760955, 0.07801526192723834], [0.0, 0.0, 0.029998779296875], [0.0020258289378034533, 0.006027446369444078, 2.50202219831408e-05]]
+let n_tone = tone_in.len()
+let wgsl_in = tone_in.map(|c| "vec3f({c[0]}, {c[1]}, {c[2]})").join(", ")
+let out16 = gfx.surface(width: W, height: W, format: "rgba16f")
+var post16 = Post.new(out16)
+post16.tonemap = "neutral"
+paint(post16.hdr, "var ins = array(" + wgsl_in + ");\n    return vec4f(ins[min(u32(x), {n_tone - 1}u)], 1.0);")
+let t16 = run(post16, out16)
+var tone_worst = 0.0
+var r_worst = 0.0
+for i in 0..n_tone {
+    for c in 0..3 {
+        let want = tone_ref[i][c]
+        let got = t16[10, i, c].item() as f64
+        // (half floats keep 11 bits: within 1/1000 of the value, or 1e-7 near zero)
+        tone_worst = max(tone_worst, abs(got - want) / (want * 0.001 + 1e-7))
+    }
+}
+// the renderer's own tone mapping (exposure 1), one colour at a time on a quad filling the view
+let fill = geometry([-4.0, -4.0, 0.0, 4.0, -4.0, 0.0, 4.0, 4.0, 0.0, -4.0, 4.0, 0.0], [0, 1, 2, 0, 2, 3], normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+let s16 = gfx.surface(width: 8, height: 8, format: "rgba16f")
+for i in [1, 4, 5, 7, 15, 17, 19, 20, 23] {
+    var flat = Material { base_color: tone_in[i] + [1.0], unlit: true }
+    var rr = Renderer.new(s16, cascades: 0, exposure: 1.0)
+    rr.add(fill, flat)
+    rr.prepare(Camera { eye: [0.0, 0.0, 3.0], target: [0.0, 0.0, 0.0], fov: 0.9 })
+    s16.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> rr.draw(f) }
+    let px = s16.read()
+    for c in 0..3 {
+        let want = tone_ref[i][c]
+        r_worst = max(r_worst, abs((px[4, 4, c].item() as f64) - want) / (want * 0.001 + 1e-7))
+    }
+}
+print("neutral against Khronos's curve, {n_tone} colours (near-blacks 0.001 to 0.08 included): within 1/1000 {tone_worst <= 1.0}; in the renderer, 9 colours: {r_worst <= 1.0}; 0.01 becomes {round(tone_ref[4][0], 6)}, 0.04 {round(tone_ref[6][0], 4)}, 0.08 {round(tone_ref[9][0], 4)}")
+
+// 7. TAA for a scene drawn without a depth surface (custom shaders): with neither depth nor
+// motion vectors, and with motion vectors only, the history gathers the jittered frames as
+// with depth (the still view of section 5)
+fn frame_with(mut post: Post, mut r: Renderer, out: any, cam0: Camera, motion: bool) -> any {
+    var cam = cam0
+    cam.jitter = post.jitter()
+    r.prepare(cam)
+    post.hdr.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+    if motion {
+        let mo = r.motion()
+        out.frame { f -> post.apply(f, cam, motion: mo) }
+    } else {
+        out.frame { f -> post.apply(f, cam) }
+    }
+    return out.read()
+}
+var taa_lines: str[] = []
+for motion in [false, true] {
+    var p7 = Post.new(out)
+    p7.tonemap = "none"
+    var r7 = Renderer.new(p7.hdr, cascades: 0)
+    r7.add(quad, white, model: turned)
+    let first = frame_with(mut p7, mut r7, out, camera_at(0.0), motion)
+    p7.taa = true
+    var acc7 = first
+    for _ in 0..16 { acc7 = frame_with(mut p7, mut r7, out, camera_at(0.0), motion) }
+    let e7 = err(acc7, ss)
+    let after = frame_with(mut p7, mut r7, out, camera_at(0.3), motion)
+    var ghost7 = 0
+    for y in 2..62 {
+        for x in 2..62 {
+            var empty = true
+            for dy in -2..3 {
+                for dx in -2..3 {
+                    if fresh[y + dy, x + dx, 0].item() != 0 { empty = false }
+                }
+            }
+            if empty && after[y, x, 0].item() as i64 > 8 { ghost7 += 1 }
+        }
+    }
+    taa_lines.push("{if motion { "motion vectors only" } else { "no depth, no motion" }} {round(e7 / e_plain, 1)} (below 0.5: {e7 < 0.5 * e_plain}), ghost pixels after the move {ghost7}")
+}
+print("TAA without a depth surface: {taa_lines.join("; ")}")
+
+// 8. labels before tone mapping: drawn into the HDR frame with `brightness` above 1 they
+// glow (bloom around them); drawn on the picture afterwards they do not
+var glow_at: f64[] = []
+for into_hdr in [true, false] {
+    var p8 = Post.new(out)
+    p8.bloom = 0.5
+    var names = Labels.new()
+    names.add("SUN", [0.0, 0.0, 0.0], size: 14.0, color: [1.0, 0.8, 0.3, 1.0])
+    names.brightness = if into_hdr { 8.0 } else { 1.0 }
+    let cam8 = camera_at(0.0)
+    let vp8 = cam8.steady().view_proj()
+    p8.hdr.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> if into_hdr { names.draw(f, vp8) } }
+    out.frame { f ->
+        p8.apply(f, cam8)
+        if !into_hdr { names.draw(f, vp8) }
+    }
+    let px8 = out.read()
+    let pl = names.placed[0]
+    // a pixel 6 px above the text's box (outside its halo), and the text's brightest
+    let gx = (pl.x + pl.w / 2.0) as i64
+    let gy = (pl.y - 6.0) as i64
+    glow_at.push(px8[gy, gx, 0].item() as f64)
+}
+print("labels into the HDR frame (brightness 8, bloom 0.5): glow 6 px above the text {glow_at[0] > 20.0}; drawn after tone mapping: none {glow_at[1] == 0.0}")

@@ -1,0 +1,78 @@
+//! geo.routes: great circles for many routes at once, on tensors (no loops over points): where
+//! each of thousands of flights will be over the next hour, sampled every minute.
+//!
+//!     use geo.routes.{ahead}
+//!     // 15,000 flights: position now, destination, ground speed (m/s), altitude (m)
+//!     let p = ahead(lat, lon, dest_lat, dest_lon, speed, alt, n: 60, step: 60.0)
+//!     // p.lat, p.lon, p.alt, p.t: f64 [15000, 60]; a flight stays at its destination once there
+//!
+//! The same spherical formulas as `geo.destination` and `geo.bearing` (radius `EARTH_RADIUS`),
+//! element by element in f64.
+
+use geo.{EARTH_RADIUS}
+
+/// Positions along routes: f64 tensors [flights, samples].
+pub struct Ahead {
+    lat: tensor,
+    lon: tensor,
+    alt: tensor,
+    /// seconds from now
+    t: tensor,
+    /// metres flown from the start point
+    s: tensor,
+}
+
+fn rad(x: tensor) -> tensor = x.to(f64) * (PI / 180.0)
+fn deg(x: tensor) -> tensor = x * (180.0 / PI)
+
+/// Wrap longitudes into [-180, 180).
+pub fn wrap_lons(lon: tensor) -> tensor {
+    let w = (lon + 180.0) % 360.0
+    return w.where(w >= 0.0, w + 360.0) - 180.0
+}
+
+/// Great-circle distances (metres) from point 1 to point 2, element by element (haversine).
+pub fn distances(lat1: tensor, lon1: tensor, lat2: tensor, lon2: tensor, radius: f64 = EARTH_RADIUS) -> tensor {
+    let p1 = rad(lat1)
+    let p2 = rad(lat2)
+    let a = ((p2 - p1) / 2.0).sin()
+    let b = ((rad(lon2) - rad(lon1)) / 2.0).sin()
+    let h = (a * a + p1.cos() * p2.cos() * b * b).clamp(0.0, 1.0)
+    return h.sqrt().asin() * (2.0 * radius)
+}
+
+/// Initial bearings (degrees from north, clockwise, 0 to 360) from point 1 to point 2.
+pub fn bearings(lat1: tensor, lon1: tensor, lat2: tensor, lon2: tensor) -> tensor {
+    let p1 = rad(lat1)
+    let p2 = rad(lat2)
+    let dl = rad(lon2) - rad(lon1)
+    let y = dl.sin() * p2.cos()
+    let x = p1.cos() * p2.sin() - p1.sin() * p2.cos() * dl.cos()
+    return (deg(y.atan2(x)) + 360.0) % 360.0
+}
+
+/// The points `dist` metres from (lat, lon) along the great circles starting at `bearing`
+/// (degrees), element by element (broadcast): [lat, lon].
+pub fn destinations(lat: tensor, lon: tensor, bearing: tensor, dist: tensor, radius: f64 = EARTH_RADIUS) -> tensor[] {
+    let p1 = rad(lat)
+    let th = rad(bearing)
+    let d = dist.to(f64) / radius
+    let sp2 = (p1.sin() * d.cos() + p1.cos() * d.sin() * th.cos()).clamp(-1.0, 1.0)
+    let dl = (th.sin() * d.sin() * p1.cos()).atan2(d.cos() - p1.sin() * sp2)
+    return [deg(sp2.asin()), wrap_lons(lon.to(f64) + deg(dl))]
+}
+
+/// Where each flight will be at `n` times `step` seconds apart from now (t = 0, step, ...),
+/// flying the great circle to its destination at `speed` m/s and holding `alt` (metres; a
+/// tensor [flights] or [flights, n] for a planned profile); a flight that has arrived stays
+/// at its destination.
+pub fn ahead(lat: tensor, lon: tensor, dest_lat: tensor, dest_lon: tensor, speed: tensor, alt: tensor, n: i64 = 60, step: f64 = 60.0, radius: f64 = EARTH_RADIUS) -> Ahead {
+    let f = lat.shape[0]
+    let total = distances(lat, lon, dest_lat, dest_lon, radius).reshape([f, 1])
+    let brg = bearings(lat, lon, dest_lat, dest_lon).reshape([f, 1])
+    let t = tensor.arange(n).to(f64).reshape([1, n]) * step
+    let s = (speed.to(f64).reshape([f, 1]) * t).minimum(total)
+    let p = destinations(lat.to(f64).reshape([f, 1]), lon.to(f64).reshape([f, 1]), brg, s, radius)
+    let a = if alt.rank == 1 { alt.to(f64).reshape([f, 1]) + tensor.zeros(1, n).to(f64) } else { alt.to(f64) }
+    return Ahead { lat: p[0], lon: p[1], alt: a, t: t + tensor.zeros(f, 1).to(f64), s: s }
+}

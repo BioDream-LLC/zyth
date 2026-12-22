@@ -1,0 +1,186 @@
+// geo.pmtiles (item 209). The archives in data/ were written by the `pmtiles` Python package
+// 3.8 (make_pmtiles.py) and its readings are the reference (pmtiles_reference.zyth).
+use zyth.fs
+use zyth.gzip
+use zyth.media
+use geo.pmtiles.{PMTiles, Entry, TileData, open, open_with, bytes_reader, zxy_to_tileid, tileid_to_zxy, parse_directory, directory_bytes, find_entry, build, parse_header}
+use geo.tests.pmtiles_reference.{PMTILES}
+
+fn reference() -> any = json.parse(PMTILES).unwrap()
+
+/// The archive's header and every tile (or the sample) as the Python package read them.
+fn same_as_python(name: str, want: any) {
+    var pm = open("tests/data/{name}.pmtiles").unwrap()
+    let h = pm.header
+    let wh = want["header"]
+    assert(h.root_offset == wh["root_offset"] && h.root_length == wh["root_length"], "{name} root")
+    assert(h.metadata_offset == wh["metadata_offset"] && h.metadata_length == wh["metadata_length"], "{name} metadata")
+    assert(h.leaf_offset == wh["leaf_directory_offset"] && h.leaf_length == wh["leaf_directory_length"], "{name} leaves")
+    assert(h.data_offset == wh["tile_data_offset"] && h.data_length == wh["tile_data_length"], "{name} data")
+    assert(h.addressed_tiles == wh["addressed_tiles_count"] && h.tile_entries == wh["tile_entries_count"] && h.tile_contents == wh["tile_contents_count"], "{name} counts")
+    assert(h.clustered == wh["clustered"] && h.internal_compression == wh["internal_compression"] && h.tile_compression == wh["tile_compression"] && h.tile_type == wh["tile_type"], "{name} kinds {h.tile_type} {wh["tile_type"]}")
+    assert(h.min_zoom == wh["min_zoom"] && h.max_zoom == wh["max_zoom"] && h.center_zoom == wh["center_zoom"], "{name} zooms")
+    assert(h.bounds == [wh["min_lon_e7"] / 10000000.0, wh["min_lat_e7"] / 10000000.0, wh["max_lon_e7"] / 10000000.0, wh["max_lat_e7"] / 10000000.0], "{name} bounds {h.bounds}")
+    assert(pm.metadata().unwrap() == want["metadata"], "{name} metadata")
+    for t in want["tiles"] {
+        let b = pm.tile_raw(t["z"], t["x"], t["y"]).unwrap().unwrap()
+        assert(b.len() == t["len"] && gzip.crc32(b) == t["crc"], "{name} tile {t}")
+    }
+    for a in want["absent"] {
+        assert(pm.tile(a[0], a[1], a[2]).unwrap().is_none(), "{name} tile {a} should be absent")
+    }
+    // every entry, leaf directories followed: the same count and CRC sum
+    var count = 0
+    var crcs = 0
+    var mem = open_with(bytes_reader(fs.read_bytes("tests/data/{name}.pmtiles").unwrap())).unwrap()
+    for e in mem.entries().unwrap() {
+        let b = mem.tile_raw(tileid_to_zxy(e.tile_id)[0], tileid_to_zxy(e.tile_id)[1], tileid_to_zxy(e.tile_id)[2]).unwrap().unwrap()
+        count += e.run_length
+        crcs += gzip.crc32(b) * e.run_length
+    }
+    assert(count == want["count"] && crcs == want["crc_sum"], "{name}: {count} tiles, crc sum {crcs}")
+    for t in want["ids"] {
+        assert(zxy_to_tileid(t["z"], t["x"], t["y"]) == t["id"])
+        assert(tileid_to_zxy(t["id"]) == [t["z"], t["x"], t["y"]])
+    }
+}
+
+@test
+fn tile_ids_are_the_hilbert_ids_of_pmtiles() {
+    let ref = reference()
+    for t in ref["edge_ids"] {
+        let id = zxy_to_tileid(t["z"], t["x"], t["y"])
+        assert(id == t["id"], "{t} gives {id}")
+        assert(tileid_to_zxy(id) == [t["z"], t["x"], t["y"]], "{t} back")
+    }
+    // every tile of zooms 0 to 4 in order, each id once
+    var next = 0
+    var seen: map<i64, bool> = {}
+    for z in 0..5 {
+        for x in 0..(1 << z) {
+            for y in 0..(1 << z) {
+                let id = zxy_to_tileid(z, x, y)
+                assert(!seen.contains(id) && tileid_to_zxy(id) == [z, x, y])
+                seen[id] = true
+            }
+        }
+    }
+    assert(seen.len() == 341)
+}
+
+@test
+fn vector_archive_matches_the_python_reader() {
+    let ref = reference()
+    same_as_python("vector", ref["vector"])
+    var pm = open("tests/data/vector.pmtiles").unwrap()
+    let layers = pm.vector(2, 1, 3).unwrap()
+    assert(layers.len() == 2 && layers[0].name == "water" && layers[1].name == "places")
+    assert(layers[1].features[0].properties["name"] == "Isle 2-1-3" && layers[1].features[0].points == [[137.0, 323.0]], "{layers[1].features[0].points}")
+    assert(layers[0].features[0].polygons[0].len() == 2)
+    assert(pm.vector(3, 0, 0).unwrap().len() == 0)
+}
+
+@test
+fn raster_archive_matches_the_python_reader() {
+    let ref = reference()
+    same_as_python("raster", ref["raster"])
+    var pm = open("tests/data/raster.pmtiles").unwrap()
+    let img = media.image(pm.tile(1, 1, 0).unwrap().unwrap())
+    assert(img.width == 64 && img.height == 64)
+    assert(img.pixel(5, 0) == [70, 20, 15] && img.pixel(3, 3) == [255, 255, 255], "{img.pixel(5, 0)}")
+    // the four sea tiles of zoom 2 share one stored copy (a run of two and others)
+    let e = pm.entry(2, 0, 2).unwrap().unwrap()
+    assert(pm.entry(2, 1, 3).unwrap().unwrap().offset == e.offset)
+    assert(pm.vector(0, 0, 0).is_err())
+}
+
+@test
+fn leaf_directories_match_the_python_reader() {
+    let ref = reference()
+    let want = ref["leaves"]
+    assert(want["header"]["leaf_directory_length"] > 0)
+    same_as_python("leaves", want)
+    // ranges read: one for the header and root, one per leaf and tile; leaves kept
+    var pm = open("tests/data/leaves.pmtiles").unwrap()
+    let t = want["tiles"][0]
+    let _ = pm.tile(t["z"], t["x"], t["y"]).unwrap()
+    let r1 = pm.requests
+    let _ = pm.tile(t["z"], t["x"], t["y"]).unwrap()
+    assert(r1 == 3 && pm.requests == 4, "{r1} {pm.requests}")
+    // the run of 40 identical tiles along row 7
+    var ids: i64[] = []
+    for x in 100..140 { ids.push(pm.entry(12, x, 7).unwrap().unwrap().offset) }
+    assert(ids.all(|o| o == ids[0]))
+    // the same archive from bytes in memory
+    var mem = open_with(bytes_reader(fs.read_bytes("tests/data/leaves.pmtiles").unwrap()), name: "memory").unwrap()
+    assert(mem.tile_raw(t["z"], t["x"], t["y"]).unwrap().unwrap().len() == t["len"])
+}
+
+@test
+fn directories_written_and_read_back() {
+    let es = [Entry { tile_id: 0, offset: 0, length: 10, run_length: 1 }, Entry { tile_id: 5, offset: 10, length: 3, run_length: 4 }, Entry { tile_id: 9, offset: 0, length: 10, run_length: 1 }, Entry { tile_id: 700, offset: 13, length: 300, run_length: 0 }]
+    let b = directory_bytes(es)
+    let back = parse_directory(b).unwrap()
+    assert(back.len() == 4)
+    for (i, e) in back.enumerate() {
+        assert(e.tile_id == es[i].tile_id && e.offset == es[i].offset && e.length == es[i].length && e.run_length == es[i].run_length)
+    }
+    // (the second offset follows the first: written as 0)
+    assert(find_entry(es, 7).unwrap().tile_id == 5 && find_entry(es, 9).unwrap().tile_id == 9)
+    assert(find_entry(es, 10).is_none() && find_entry(es, 5000).unwrap().run_length == 0)
+    assert(parse_directory([5, 1]).is_err() && parse_header([1, 2, 3]).is_err())
+}
+
+/// geo.pmtiles.build: an archive with leaf directories, read back here; the same bytes are
+/// in data/zyth_written.pmtiles, which make_pmtiles.py reads with the Python package.
+@test
+fn archives_written_here_read_back_and_in_python() {
+    var tiles: TileData[] = []
+    var x = 3
+    for i in 0..12000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let z = 12 + (x % 3)
+        let n = 1 << z
+        let tx = (x >> 3) % n
+        let ty = (x >> 11) % n
+        tiles.push(TileData { z: z, x: tx, y: ty, data: [i % 251, (i >> 8) % 251, z] })
+    }
+    // a run of identical tiles and a repeat far away
+    for tx in 0..30 { tiles.push(TileData { z: 9, x: tx, y: 0, data: [7, 7, 7] }) }
+    tiles.push(TileData { z: 9, x: 400, y: 400, data: [7, 7, 7] })
+    // (drop the places drawn twice)
+    var seen: map<i64, bool> = {}
+    var uniq: TileData[] = []
+    for t in tiles {
+        let id = zxy_to_tileid(t.z, t.x, t.y)
+        if !seen.contains(id) {
+            seen[id] = true
+            uniq.push(t)
+        }
+    }
+    let bytes = build(uniq, tile_type: "unknown", compression: "none", metadata: {"name": "written by geo.pmtiles"}).unwrap()
+    var pm = open_with(bytes_reader(bytes)).unwrap()
+    assert(pm.header.leaf_length > 0 && pm.header.addressed_tiles == uniq.len() && pm.header.min_zoom == 9 && pm.header.max_zoom == 14, "{pm.header}")
+    assert(pm.header.tile_contents < uniq.len())
+    for t in uniq { assert(pm.tile(t.z, t.x, t.y).unwrap().unwrap() == t.data, "{t.z}/{t.x}/{t.y}") }
+    assert(pm.metadata().unwrap()["name"] == "written by geo.pmtiles")
+    // gzip-compressed tiles, root directory only
+    let small = build(uniq[0..50], tile_type: "png", metadata: {"k": [1, 2]}).unwrap()
+    var sp = open_with(bytes_reader(small)).unwrap()
+    assert(sp.header.tile_compression == "gzip" && sp.header.leaf_length == 0 && sp.header.tile_type == "png")
+    for t in uniq[0..50] { assert(sp.tile(t.z, t.x, t.y).unwrap().unwrap() == t.data) }
+    let path = "tests/data/zyth_written.pmtiles"
+    if !fs.exists(path) { fs.write(path, bytes).unwrap() }
+    assert(fs.read_bytes(path).unwrap() == bytes, "geo.pmtiles.build no longer writes the bytes in {path}")
+    // and the Python package's reading of that file
+    let ref = reference()
+    if ref.contains("zyth_written") {
+        let w = ref["zyth_written"]
+        assert(w["count"] == uniq.len() && w["header"]["leaf_directory_length"] == pm.header.leaf_length)
+        assert(w["metadata"]["name"] == "written by geo.pmtiles")
+        for t in w["tiles"] {
+            let b = pm.tile_raw(t["z"], t["x"], t["y"]).unwrap().unwrap()
+            assert(gzip.crc32(b) == t["crc"])
+        }
+    }
+}

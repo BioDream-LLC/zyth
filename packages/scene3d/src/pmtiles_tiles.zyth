@@ -1,0 +1,37 @@
+//! Map tiles and terrain for `scene3d.globe` from one PMTiles archive (geo.pmtiles, STATUS
+//! item 209): a local file or an `http(s)://` URL read with range requests. Native programs
+//! (it reads through zyth.fs and zyth.net, as `scene3d.tilenet` does).
+//!
+//!     use scene3d.globe.{Globe, elevation}
+//!     use scene3d.pmtiles_tiles.{pmtiles_tiles}
+//!     var globe = Globe.new(w, pmtiles_tiles("basemap-raster.pmtiles"),
+//!         terrain: Some(elevation(pmtiles_tiles("https://example.org/terrarium.pmtiles"), encoding: "terrarium")))
+//!
+//! Each tile's load opens its own reader on the archive's header and root directory (read
+//! once here), so loads in background tasks share nothing; a tile under a leaf directory
+//! costs one more range request. Vector archives (`mvt`) are for `scene3d.vector`, not here.
+use zyth.media
+use geo.pmtiles.{PMTiles, open}
+use scene3d.globe.{TileSource}
+
+/// A raster PMTiles archive (PNG or JPEG tiles) as a globe tile source.
+pub fn pmtiles_tiles(path_or_url: str, headers: map<str, str> = {}) -> TileSource {
+    let first = open(path_or_url, headers: headers)
+    let get = |z: i64, x: i64, y: i64| -> Result<any, str> {
+        var pm = first?
+        if pm.header.tile_type == "mvt" { return Err("{path_or_url} holds vector tiles: draw them with scene3d.vector") }
+        match pm.tile(z, x, y)? {
+            Some(b) => return Ok(media.image(b)),
+            None => return Err("{path_or_url}: no tile {z}/{x}/{y}"),
+        }
+    }
+    let host = |z: i64, x: i64, y: i64| -> str {
+        let rest = path_or_url.split("://")
+        return if rest.len() > 1 { rest[1].split("/")[0] } else { "" }
+    }
+    let max_zoom = match first {
+        Ok(pm) => pm.header.max_zoom,
+        Err(_) => 0,
+    }
+    return TileSource { kind: "url", make: get, max_zoom: max_zoom, host: host }
+}

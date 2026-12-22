@@ -1,0 +1,10 @@
+//! aviation: aviation weather and airspace data in plain Zyth.
+//!
+//! - `aviation.metar`: METAR and SPECI reports read from their text; ceiling and flight
+//!   category (VFR, MVFR, IFR, LIFR).
+//! - `aviation.taf`: TAF forecasts with their change groups, each period with a flight category.
+//! - `aviation.awc`: aviationweather.gov's data API (METARs, TAFs, SIGMETs, AIRMETs,
+//!   G-AIRMETs) and the FAA's TFRs, shapes as geo.geojson features.
+//!
+//! Airspace boundaries (FAA NASR Class B/C/D shapefiles) are read with `geo.shapefile`.
+//! The shapes need the geo package beside this one (`.zyth/pkg/geo`).

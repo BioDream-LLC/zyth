@@ -40,7 +40,9 @@ use scene3d.volume.{Volume, Distances, march_source, march_head, projection_of, 
 use scene3d.glass.{Glass, kind_shader, kind_buffers}
 
 /// The most volumes one composer draws together (16 textures a shader can read: tables, opaque
-/// distances, 4 layers and 3 for each volume).
+/// distances, 4 layers and 3 for each volume). More radars than that: mosaic them into one
+/// field first (`gfx.bricks`, `add(block, x:, y:, z:, max: true)` keeps the larger value where
+/// they overlap, as radar mosaics do), drawn by scene3d.sparse (item 220).
 pub const MAX_VOLUMES: i64 = 3
 
 /// The pipelines that peel one layer (one surface each).
@@ -106,7 +108,7 @@ impl Composer {
     /// Draw `volumes` and `glass`'s see-through things in frame `f` seen through `view`, after
     /// the opaque things (`scene`, `meshes` such as isosurfaces), all in one order.
     pub fn draw(mut self, f: any, view: f64[], aspect: f64 = 1.0, scene: any = None, meshes: any[] = [], volumes: Volume[] = [], glass: any = None, fov: f64 = 0.0) {
-        if volumes.len() > MAX_VOLUMES { panic("a Composer draws up to {MAX_VOLUMES} volumes at once, found {volumes.len()}") }
+        if volumes.len() > MAX_VOLUMES { panic("a Composer draws up to {MAX_VOLUMES} volumes at once, found {volumes.len()}; put overlapping radars into one field first (gfx.bricks with `add(..., max: true)`, drawn by scene3d.sparse)") }
         let fv = if fov > 0.0 { fov } else if scene != None { scene.fov } else { self.fov }
         let vp = mul(tiled(f, projection_of(self.reversed, fv, aspect, self.near, self.far)), view)
         let eye = eye_of(view)

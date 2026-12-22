@@ -31,7 +31,7 @@
 
 use zyth.gfx
 use scene3d.{mul, perspective, look_at, identity, Mesh}
-use scene3d.mat.{invert, normal_matrix, unit3, sub3, add3, scale3, length3, transform_point, mul_vec, ortho, dot3}
+use scene3d.mat.{invert, normal_matrix, mirrored, unit3, sub3, add3, scale3, length3, transform_point, mul_vec, ortho, dot3}
 use scene3d.shadows.{fit, Cascade}
 use scene3d.sky.{ATMOSPHERE_WGSL, multiple_scattering}
 
@@ -236,7 +236,7 @@ struct O {
     maps: vec4f,
     // texture coordinate set of base, metal/rough, normal, occlusion
     uvs: vec4f,
-    // of emissive; 3 spare
+    // of emissive; -1 for a mirrored model matrix (negative determinant), else 1; 2 spare
     uvs2: vec4f,
     // texture transforms: two rows of a 2 x 3 matrix for each of the five textures
     uvm: array<vec4f, 10>,
@@ -506,7 +506,10 @@ fn tone(c: vec3f) -> vec3f {
     let metal = clamp(o.mr.x * mr_s.b, 0.0, 1.0);
     let rough = clamp(o.mr.y * mr_s.g, 0.03, 1.0);
     var n = normalize(v.n);
-    if (!front && o.alpha.w > 0.5) { n = -n; }
+    // (a mirrored model matrix turns its triangles' winding round: what the GPU calls the
+    // front is then the back, glTF 2.0 3.7.2.1)
+    let back = front == (o.uvs2.y < 0.0);
+    if (back && o.alpha.w > 0.5) { n = -n; }
     if (o.maps.x > 0.5) {
         var t: vec3f;
         var b: vec3f;
@@ -525,7 +528,7 @@ fn tone(c: vec3f) -> vec3f {
             t = -tt * s;
             b = bb * s;
         }
-        if (!front && o.alpha.w > 0.5) { t = -t; b = -b; }
+        if (back && o.alpha.w > 0.5) { t = -t; b = -b; }
         let m = (nrm_s.xyz * 2.0 - 1.0) * vec3f(o.mr.z, o.mr.z, 1.0);
         n = normalize(t * m.x + b * m.y + n * m.z);
     }
@@ -1049,6 +1052,8 @@ pub struct Renderer {
     surface: any,
     opaque: any,
     opaque_two: any,
+    /// single-sided objects with a mirrored model matrix (their front faces wind clockwise)
+    opaque_mirror: any,
     blend: any,
     frame_u: any,
     objects: Object[] = [],
@@ -1137,13 +1142,14 @@ impl Renderer {
         let bufs = [vertex_attrs()]
         let op = surface.pipeline(sh, buffers: bufs, depth: true, cull: "back")
         let op2 = surface.pipeline(sh, buffers: bufs, depth: true, cull: "none")
+        let opm = surface.pipeline(sh, buffers: bufs, depth: true, cull: "front")
         let bl = surface.pipeline(sh, buffers: bufs, depth: true, cull: "none", blend: "alpha")
         // the BRDF table (once per renderer)
         let lut = gfx.surface(width: 64, height: 64, format: "rgba16f")
         let lp = fill_pipe(lut, BRDF_LUT_WGSL)
         lut.frame { fr -> fr.draw(lp, count: 3) }
         var r = Renderer {
-            surface: surface, opaque: op, opaque_two: op2, blend: bl,
+            surface: surface, opaque: op, opaque_two: op2, opaque_mirror: opm, blend: bl,
             frame_u: gfx.buffer([0.0; 248]),
             white: white_texture(),
             flat_normal: gfx.texture(tensor.from([[[0.5, 0.5, 1.0, 1.0]]]), linear: true),
@@ -1296,7 +1302,7 @@ impl Renderer {
             + [mode, m.alpha_cutoff, if ob.geo.skinned { 1.0 } else { 0.0 }, if m.double_sided { 1.0 } else { 0.0 }]
             + [if m.normal_texture == None { 0.0 } else { 1.0 }, if ob.geo.has_tangents { 1.0 } else { 0.0 }, if ob.geo.has_colors { 1.0 } else { 0.0 }, if ob.selected { 1.0 } else { 0.0 }]
             + [uv[0] as f64, uv[1] as f64, uv[2] as f64, uv[3] as f64]
-            + [uv[4] as f64, 0.0, 0.0, 0.0]
+            + [uv[4] as f64, if mirrored(ob.model) { -1.0 } else { 1.0 }, 0.0, 0.0]
             + uvm + prev)
     }
 
@@ -1594,7 +1600,7 @@ impl Renderer {
                 blended.push((length3(sub3(c, eye)), ob))
                 continue
             }
-            let p = if ob.mat.double_sided { self.opaque_two } else { self.opaque }
+            let p = if ob.mat.double_sided { self.opaque_two } else if mirrored(ob.model) { self.opaque_mirror } else { self.opaque }
             f.draw(p, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: ob.binding ?? self.binds(ob))
         }
         blended.sort_by_key(|x| -x.0)

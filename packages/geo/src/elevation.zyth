@@ -1,0 +1,202 @@
+//! Elevation tiles: Terrarium (Mapzen/Tilezen, the AWS open data `elevation-tiles-prod`
+//! bucket) and Mapbox Terrain-RGB pictures decoded into heights in metres, written back, and
+//! fetched by z/x/y (anonymously over HTTPS, from files, or from a PMTiles archive) with
+//! heights sampled at any latitude and longitude. scene3d's globe draws the same tiles as
+//! terrain (`elevation(url_tiles(TERRARIUM_URL), encoding: "terrarium")`, STATUS item 45).
+//!
+//!     use geo.elevation.{aws_terrarium}
+//!     var dem = aws_terrarium(cache: ".zyth/dem")
+//!     let h = dem.height_at(36.5785, -118.2923, 13)?     // Mount Whitney, about 4,420 m
+//!
+//! Terrarium: height = R * 256 + G + B / 256 - 32768 (1/256 m steps). Terrain-RGB:
+//! height = (R * 65536 + G * 256 + B) * 0.1 - 10000 (0.1 m steps). Checked against the same
+//! pictures decoded by Pillow and NumPy, and against surveyed summit heights.
+use zyth.fs
+use zyth.net
+use zyth.media
+use geo.tiles.{Tile, tile_url, tile_frac}
+use geo.pmtiles.{PMTiles}
+
+/// The Terrarium tiles of the AWS open data bucket `elevation-tiles-prod` (zooms 0 to 15,
+/// 256 px PNG; no account or key). Sources and licences: https://github.com/tilezen/joerd/blob/master/docs/attribution.md
+pub const TERRARIUM_URL: str = r"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+
+/// Heights (metres, f64 tensor `[H, W]`) of an elevation picture: PNG or JPEG bytes (a
+/// list or u8 tensor), a `media.image`, or a tensor `[H, W, 3|4]` of 0..255 colours.
+/// `encoding` "terrarium" or "terrain-rgb".
+pub fn heights(picture: any, encoding: str = "terrarium") -> Result<any, str> {
+    let tn = type_of(picture)
+    var px = picture
+    if tn.starts_with("tensor") {
+        if picture.shape.len() != 3 { return Err("elevation: a picture tensor is [H, W, 3|4], found {picture.shape}") }
+        px = picture.to(f64)
+    } else {
+        let img = if tn.starts_with("list") { media.image(picture) } else { picture }
+        if img.channels < 3 { return Err("elevation: the picture has {img.channels} channels (RGB needed)") }
+        px = (img.tensor().to(f64) * 255.0).round()
+    }
+    let r = px[:, :, 0]
+    let g = px[:, :, 1]
+    let b = px[:, :, 2]
+    if encoding == "terrarium" { return Ok(r * 256.0 + g + b / 256.0 - 32768.0) }
+    if encoding == "terrain-rgb" || encoding == "mapbox" { return Ok((r * 65536.0 + g * 256.0 + b) * 0.1 - 10000.0) }
+    return Err("elevation: unknown encoding {encoding} (terrarium or terrain-rgb)")
+}
+
+/// Heights in metres (a tensor `[H, W]`) as Terrarium colours `[H, W, 3]`, 0..255 (heights
+/// rounded to 1/256 m, -32768 to 32767.996).
+pub fn terrarium(h: any) -> any {
+    let v = ((h.to(f64) + 32768.0) * 256.0).round().clamp(0.0, 16777215.0)
+    let r = (v / 65536.0).floor()
+    let g = ((v - r * 65536.0) / 256.0).floor()
+    let b = v - r * 65536.0 - g * 256.0
+    return tensor.stack([r, g, b], axis: 2)
+}
+
+/// Heights in metres as Terrain-RGB colours `[H, W, 3]` (0.1 m steps, -10000 m up).
+pub fn terrain_rgb(h: any) -> any {
+    let v = ((h.to(f64) + 10000.0) * 10.0).round().clamp(0.0, 16777215.0)
+    let r = (v / 65536.0).floor()
+    let g = ((v - r * 65536.0) / 256.0).floor()
+    let b = v - r * 65536.0 - g * 256.0
+    return tensor.stack([r, g, b], axis: 2)
+}
+
+/// One decoded tile: its heights row by row (metres).
+pub struct HeightTile {
+    z: i64,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    values: f64[],
+}
+
+impl HeightTile {
+    /// The height at a place in the tile, `u` and `v` 0 to 1 from its west and north edges,
+    /// bilinear between pixel centres (the globe's terrain samples the same way).
+    pub fn sample(self, u: f64, v: f64) -> f64 {
+        let fx = (u * (self.width as f64) - 0.5).clamp(0.0, (self.width - 1) as f64)
+        let fy = (v * (self.height as f64) - 0.5).clamp(0.0, (self.height - 1) as f64)
+        let x0 = fx.floor() as i64
+        let y0 = fy.floor() as i64
+        let x1 = min(x0 + 1, self.width - 1)
+        let y1 = min(y0 + 1, self.height - 1)
+        let ax = fx - (x0 as f64)
+        let ay = fy - (y0 as f64)
+        let w = self.width
+        let a = self.values[y0 * w + x0] * (1.0 - ax) + self.values[y0 * w + x1] * ax
+        let b = self.values[y1 * w + x0] * (1.0 - ax) + self.values[y1 * w + x1] * ax
+        return a * (1.0 - ay) + b * ay
+    }
+
+    /// The pixel's own height (row `row`, column `col`).
+    pub fn at(self, row: i64, col: i64) -> f64 = self.values[row * self.width + col]
+
+    /// `[lowest, highest]`.
+    pub fn range(self) -> f64[] {
+        var lo = self.values[0]
+        var hi = self.values[0]
+        for v in self.values {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        return [lo, hi]
+    }
+}
+
+/// Elevation tiles from somewhere: `get(z, x, y)` gives the picture's bytes (`Result`).
+/// Decoded tiles are kept (`keep` of them).
+pub struct ElevationTiles {
+    get: any = None,
+    encoding: str = "terrarium",
+    max_zoom: i64 = 15,
+    tiles: map<str, HeightTile> = {},
+    keep: i64 = 64,
+    /// tiles fetched or read (not counting kept ones)
+    loads: i64 = 0,
+}
+
+/// Tiles from a URL template (`{z}`, `{x}`, `{y}`; `tile_url`'s other fields too) over HTTP(S):
+/// `cache` a folder for an HTTP cache (`net.http_cache`, ETag/Last-Modified answers asked
+/// again only when stale), `headers` sent with each request.
+pub fn url_elevation(template: str, encoding: str = "terrarium", max_zoom: i64 = 15, cache: str = "", headers: map<str, str> = {}) -> ElevationTiles {
+    let hc = if cache == "" { None } else { Some(net.http_cache(dir: cache)) }
+    let get = |z: i64, x: i64, y: i64| -> Result<i64[], str> {
+        let url = tile_url(template, Tile { z: z, x: x, y: y })
+        let r = match hc {
+            Some(c) => net.get(url, headers: headers, cache: c, timeout: 30),
+            None => net.get(url, headers: headers, timeout: 30),
+        }
+        if r.status != 200 { return Err("{url}: HTTP {r.status}") }
+        return Ok(r.bytes())
+    }
+    return ElevationTiles { get: get, encoding: encoding, max_zoom: max_zoom }
+}
+
+/// The AWS open data Terrarium tiles (anonymous HTTPS, zooms 0 to 15).
+pub fn aws_terrarium(cache: str = "") -> ElevationTiles = url_elevation(TERRARIUM_URL, encoding: "terrarium", max_zoom: 15, cache: cache)
+
+/// Tiles from files named by a template (`dem/{z}/{x}/{y}.png`).
+pub fn file_elevation(template: str, encoding: str = "terrarium", max_zoom: i64 = 15) -> ElevationTiles {
+    let get = |z: i64, x: i64, y: i64| -> Result<i64[], str> {
+        let p = tile_url(template, Tile { z: z, x: x, y: y })
+        let b = fs.read_bytes(p)?
+        return Ok(b)
+    }
+    return ElevationTiles { get: get, encoding: encoding, max_zoom: max_zoom }
+}
+
+/// Tiles from a PMTiles archive of elevation pictures (geo.pmtiles; for example Protomaps'
+/// `terrarium_z9.pmtiles`).
+pub fn pmtiles_elevation(pm: PMTiles, encoding: str = "terrarium") -> ElevationTiles {
+    var arch = pm
+    let get = |z: i64, x: i64, y: i64| -> Result<i64[], str> {
+        match arch.tile(z, x, y)? {
+            Some(b) => return Ok(b),
+            None => return Err("{arch.name}: no tile {z}/{x}/{y}"),
+        }
+    }
+    return ElevationTiles { get: get, encoding: encoding, max_zoom: pm.header.max_zoom }
+}
+
+impl ElevationTiles {
+    /// Tile z/x/y's heights.
+    pub fn tile(mut self, z: i64, x: i64, y: i64) -> Result<HeightTile, str> {
+        let key = "{z}/{x}/{y}"
+        if let Some(t) = self.tiles.get(key) { return Ok(t) }
+        let g = self.get
+        let bytes = g(z, x, y)?
+        self.loads += 1
+        let h = heights(bytes, encoding: self.encoding)?
+        let sh = h.shape
+        let t = HeightTile { z: z, x: x, y: y, width: sh[1], height: sh[0], values: h.reshape(-1).tolist() }
+        if self.tiles.len() >= self.keep { self.tiles = {} }
+        self.tiles[key] = t
+        return Ok(t)
+    }
+
+    /// The height (metres) at a latitude and longitude from the tile of zoom `z` holding it
+    /// (bilinear between pixel centres).
+    pub fn height_at(mut self, lat: f64, lon: f64, z: i64 = 12) -> Result<f64, str> {
+        let zz = z.clamp(0, self.max_zoom)
+        let f = tile_frac(lat, lon, zz)
+        let n = 1 << zz
+        let tx = (f[0].floor() as i64).clamp(0, n - 1)
+        let ty = (f[1].floor() as i64).clamp(0, n - 1)
+        let t = self.tile(zz, tx, ty)?
+        return Ok(t.sample(f[0] - (tx as f64), f[1] - (ty as f64)))
+    }
+
+    /// Heights along a line from (lat1, lon1) to (lat2, lon2), `n` points evenly spaced in
+    /// latitude and longitude (a terrain profile).
+    pub fn profile(mut self, lat1: f64, lon1: f64, lat2: f64, lon2: f64, n: i64 = 64, z: i64 = 12) -> Result<f64[], str> {
+        var out: f64[] = []
+        let m = max(n, 2)
+        for i in 0..m {
+            let k = (i as f64) / ((m - 1) as f64)
+            out.push(self.height_at(lat1 + (lat2 - lat1) * k, lon1 + (lon2 - lon1) * k, z)?)
+        }
+        return Ok(out)
+    }
+}

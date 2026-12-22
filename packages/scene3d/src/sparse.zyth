@@ -1,0 +1,247 @@
+//! Big sparse volumes (STATUS item 202, Hyper Radar HR4): a field such as the whole-US radar
+//! mosaic (about 7000 x 3500 x 33 cells every two minutes, roughly 3 GB as float32, mostly
+//! empty air) kept and uploaded as bricks (`gfx.bricks`: only bricks holding values, an atlas
+//! of them and an index texture of one texel a brick), stored as `r8` (dBZ in 0.5 dB steps)
+//! or `r16f`, with levels of detail, and drawn by ray marching like scene3d.volume's Volume.
+//!
+//!     use scene3d.sparse.{SparseVolume}
+//!     var b = gfx.bricks(7000, 3500, 33, brick: 8, levels: 4)
+//!     for z in 0..33 { b.add(level(z), z: z) }      // [H, W] slices, or blocks at an offset
+//!     var vol = SparseVolume.new(s, b.finish(), size: [7.0, 3.5, 0.2], z_up: true)
+//!     s.run { f -> vol.draw(f, view, aspect: f.aspect) }
+//!
+//! How it is drawn: the box's back faces are drawn; each pixel's ray is clipped to the box
+//! (and to opaque things, given `scene` or `meshes`, as Volume does). Along the ray each
+//! sample picks a level of detail from its distance: the level whose cells are about as big
+//! as a pixel there (`lod_bias` moves it; `lod: false` keeps level 0), and steps `step` of
+//! that level's cells. Each sample looks up its brick in that level's index: a brick with
+//! nothing, or nothing above the colour table's first value, is jumped over to where the ray
+//! leaves it; otherwise the value is read from the atlas, filtered linearly (each brick
+//! carries a one-cell apron of its neighbours, so filtering is seamless across bricks), and
+//! adds `1 - exp(-density alpha length)` of its table colour, front to back, until `stop`.
+
+use zyth.gfx
+use scene3d.{cube, mul}
+use scene3d.volume.{ColorTable, dbz_table, table_texture, box_model, affine_inverse, eye_of, projection_of, march_head, Distances}
+use scene3d.tiled.{tiled}
+use scene3d.{identity}
+
+const HEAD: str = r"""
+struct Lv { dims: vec4f, slots: vec4f }
+struct U { inv_vp: mat4x4f, box: mat4x4f, eye: vec4f, frame: vec4f, opt: vec4f, inv: mat4x4f, tab: vec4f, code: vec4f, lod: vec4f, lv: array<Lv, 4> }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var tables: texture_2d<f32>;
+@group(0) @binding(3) var dist: texture_2d<f32>;
+fn tcolor(tab: vec4f, row: i32, v: f32) -> vec4f {
+    let n = i32(tab.z);
+    return textureLoad(tables, vec2i(clamp(i32(floor((v - tab.x) / tab.y)), 0, n - 1), row), 0);
+}
+fn span_of(lo: vec3f, hi: vec3f, e: vec3f, d: vec3f) -> vec2f {
+    let safe = select(d, vec3f(1e-12), abs(d) < vec3f(1e-12));
+    let inv = 1.0 / safe;
+    let t0 = (lo - e) * inv;
+    let t1 = (hi - e) * inv;
+    return vec2f(max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z)), min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z)));
+}
+fn noise(q: vec2f) -> f32 { return fract(52.9829189 * fract(dot(floor(q), vec2f(0.06711056, 0.00583715)))); }
+"""
+
+// level #'s look at box point p (of the ray e + d t): x the value (-1e9: nothing), y where the
+// ray leaves the brick when it is skipped (-1: not skipped)
+const LOOK: str = r"""
+@group(0) @binding(B0) var index_#: texture_3d<f32>;
+@group(0) @binding(B1) var atlas_#: texture_3d<f32>;
+fn look_#(p: vec3f, e: vec3f, d: vec3f) -> vec2f {
+    let L = u.lv[#];
+    let dm = L.dims.xyz;
+    let bs = L.dims.w;
+    let v = clamp(p, vec3f(0.0), vec3f(1.0)) * dm;
+    let nb = vec3i(textureDimensions(index_#)) - 1;
+    let b = clamp(vec3i(floor(v / bs)), vec3i(0), nb);
+    let ent = textureLoad(index_#, b, 0).rg;
+    if (ent.x < 0.5 || ent.y < u.tab.x) {
+        let cell = bs / dm;
+        return vec2f(-1e9, span_of(vec3f(b) * cell, (vec3f(b) + 1.0) * cell, e, d).y);
+    }
+    let slot = u32(ent.x) - 1u;
+    let sx = u32(L.slots.x);
+    let sy = u32(L.slots.y);
+    let s = vec3f(f32(slot % sx), f32((slot / sx) % sy), f32(slot / (sx * sy)));
+    let a = L.slots.w;
+    let texel = s * a + 1.0 + (v - vec3f(b) * bs);
+    let raw = textureSampleLevel(atlas_#, smp, texel / vec3f(textureDimensions(atlas_#)), 0.0).r;
+    var x = raw;
+    if (u.code.z < 0.5) {
+        let c = raw * 255.0;
+        x = select(-1e9, u.code.x + (c - 1.0) * u.code.y, c >= 0.5);
+    }
+    return vec2f(x, -1.0);
+}
+"""
+
+/// The marcher for `levels` levels of detail (1 to 4).
+pub fn sparse_source(levels: i64) -> str {
+    var s = HEAD
+    var b = 4
+    for i in 0..levels {
+        s = s + LOOK.replace("B0", str(b)).replace("B1", str(b + 1)).replace("#", str(i))
+        b += 2
+    }
+    s = s + r"""
+struct V { @builtin(position) pos: vec4f }
+@vertex fn vs_box(@location(0) p: vec3f, @location(1) n: vec3f) -> V {
+    var v: V;
+    v.pos = u.box * vec4f(p, 1.0);
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let px = v.pos.xy;
+    let ndc = vec2f(px.x / u.frame.x * 2.0 - 1.0, 1.0 - px.y / u.frame.y * 2.0);
+    let q = u.inv_vp * vec4f(ndc, u.eye.w, 1.0);
+    let eye = u.eye.xyz;
+    let dir = normalize(q.xyz / q.w - eye);
+    var t_end = 3.0e38;
+    if (u.opt.z > 0.5) { t_end = textureLoad(dist, vec2i(px), 0).r; }
+    let e = (u.inv * vec4f(eye, 1.0)).xyz + 0.5;
+    let d = (u.inv * vec4f(dir, 0.0)).xyz;
+    var r = span_of(vec3f(0.0), vec3f(1.0), e, d);
+    r.x = max(r.x, 0.0);
+    r.y = min(r.y, t_end);
+    var acc = vec4f(0.0);
+    // (never taken: keeps the sampler and the tables in the bindings)
+    if (u.tab.z < -1.0) { acc = textureSampleLevel(tables, smp, vec2f(0.0), 0.0); }
+    if (r.x >= r.y) { discard; }
+    let levels = i32(u.lod.y);
+    let nl = f32(levels - 1);
+    // the step at level 0, and a pixel's width per unit of distance
+    let dt0 = u.code.w / length(d * u.lv[0].dims.xyz);
+    var t = r.x + noise(px + u.frame.zw) * u.opt.y * dt0;
+    for (var guard = 0; guard < 4096; guard++) {
+        if (t > r.y || acc.a >= u.opt.x) { break; }
+        let p = e + d * t;
+        // the level whose cells are about a pixel at this distance
+        var lf = 0.0;
+        if (u.lod.w > 0.5) { lf = clamp(floor(log2(max(t * u.lod.x / u.lod.z, 1.0)) + u.opt.w), 0.0, nl); }
+        let li = i32(lf);
+        var k = vec2f(-1e9, -1.0);
+"""
+    for i in 0..levels {
+        let line = if i == 0 { r"        if (li == #) { k = look_#(p, e, d); }" } else { r"        else if (li == #) { k = look_#(p, e, d); }" }
+        s = s + line.replace("#", str(i)) + "\n"
+    }
+    s = s + r"""
+        let dt = dt0 * exp2(lf);
+        if (k.y >= 0.0) {
+            // an empty brick: on to the first sample past it
+            t = max(k.y, t) + dt * 0.01;
+            continue;
+        }
+        if (k.x >= u.tab.x) {
+            let c = tcolor(u.tab, 0, k.x);
+            let a = 1.0 - exp(-u.tab.w * c.a * dt);
+            acc = acc + vec4f(c.rgb * a, a) * (1.0 - acc.a);
+        }
+        t = t + dt;
+    }
+    if (acc.a <= 0.0) { discard; }
+    return vec4f(acc.rgb / acc.a, acc.a);
+}
+"""
+    return s
+}
+
+/// A bricked volume in a box, drawn by ray marching (see the module's text).
+pub struct SparseVolume {
+    field: any,
+    levels: i64,
+    model: f64[],
+    inv: f64[],
+    table: ColorTable,
+    table_tex: any,
+    density: f64,
+    step: f64,
+    stop: f64,
+    pipe: any,
+    uniforms: any,
+    box: any,
+    sampler: any,
+    no_dist: any,
+    dist: Distances = Distances {},
+    fov: f64 = 0.9,
+    near: f64 = 0.05,
+    far: f64 = 200.0,
+    reversed: bool = false,
+    jitter: f64 = 0.0,
+    /// levels of detail by distance (false: level 0 everywhere)
+    lod: bool = true,
+    /// added to the level chosen by distance (1: one level coarser, faster)
+    lod_bias: f64 = 0.0,
+}
+
+impl SparseVolume {
+    /// A volume on `surface` from `field` (what a gfx.bricks `finish()` gives; up to 4 levels
+    /// are used). `table` colours the values (dBZ by default), `density` is the opacity of
+    /// alpha 1 per scene unit, `step` the distance between samples in cells of the level
+    /// used. Placement: `at`, `size`, `turn`, `z_up`, or `model`, as Volume's.
+    pub fn new(surface: any, field: any, table: ColorTable = dbz_table(), density: f64 = 4.0, step: f64 = 0.5, stop: f64 = 0.99, at: f64[] = [0.0, 0.0, 0.0], size: any = 1.0, turn: f64[] = identity(), z_up: bool = false, model: f64[] = [], jitter: f64 = 0.0, lod: bool = true, lod_bias: f64 = 0.0) -> SparseVolume {
+        let n = field["levels"].len().min(4)
+        let pipe = surface.pipeline(gfx.shader(sparse_source(n)), vertex: "vs_box", buffers: [["f32x3", "f32x3"]], cull: "front", blend: "alpha")
+        let m = if model.len() == 16 { model } else { box_model(at, size, z_up, turn) }
+        return SparseVolume {
+            field: field, levels: n, model: m, inv: affine_inverse(m), table: table, table_tex: table_texture(table),
+            density: density, step: step, stop: stop, pipe: pipe, uniforms: gfx.buffer([0.0; 112]),
+            box: gfx.buffer(cube().data), sampler: gfx.sampler(filter: "linear"),
+            no_dist: gfx.texture(tensor.from([[[60000.0, 0.0, 0.0, 1.0]]]).to(f32), format: "rgba16f"),
+            reversed: surface.depth_mode == "reversed", jitter: jitter, lod: lod, lod_bias: lod_bias,
+        }
+    }
+
+    /// Move the box (a model matrix, as `box_model` makes).
+    pub fn place(mut self, model: f64[]) {
+        self.model = model
+        self.inv = affine_inverse(model)
+    }
+
+    /// New values (another scan): what a gfx.bricks `finish()` gave, with as many levels.
+    pub fn set_field(mut self, field: any) {
+        self.field = field
+    }
+
+    /// How much GPU memory the field takes (atlases and indexes), in bytes.
+    pub fn bytes(self) -> i64 = self.field["bytes"]
+
+    /// Draw in frame `f` seen through `view`, as Volume's `draw`.
+    pub fn draw(mut self, f: any, view: f64[], aspect: f64 = 1.0, scene: any = None, meshes: any[] = [], fov: f64 = 0.0) {
+        let fv = if fov > 0.0 { fov } else if scene != None { scene.fov } else { self.fov }
+        let vp = mul(tiled(f, projection_of(self.reversed, fv, aspect, self.near, self.far)), view)
+        let eye = eye_of(view)
+        let use_dist = scene != None || meshes.len() > 0
+        let dist = if use_dist { self.dist.draw(f, eye, scene, meshes, reversed: self.reversed) } else { self.no_dist }
+        let lv = self.field["levels"]
+        // a cell of level 0 in scene units (along the box's x), and a pixel's width per unit
+        // of distance
+        let d0 = lv[0]["dims"]
+        let mx = self.model
+        let cell = sqrt(mx[0] * mx[0] + mx[1] * mx[1] + mx[2] * mx[2]) / (d0[0] as f64)
+        let pix = 2.0 * tan(fv * 0.5) / (f.height as f64)
+        let fl = self.field
+        let code = [fl["lo"], fl["step"], if fl["format"] == "r16f" { 1.0 } else { 0.0 }, self.step]
+        var levels: f64[] = []
+        for i in 0..4 {
+            let l = lv[i.min(self.levels - 1)]
+            levels = levels + [l["dims"][0] as f64, l["dims"][1] as f64, l["dims"][2] as f64, fl["brick"] as f64, l["slots"][0] as f64, l["slots"][1] as f64, l["slots"][2] as f64, (fl["brick"] + 2) as f64]
+        }
+        let t = self.table
+        let head = march_head(f, vp, mul(vp, self.model), eye, self.reversed, self.stop, self.jitter, use_dist)
+        // (opt.w: the level bias; march_head leaves it 0)
+        let h = head[0:43] + [self.lod_bias]
+        self.uniforms.write(h + self.inv + [t.lo, t.step, t.colors.len() as f64, self.density] + code + [pix, self.levels as f64, cell, if self.lod { 1.0 } else { 0.0 }] + levels)
+        var bind = [self.uniforms, self.sampler, self.table_tex, dist]
+        for i in 0..self.levels {
+            bind.push(lv[i]["index"])
+            bind.push(lv[i]["atlas"])
+        }
+        f.draw(self.pipe, vertices: [self.box], bind: bind)
+    }
+}

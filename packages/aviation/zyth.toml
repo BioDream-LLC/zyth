@@ -1,0 +1,4 @@
+[project]
+name = "aviation"
+version = "0.1.0"
+description = "Aviation weather and airspace data in plain Zyth: METAR and TAF text (flight categories), SIGMET, AIRMET, G-AIRMET and TFR shapes from aviationweather.gov and the FAA (needs the geo package beside it for shapes)"

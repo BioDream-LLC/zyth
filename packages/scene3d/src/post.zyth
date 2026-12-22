@@ -23,7 +23,9 @@
 //!   the history (1/n for the first frames, then `taa_blend`), the history reprojected by the
 //!   motion vectors where an object is seen (`motion: r.motion()`, so moving and animated
 //!   objects keep their history) and elsewhere through the depth surface and the last frame's
-//!   camera, and clamped to the colours around the pixel.
+//!   camera, and clamped to the colours around the pixel. A scene drawn with its own shaders
+//!   passes the depth of a plain depth pass (a `depth` surface), motion vectors of its own, or
+//!   neither (then the history is reprojected as if at the far plane).
 //! - Outlines: where the mask (`Renderer.mask()`: white where selected objects are seen) ends,
 //!   `outline_width` pixels wide in `outline_color`.
 //! - FXAA: the compact form of Lottes's FXAA (one pass, luma edges, a blend along the edge),
@@ -100,7 +102,7 @@ struct U { inv_vp: mat4x4f, prev_vp: mat4x4f, k: vec4f }
 @group(0) @binding(3) var depth: texture_2d<f32>;
 @group(0) @binding(4) var smp: sampler;
 // motion vectors (Renderer.motion(): xy the change of texture coordinates, a 1 where an object
-// is seen); u.k.y = 1 when they are given
+// is seen); u.k.y = 1 when they are given, u.k.z = 1 when a depth surface is
 @group(0) @binding(5) var motion: texture_2d<f32>;
 @fragment fn fs(v: VO) -> @location(0) vec4f {
     let sz = vec2i(textureDimensions(cur));
@@ -117,8 +119,9 @@ struct U { inv_vp: mat4x4f, prev_vp: mat4x4f, k: vec4f }
         }
     }
     // where this pixel was in the last frame: by its motion vector where an object is seen,
-    // else by the scene's depth through both cameras
-    let d = textureLoad(depth, p, 0).r;
+    // else by the scene's depth through both cameras (without a depth surface, as if at the
+    // far plane: exact for a still camera and for turning it, the colour clamp below for the rest)
+    let d = select(1.0, textureLoad(depth, clamp(p, vec2i(0), vec2i(textureDimensions(depth)) - 1), 0).r, u.k.z > 0.5);
     let ndc = vec4f(v.uv.x * 2.0 - 1.0, 1.0 - v.uv.y * 2.0, d, 1.0);
     let w = u.inv_vp * ndc;
     let q = u.prev_vp * vec4f(w.xyz / w.w, 1.0);
@@ -353,17 +356,24 @@ impl Post {
 
     /// Turn the HDR scene into the picture, drawn into frame `f` (of a window or surface of the
     /// same size). `camera` is the one the scene was drawn with (its jitter included); `depth`
-    /// (`Renderer.depth()`) is needed by TAA, `mask` (`Renderer.mask()`) by outlines;
-    /// `motion` (`Renderer.motion()`) lets TAA follow moving and animated objects.
+    /// (`Renderer.depth()`, or any `depth` surface a plain pass drew the scene into) lets TAA
+    /// follow the scene as the camera moves, `mask` (`Renderer.mask()`) is needed by outlines;
+    /// `motion` (`Renderer.motion()`, or any `rgba16f` surface with each pixel's change of
+    /// texture coordinates since the frame before in xy and 1 in a where it holds one) lets TAA
+    /// follow moving and animated objects. Without either TAA still keeps its history,
+    /// reprojected as if everything were far away (exact while the camera stands still or
+    /// turns), with the colour clamp for the rest.
     pub fn apply(mut self, f: any, camera: Camera = Camera { eye: [0.0, 0.0, 1.0], target: [0.0, 0.0, 0.0] }, depth: any = None, mask: any = None, motion: any = None) {
         var src = self.hdr
         if self.taa {
             // (reprojected without the jitter: the history then gathers the jittered frames)
             let vp = camera.steady().view_proj()
-            let k = if depth == None || self.prev_vp.len() == 0 { 1.0 } else { max(1.0 / ((self.frames + 1) as f64), self.taa_blend) }
+            // (history with or without a depth surface or motion vectors: a scene drawn with its
+            // own shaders gets it too)
+            let k = if self.prev_vp.len() == 0 { 1.0 } else { max(1.0 / ((self.frames + 1) as f64), self.taa_blend) }
             let prev = if self.prev_vp.len() == 0 { vp } else { self.prev_vp }
             let out = 1 - self.current
-            self.taa_u[out].write(invert(vp) + prev + [k, if motion == None { 0.0 } else { 1.0 }, 0.0, 0.0])
+            self.taa_u[out].write(invert(vp) + prev + [k, if motion == None { 0.0 } else { 1.0 }, if depth == None { 0.0 } else { 1.0 }, 0.0])
             let pp = self.taa_pipes[out]
             let u = self.taa_u[out]
             let h = self.history[self.current]

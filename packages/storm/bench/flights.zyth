@@ -1,0 +1,84 @@
+// 15,000 flights x 60 samples (one a minute for the next hour) against moving storm cores
+// (STATUS item 215): the routes on tensors (geo.routes), the distance field by jump flooding on
+// the GPU (storm.gpu) and the query of the 900,000 points there, against the same on the CPU
+// (exact distance transform). Invented storms: 40 blobs with their own motions in a 400 x 400
+// x 12 km box (1 km x 1 km x 0.5 km cells). Lines starting with `~` are timings. GPU and CPU
+// differ where a cell has two nearest core cells at the same distance (each picks one, and the
+// distance from the point itself then differs by up to a cell) or, more rarely, cores of
+// different motion (the point is moved back by the other one's motion).
+//     zyth run bench/flights.zyth            (in packages/storm; needs a build that draws)
+use storm.{grid, Grid, cores, tracker}
+use storm.gpu.{label, field}
+use storm.route.{points, nearest_cpu, near_cpu, hazards}
+use geo.routes.{ahead}
+
+fn blobs(g: Grid, t: f64, n: i64) -> tensor {
+    let o = g.origin()
+    var f = tensor.zeros(g.nz, g.ny, g.nx).to(f32) + 10.0
+    let zs = (tensor.arange(g.nz).to(f64) * g.dz + o[2]).reshape([g.nz, 1, 1])
+    let ys = (tensor.arange(g.ny).to(f64) * g.dy + o[1]).reshape([1, g.ny, 1])
+    let xs = (tensor.arange(g.nx).to(f64) * g.dx + o[0]).reshape([1, 1, g.nx])
+    for s in 0..n {
+        // fixed pseudo-random places, sizes and motions
+        let a = (s * 7919 % 1000) as f64 / 1000.0
+        let b = (s * 104729 % 1000) as f64 / 1000.0
+        let c = (s * 15485863 % 1000) as f64 / 1000.0
+        let x = (a - 0.5) * 340000.0 + (c - 0.5) * 30.0 * t
+        let y = (b - 0.5) * 340000.0 + (a - 0.5) * 30.0 * t
+        let r = 3000.0 + c * 6000.0
+        let q = ((xs - x) * (xs - x) + (ys - y) * (ys - y) + (zs - 5000.0) * (zs - 5000.0) * 4.0) / (r * r)
+        f = f.maximum((q * -15.0 + 65.0).to(f32))
+    }
+    return f
+}
+
+let g = grid(39.0, -95.0, nx: 400, ny: 400, nz: 24, dx: 1000.0, dz: 500.0, z0: 500.0)
+var tr = tracker(g)
+var dbz = blobs(g, 0.0, 40)
+tr.update(cores(dbz, g), 0.0)
+dbz = blobs(g, 300.0, 40)
+let t0 = time.now()
+let lab = label(dbz, threshold: 50.0)
+let t1 = time.now()
+let c = cores(dbz, g, labels: Some(lab))
+tr.update(c, 300.0)
+let t2 = time.now()
+print("{c.cores.len()} cores, {tr.tracks.len()} tracks, moving: {tr.tracks.filter(|t| t.speed > 1.0).len()}")
+print("~ labels on the GPU {(t1 - t0) * 1000.0:.0f} ms, cores and tracks {(t2 - t1) * 1000.0:.0f} ms")
+
+// 15,000 flights from points around the box to others, 230 m/s, 3 to 12 km up
+let nf = 15000
+let k = tensor.arange(nf).to(f64)
+let lat0 = (k * 0.6180339887 % 1.0) * 4.0 + 37.0
+let lon0 = (k * 0.7548776662 % 1.0) * 5.0 - 97.5
+let lat1 = (k * 0.5698402910 % 1.0) * 4.0 + 37.0
+let lon1 = (k * 0.8191725134 % 1.0) * 5.0 - 97.5
+let alt = (k * 0.4142135623 % 1.0) * 9000.0 + 3000.0
+let speed = tensor.ones(nf).to(f64) * 230.0
+let t3 = time.now()
+let a = ahead(lat0, lon0, lat1, lon1, speed, alt, n: 60, step: 60.0)
+let pts = points(g, a)
+let t4 = time.now()
+let f = field(dbz, g, threshold: 50.0)
+let _warm = f.distances()
+let t5 = time.now()
+let vel = tr.velocities()
+let dg = f.query(pts, lab, vel)
+let t6 = time.now()
+let dg2 = f.query(pts, lab, vel)
+let t7 = time.now()
+let near = nearest_cpu(dbz, g, threshold: 50.0)
+let t8 = time.now()
+let dc = near_cpu(g, near, pts, lab, vel)
+let t9 = time.now()
+let p = pts.shape[0]
+let dd = (dg.select(1, 0).to(f64) - dc.select(1, 0).to(f64)).abs()
+let same = (dd < 1.0).to(i64).sum().item() as f64 / (p as f64)
+let cell = (dd < 1500.0).to(i64).sum().item() as f64 / (p as f64)
+let ls = (dg.select(1, 1) == dc.select(1, 1)).to(i64).sum().item() as f64 / (p as f64)
+let hz = hazards(dg, a, within: 0.0)
+let hc = hazards(dc, a, within: 0.0)
+print("{p} points: GPU and CPU distances within 1 m for over 98%: {same > 0.98}, within a cell (1.5 km) for over 99.9%: {cell > 0.999}, same core for over 99.9%: {ls > 0.999}")
+print("flights entering a core within the hour: over 1000: {hz.len() > 1000}, GPU and CPU within 1%: {abs(hz.len() - hc.len()) * 100 <= hc.len()}")
+print("~ {same * 100.0:.3f}% within 1 m, {cell * 100.0:.3f}% within 1.5 km, largest difference {dd.max().item():.0f} m, same core {ls * 100.0:.3f}%; {hz.len()} flights (CPU {hc.len()}) fly into a core")
+print("~ routes {(t4 - t3) * 1000.0:.0f} ms; GPU: field ({f.passes} passes) {(t5 - t4) * 1000.0:.0f} ms, query {(t6 - t5) * 1000.0:.0f} ms (again {(t7 - t6) * 1000.0:.0f} ms); CPU: exact nearest cells {(t8 - t7) * 1000.0:.0f} ms, query {(t9 - t8) * 1000.0:.0f} ms")

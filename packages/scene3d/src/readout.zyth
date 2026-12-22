@@ -1,0 +1,114 @@
+//! A small "built in Zyth" readout (STATUS item 218, Hyper Radar HR20): frame time and frames
+//! per second (from `f.dt` of `s.run`), GPU time per pass (`gfx.timing` timestamp queries, or
+//! "not available" and why), the adapter and its backend, the path (GPU, or the CPU renderer and its threads), and any counts the
+//! program gives (aircraft, volume cells), drawn as text over the frame.
+//!
+//!     use scene3d.readout.{Readout}
+//!     var hud = Readout.new()
+//!     hud.name(sky_surface.id, "sky")        // passes of other surfaces get these names
+//!     w.run { f ->
+//!         ...
+//!         hud.draw(f, counts: {"aircraft": 15000, "volume cells": cells})
+//!     }
+//!
+//! The numbers are smoothed (`smooth`, a share of the new value each frame) so they can be
+//! read; GPU times arrive a frame or two late (they are read without waiting).
+
+use zyth.gfx
+
+/// The readout's state; `lines(...)` gives its text, `draw(f, ...)` draws it.
+pub struct Readout {
+    on: bool = false,
+    status: any = None,
+    adapter: str = "",
+    /// "gpu", or "cpu" on the CPU renderer (zyth.gfx without a GPU that can draw)
+    path: str = "gpu",
+    threads: i64 = 0,
+    names: any = {},
+    frame_ms: f64 = 0.0,
+    gpu_ms: f64 = 0.0,
+    passes: any = {},
+    smooth: f64 = 0.1,
+    frames: i64 = 0,
+    x: f64 = 8.0,
+    y: f64 = 8.0,
+    size: f64 = 14.0,
+    color: f64[] = [1.0, 1.0, 1.0, 1.0],
+}
+
+fn ms(x: f64) -> str = "{round(x, digits: 2)} ms"
+
+impl Readout {
+    /// A readout that turns GPU timing on (`timing: false` leaves it off: frame time only).
+    pub fn new(timing: bool = true, x: f64 = 8.0, y: f64 = 8.0, size: f64 = 14.0) -> Readout {
+        var r = Readout { x: x, y: y, size: size }
+        if timing { r.on = gfx.timing(true) }
+        r.status = gfx.timing_status()
+        let p = gfx.renderer()
+        r.path = p["path"]
+        r.threads = p["threads"]
+        if let Some(a) = gfx.adapter_info() {
+            r.adapter = "{a["name"]} ({a["backend"]}, {a["type"]})"
+        }
+        return r
+    }
+
+    /// Call the passes of surface `id` (`s.id`) `name` in the readout.
+    pub fn name(mut self, id: i64, name: str) {
+        self.names[str(id)] = name
+    }
+
+    /// Take frame `f`'s time and the latest GPU times.
+    pub fn take(mut self, dt: f64) {
+        let k = if self.frames == 0 { 1.0 } else { self.smooth }
+        if dt > 0.0 { self.frame_ms = self.frame_ms + k * (dt * 1000.0 - self.frame_ms) }
+        self.frames += 1
+        if !self.on { return }
+        let t = gfx.gpu_times()
+        if t.len() == 0 { return }
+        var total = 0.0
+        for p in t {
+            let who = self.names.get(str(p["surface"])) ?? "surface {p["surface"]}"
+            let key = if p["kind"] == "compute" { "{who} compute" } else if p["index"] == 0 { who } else { "{who} pass {p["index"] + 1}" }
+            let old = self.passes.get(key) ?? p["ms"]
+            self.passes[key] = old + self.smooth * (p["ms"] - old)
+            total += p["ms"]
+        }
+        self.gpu_ms = if self.gpu_ms == 0.0 { total } else { self.gpu_ms + self.smooth * (total - self.gpu_ms) }
+    }
+
+    /// The readout's lines (`counts`: names and numbers to show, such as aircraft).
+    pub fn lines(self, counts: any = {}) -> str[] {
+        let fps = if self.frame_ms > 0.0 { round(1000.0 / self.frame_ms, digits: 1) } else { 0.0 }
+        var out = ["built in Zyth", "frame {ms(self.frame_ms)} ({fps} fps)"]
+        if self.path == "cpu" {
+            out.push("CPU renderer, {self.threads} thread{if self.threads == 1 { "" } else { "s" }}, path cpu")
+        } else {
+            out.push("GPU {self.adapter}, path gpu")
+        }
+        if self.on {
+            out.push("GPU time {ms(self.gpu_ms)}")
+            for k in self.passes.keys().sorted() {
+                out.push("  {k} {ms(self.passes[k])}")
+            }
+        } else if self.status["available"] {
+            out.push("GPU time: off")
+        } else {
+            out.push("GPU time: not available ({self.status["reason"]})")
+        }
+        for k in counts.keys() {
+            out.push("{k} {counts[k]}")
+        }
+        return out
+    }
+
+    /// Take frame `f`'s numbers and draw the readout over it.
+    pub fn draw(mut self, f: any, counts: any = {}) {
+        self.take(f.dt)
+        var y = self.y
+        for l in self.lines(counts: counts) {
+            f.text(l, x: self.x, y: y, size: self.size, color: self.color)
+            y += self.size * 1.3
+        }
+    }
+}

@@ -1,0 +1,189 @@
+// nexrad.grid on the CPU (STATUS item 201, Hyper Radar HR3): the beam geometry against the
+// geo package's forward formulas, the inverse trigonometry on tensors against the scalar
+// functions, a made-up volume whose values are known everywhere, and real KATX and KLGX data
+// against Py-ART 2.3.0's grid_from_radars (make_grid_reference.py, grid_reference.json).
+// The GPU version against this one: tests/gpu_grid.zyth (run by crates/zyth-cli/tests/nexrad.rs
+// in builds that draw).
+
+use zyth.fs
+use zyth.process
+use geo.{beam_height, beam_ground_range, distance}
+use nexrad.{read, Volume, Sweep, Moment}
+use nexrad.grid.{box, Box, to_grid_cpu, beam_inverse, tatan, tatan2, tasin}
+use nexrad.live.{fetch_volume}
+
+pub fn grid_ref(name: str) -> any = json.parse(fs.read("tests/grid_reference.json").unwrap()).unwrap()[name]
+
+@test
+fn the_beam_inverse_undoes_the_forward_formulas() {
+    var worst_h = 0.0
+    var worst_s = 0.0
+    for el in [0.5, 1.5, 4.0, 10.0, 19.5] {
+        for r in [2000.0, 50000.0, 150000.0, 300000.0, 460000.0] {
+            let h = beam_height(r, el)
+            let s = beam_ground_range(r, el)
+            let back = beam_inverse(s, h)
+            worst_h = max(worst_h, abs(back[0] - r))
+            worst_s = max(worst_s, abs(back[1] - el))
+        }
+    }
+    assert(worst_h < 1.0e-6 && worst_s < 1.0e-9, "slant range off by {worst_h} m, elevation by {worst_s} degrees")
+}
+
+@test
+fn inverse_trigonometry_on_tensors_matches_the_scalar_functions() {
+    let n = 20001
+    let xs = (tensor.arange(n).to(f64) - 10000.0) / 997.0
+    let ys = (tensor.arange(n).to(f64) * 7.0 % 13.0) - 6.0
+    let a = tatan(xs).tolist()
+    let b = tatan2(ys, xs).tolist()
+    let xl = xs.tolist()
+    let yl = ys.tolist()
+    var e = 0.0
+    for i in 0..n {
+        e = max(e, max(abs(a[i] - atan(xl[i])), abs(b[i] - atan2(yl[i], xl[i]))))
+    }
+    let c = tasin((tensor.arange(2001).to(f64) - 1000.0) / 1000.0).tolist()
+    for i in 0..2001 { e = max(e, abs(c[i] - asin(((i - 1000) as f64) / 1000.0))) }
+    let q = tatan2(tensor.from([0.0, 1.0, -1.0, 0.0, -0.0]).to(f64), tensor.from([-1.0, 0.0, 0.0, 0.0, 1.0]).to(f64)).tolist()
+    assert(e < 4.0e-15 && q == [PI, PI / 2.0, -PI / 2.0, 0.0, 0.0], "largest difference {e}, axes {q}")
+}
+
+/// A radar at (47, -123), antenna 100 m above sea level, with sweeps at 0.5, 1.5 and 3.0
+/// degrees, 360 radials and 400 gates of 500 m from 1 km: the value of a gate is its gate
+/// number plus 10, so a linear grid's value says the slant range it was read at.
+fn made_up() -> Volume {
+    var sweeps: Sweep[] = []
+    let n = 360
+    let g = 400
+    for (k, el) in [0.5, 1.5, 3.0].enumerate() {
+        let codes = (tensor.arange(g).to(i64).reshape([1, g]) + 12 + tensor.zeros(n, 1).to(i64)).to(u16)
+        let ones = tensor.zeros(n).to(f64) + 1.0
+        var ms: map<str, Moment> = {}
+        ms["REF"] = Moment { name: "REF", gates: g, first: 1000.0, spacing: 500.0, word: 16, scale: 1.0, offset: 2.0, radials: n, codes: codes, scales: ones, offsets: ones * 2.0 }
+        sweeps.push(Sweep { index: k, number: k + 1, message: 31, radials: n, elevation: el, fixed_angle: el, azimuths: tensor.arange(n).to(f64) + 0.5, elevations: ones * el, times: tensor.zeros(n).to(i64), status: tensor.zeros(n).to(i64) + 1, az_spacing: 1.0, sector: 1, nyquist: 0.0, unambiguous_range: 466000.0, moments: ms })
+    }
+    return Volume { version: "AR2V0006.", volume: "001", site: "TEST", time: 0.0, lat: 47.0, lon: -123.0, height: 60.0, feedhorn: 40.0, vcp_number: 0, vcp: None, status: None, sweeps: sweeps, messages: {} }
+}
+
+@test
+fn a_made_up_volume_lands_where_the_beam_is() {
+    made_up_check()
+}
+
+pub fn made_up_check() {
+    let v = made_up()
+    let g = box(47.0, -123.0, nx: 41, ny: 41, nz: 6, dx: 2500.0, dz: 400.0, z0: 300.0)
+    let t = to_grid_cpu([v], "REF", g, method: "linear").unwrap()
+    let ll = g.latlons()
+    let lat = ll[0].tolist()
+    let lon = ll[1].tolist()
+    let zs = g.zs().tolist()
+    let vals = t.to(f64).tolist()
+    var checked = 0
+    var worst = 0.0
+    var outside_has = 0
+    for iz in 0..6 {
+        for iy in 0..41 {
+            for ix in 0..41 {
+                let s = distance(47.0, -123.0, lat[iy][ix], lon[iy][ix])
+                let b = beam_inverse(s, zs[iz] - 100.0)
+                let r = b[0]
+                let x = vals[iz][iy][ix]
+                let seen = b[1] >= 0.5 - 0.475 && b[1] <= 3.0 + 0.475 && r >= 750.0 && r <= 1000.0 + 399.5 * 500.0
+                if seen {
+                    // f32 values: the gate number holds 1/16 m of range at most
+                    let want = (r - 1000.0) / 500.0 + 10.0
+                    if r >= 1000.0 && r <= 1000.0 + 399.0 * 500.0 {
+                        worst = max(worst, abs(x - want))
+                        checked += 1
+                    }
+                } else if x == x {
+                    outside_has += 1
+                }
+            }
+        }
+    }
+    print("~ made up: {checked} cells checked, largest difference {worst} gates")
+    assert(checked > 500 && worst < 1.0e-4 && outside_has == 0, "{checked} cells, largest difference {worst} gates, {outside_has} cells with a value outside the beams")
+    // nearest: whole gate numbers, the nearest gate
+    let tn = to_grid_cpu([v], "REF", g, method: "nearest").unwrap().to(f64)
+    let ok = tn == tn
+    let frac = (tn - tn.round()).abs().where(ok, 0.0).max().item()
+    assert(frac == 0.0 && ok.to(i64).sum().item() > 500, "nearest gives whole gate numbers")
+    assert(to_grid_cpu([v], "REF", g, method: "cubic").is_err() && to_grid_cpu([v], "VEL", g).is_err(), "bad method and a moment that is not there are errors")
+}
+
+/// Statistics of our grid against Py-ART's: cells with a value, the mean, and over the cells
+/// both have, the mean difference and the mean absolute difference.
+pub fn compare(name: str, ours: tensor, r: any) -> map<str, f64> {
+    let a = ours.to(f64).reshape(ours.numel())
+    let ok = a == a
+    let n = ok.to(i64).sum().item()
+    let mean = a.where(ok, 0.0).sum().item() / (n as f64)
+    let every: i64 = r["every"]
+    let theirs: any[] = r["values"]
+    var both = 0
+    var only_ours = 0
+    var only_theirs = 0
+    var d = 0.0
+    var ad = 0.0
+    let al = a.tolist()
+    for k in 0..theirs.len() {
+        let x = al[k * every]
+        let t = theirs[k]
+        if t == None {
+            if x == x { only_ours += 1 }
+        } else if x != x {
+            only_theirs += 1
+        } else {
+            let y: f64 = t
+            both += 1
+            d += x - y
+            ad += abs(x - y)
+        }
+    }
+    let out = {"count": n as f64, "pyart_count": num(r["count"]), "mean": mean, "pyart_mean": num(r["mean"]), "both": both as f64, "only_ours": only_ours as f64, "only_pyart": only_theirs as f64, "bias": d / (both as f64), "mad": ad / (both as f64)}
+    print("~ {name}: {out}")
+    return out
+}
+
+fn num(x: any) -> f64 = if type_of(x) == "int" { (x as i64) as f64 } else { x as f64 }
+
+pub fn box_of(r: any) -> Box = box(num(r["lat"]), num(r["lon"]), nx: r["nx"], ny: r["ny"], nz: r["nz"], dx: num(r["dx"]), dz: num(r["dz"]), z0: num(r["z0"]))
+
+@test
+fn katx_and_klgx_parts_against_pyart() {
+    compare_parts()
+}
+
+pub fn compare_parts() {
+    let r = grid_ref("parts")
+    let vols = [read("tests/data/katx_part.ar2v").unwrap(), read("tests/data/klgx_part.ar2v").unwrap()]
+    let t0 = time.now()
+    let t = to_grid_cpu(vols, "REF", box_of(r), method: "nearest").unwrap()
+    print("~ parts on the CPU: {time.now() - t0} s, Py-ART {r["seconds"]} s")
+    let c = compare("parts nearest", t, r)
+    assert(abs(c["mean"] - c["pyart_mean"]) < 1.0 && abs(c["bias"]) < 1.0 && c["mad"] < 2.5, "against Py-ART: {c}")
+    assert(c["count"] > 0.6 * c["pyart_count"] && c["count"] < 1.2 * c["pyart_count"], "cells with a value: {c["count"]}, Py-ART {c["pyart_count"]}")
+}
+
+/// The whole KATX and KLGX volumes (ZYTH_TEST_NOAA=1): our linear grid against Py-ART's
+/// Barnes2, our nearest against its nearest.
+@test
+fn whole_volumes_against_pyart() {
+    if (process.env("ZYTH_TEST_NOAA") ?? "") != "1" {
+        print("skipped: set ZYTH_TEST_NOAA=1 to fetch the whole volumes")
+        return
+    }
+    let vols = [fetch_volume("2026/12/21/KATX/KATX20261221_001245_V06").unwrap(), fetch_volume("2026/12/21/KLGX/KLGX20261221_000932_V06").unwrap()]
+    for (name, method) in [("full", "linear"), ("full_nearest", "nearest")] {
+        let r = grid_ref(name)
+        let t0 = time.now()
+        let t = to_grid_cpu(vols, "REF", box_of(r), method: method).unwrap()
+        print("~ {name} on the CPU ({method}): {time.now() - t0} s, Py-ART {r["seconds"]} s")
+        let c = compare(name, t, r)
+        assert(abs(c["mean"] - c["pyart_mean"]) < 2.0 && abs(c["bias"]) < 1.5 && c["mad"] < 4.0, "{name} against Py-ART: {c}")
+        assert(c["count"] > 0.6 * c["pyart_count"] && c["count"] < 1.4 * c["pyart_count"], "{name}: cells with a value {c["count"]}, Py-ART {c["pyart_count"]}")
+    }
+}

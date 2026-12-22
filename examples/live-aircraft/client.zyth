@@ -1,0 +1,9 @@
+// The native check: the same decoding as the page, over Zyth's own WebSocket client.
+// ZT_URL: the server's /live (ws://127.0.0.1:PORT/live).
+use zyth.net
+use zyth.process
+use view.{follow}
+
+fn main() {
+    follow(net.websocket(process.env("ZT_URL") ?? "ws://127.0.0.1:8090/live"))
+}

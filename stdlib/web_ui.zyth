@@ -48,6 +48,11 @@
 /// that takes it out again. `hydrate(Counter, element, props)` takes over a first view the
 /// server drew (`renderToString`, `zyth build --target static`, `zyth.web.ssr`) instead of
 /// drawing it again.
+/// `zyth build --target elements` makes each component a custom element instead
+/// (`Counter` is `<zyth-counter>`: props are attributes and properties, callbacks
+/// `CustomEvent`s, `View` props slots; for any framework or plain HTML), and `zyth build
+/// --target angular` an Angular library of standalone components with typed signal inputs
+/// (spec 14.5 "Custom elements" and "Angular components").
 /// These run only in JavaScript; `zyth run` refuses them.
 
 /// A part of the page made by a component or a tag.

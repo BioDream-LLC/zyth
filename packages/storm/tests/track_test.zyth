@@ -1,0 +1,162 @@
+// storm cores and tracks on invented moving storms (STATUS item 214): six scans five minutes
+// apart on a 120 x 120 x 12 km box; storm A moves east at 15 m/s, B south-east at 14.1 m/s,
+// C splits into two that drift apart, D and E come together and merge; F appears late.
+// Also storm.route's CPU query on the same storms (where a flight meets one as it moves).
+use storm.{grid, Grid, cores, tracker, Tracker}
+use storm.route.{points, nearest_cpu, near_cpu, hazards}
+use geo.routes.{ahead, distances, bearings, destinations}
+use geo.{destination, bearing, distance}
+
+/// A blob of dBZ around (x, y, z) metres with radius r (metres) where it is 50 dBZ.
+fn blob(g: Grid, x: f64, y: f64, z: f64, r: f64, peak: f64 = 65.0) -> tensor {
+    let o = g.origin()
+    let k = (tensor.arange(g.nz).to(f64) * g.dz + o[2] - z).reshape([g.nz, 1, 1])
+    let j = (tensor.arange(g.ny).to(f64) * g.dy + o[1] - y).reshape([1, g.ny, 1])
+    let i = (tensor.arange(g.nx).to(f64) * g.dx + o[0] - x).reshape([1, 1, g.nx])
+    let q = (i * i + j * j + k * k * 4.0) / (r * r)
+    return q * (50.0 - peak) + peak
+}
+
+fn scan(g: Grid, n: i64) -> tensor {
+    let t = (n as f64) * 300.0
+    var f = tensor.zeros(g.nz, g.ny, g.nx).to(f64) + 10.0
+    let add = |b: tensor| f.maximum(b)
+    f = add(blob(g, -40000.0 + 15.0 * t, -30000.0, 4000.0, 5000.0))
+    f = add(blob(g, -30000.0 + 10.0 * t, 35000.0 - 10.0 * t, 4000.0, 4500.0))
+    // C: one storm going north at 12 m/s, two after scan 2, drifting 8 m/s apart each way
+    let cy = -40000.0 + 12.0 * t
+    if n < 3 {
+        f = add(blob(g, 30000.0, cy, 4000.0, 5000.0))
+    } else {
+        let off = 3500.0 + 8.0 * (t - 900.0)
+        f = add(blob(g, 30000.0 + off, cy, 4000.0, 3200.0))
+        f = add(blob(g, 30000.0 - off, cy, 4000.0, 3000.0, peak: 60.0))
+    }
+    // D going west, E going east, 12 m/s each: one storm once they meet
+    let xd = 30000.0 - 12.0 * t
+    let xe = 0.0 + 12.0 * t
+    if xd - xe > 7000.0 {
+        f = add(blob(g, xd, 20000.0, 4000.0, 3200.0))
+        f = add(blob(g, xe, 20000.0, 4000.0, 3000.0, peak: 62.0))
+    } else {
+        f = add(blob(g, (xd + xe) / 2.0, 20000.0, 4000.0, 4200.0))
+    }
+    if n >= 4 { f = add(blob(g, -45000.0, -5000.0, 4000.0, 3000.0)) }
+    return f.to(f32)
+}
+
+fn g() -> Grid = grid(35.2, -97.4, nx: 120, ny: 120, nz: 12, dx: 1000.0, dz: 1000.0, z0: 500.0)
+
+fn run() -> Tracker {
+    var tr = tracker(g())
+    for n in 0..6 {
+        tr.update(cores(scan(g(), n), g(), threshold: 50.0), (n as f64) * 300.0)
+    }
+    return tr
+}
+
+fn near_angle(a: f64, b: f64, tol: f64) -> bool {
+    let d = abs(a - b) % 360.0
+    return min(d, 360.0 - d) <= tol
+}
+
+@test
+fn cores_have_their_size_and_place() {
+    let c = cores(scan(g(), 0), g(), threshold: 50.0)
+    // A, B, C, D, E
+    assert(c.cores.len() == 5, "{c.cores.len()} cores")
+    let a = c.cores.min_by(|k| abs(k.x + 40000.0) + abs(k.y + 30000.0))
+    assert(abs(a.x + 40000.0) < 100.0 && abs(a.y + 30000.0) < 100.0 && abs(a.z - 4000.0) < 300.0 && a.max >= 64.0, "A at {a.x} {a.y} {a.z}, {a.max} dBZ")
+    // a 5 km sphere squashed to 2.5 km in height: 4/3 pi 5 5 2.5 = 262 km^3
+    assert(abs(a.volume - 262.0) < 25.0 && a.top <= 7000.0, "A: {a.volume} km^3, top {a.top}")
+    let ll = g().latlon(a.x, a.y)
+    assert(abs(distance(35.2, -97.4, ll[0], ll[1]) - sqrt(40000.0 * 40000.0 + 30000.0 * 30000.0)) < 1.0, "latlon")
+    let back = g().xy(tensor.from([ll[0]], f64), tensor.from([ll[1]], f64))
+    assert(abs(back[0].item() - a.x) < 0.01 && abs(back[1].item() - a.y) < 0.01, "xy {back[0].item()} {back[1].item()}")
+}
+
+@test
+fn tracks_follow_moving_storms() {
+    let tr = run()
+    // A is one track over all six scans
+    let a = tr.tracks.min_by(|t| abs(t.y + 30000.0))
+    assert(a.scans == 6 && a.first == 0.0, "A: {a.scans} scans from {a.first}")
+    assert(abs(a.speed - 15.0) < 1.0 && near_angle(a.heading, 90.0, 4.0), "A: {a.speed} m/s toward {a.heading}")
+    let b = tr.tracks.min_by(|t| abs(t.y - (35000.0 - 1500.0 * 10.0)))
+    assert(b.scans == 6 && abs(b.speed - 14.14) < 1.0 && near_angle(b.heading, 135.0, 4.0), "B: {b.scans} scans, {b.speed} m/s toward {b.heading}")
+    // the predicted position of A one scan later is where A is drawn then
+    let p = a.predict(300.0)
+    assert(abs(p[0] - (-40000.0 + 15.0 * 1800.0)) < 800.0, "A predicted at {p}")
+}
+
+@test
+fn splits_and_merges_are_recorded() {
+    let tr = run()
+    let split = tr.tracks.filter(|t| t.split_from > 0)
+    assert(split.len() == 1, "{split.len()} tracks split off")
+    let parent = tr.get(split[0].split_from).unwrap()
+    assert(parent.ended == "" && parent.scans == 6 && split[0].first == 900.0, "the split: parent {parent.id} ({parent.scans} scans), child from {split[0].first}")
+    // the child moves north with its parent (and apart from it)
+    assert(split[0].vy > 9.0 && parent.vy > 9.0, "split motion {split[0].vy} {parent.vy}")
+    let merged = tr.ended.filter(|t| t.ended == "merged")
+    assert(merged.len() == 1, "{merged.len()} merged")
+    let into = tr.get(merged[0].merged_into).unwrap()
+    assert(into.merged_from == [merged[0].id] && into.ended == "" && into.scans == 6, "merged {merged[0].id} into {into.id}: {into.merged_from}")
+    // A, B, C, D, E, the split and F: seven ids; nothing ended without a reason
+    assert(tr.next_id == 8 && tr.ended.len() == 1 && tr.tracks.len() == 6, "ids {tr.next_id}, ended {tr.ended.len()}, alive {tr.tracks.len()}")
+    let f = tr.tracks.filter(|t| t.first == 1200.0)
+    assert(f.len() == 1 && f[0].speed == 0.0, "F")
+}
+
+@test
+fn routes_on_tensors_match_the_scalar_formulas() {
+    let lat = tensor.from([35.2, 47.45, -33.9, 51.47], f64)
+    let lon = tensor.from([-97.4, -122.3, 151.2, -0.45], f64)
+    let la2 = tensor.from([41.98, 21.3, -37.0, 40.64], f64)
+    let lo2 = tensor.from([-87.9, -157.9, 174.8, -73.78], f64)
+    let d = distances(lat, lon, la2, lo2).tolist()
+    let b = bearings(lat, lon, la2, lo2).tolist()
+    var worst = 0.0
+    for i in 0..4 {
+        let l1 = lat[i].item()
+        let o1 = lon[i].item()
+        worst = max(worst, abs(d[i] - distance(l1, o1, la2[i].item(), lo2[i].item())) / d[i])
+        worst = max(worst, abs(b[i] - bearing(l1, o1, la2[i].item(), lo2[i].item())) / 360.0)
+        let p = destinations(lat[i], lon[i], tensor.from([b[i]], f64), tensor.from([d[i] / 3.0], f64))
+        let q = destination(l1, o1, b[i], d[i] / 3.0)
+        worst = max(worst, abs(p[0].item() - q[0]) + abs(p[1].item() - q[1]))
+    }
+    assert(worst < 1.0e-12, "worst {worst}")
+    // a flight stays at its destination once there
+    let a = ahead(lat, lon, la2, lo2, tensor.from([400.0, 400.0, 400.0, 400.0], f64), tensor.from([11000.0, 11000.0, 11000.0, 11000.0], f64), n: 60, step: 60.0)
+    assert(a.lat.shape == [4, 60] && abs(a.s[0, 59].item() - min(400.0 * 3540.0, d[0])) < 1.0e-6, "shape {a.lat.shape}")
+    assert(abs(a.lat[0, 59].item() - 41.98) < 1.0e-9 && abs(a.lon[0, 59].item() + 87.9) < 1.0e-9, "arrived at {a.lat[0, 59].item()} {a.lon[0, 59].item()}")
+}
+
+@test
+fn flights_meet_storms_where_they_will_be() {
+    let tr = run()
+    let gg = g()
+    let dbz = scan(gg, 5)
+    let c = cores(dbz, gg, threshold: 50.0)
+    let vel = tr.velocities()
+    let near = nearest_cpu(dbz, gg, threshold: 50.0)
+    // A is at x = -17.5 km, y = -30 km now (radius 5 km), moving east at 15 m/s: in 10 minutes
+    // at x = -8.5 km. A point at x = -4 km, y = -30 km, 4.5 km up: 8.5 km off now, inside A
+    // ten minutes ahead, behind it again after 30 minutes.
+    let pts = tensor.from([[-4000.0, -30000.0, 4500.0, 0.0], [-4000.0, -30000.0, 4500.0, 600.0], [-4000.0, -30000.0, 4500.0, 1800.0]], f64).to(f32)
+    let d = near_cpu(gg, near, pts, c.labels, vel)
+    let dl = d.select(1, 0).tolist()
+    let a = tr.tracks.min_by(|t| abs(t.y + 30000.0))
+    assert(dl[0] > 3000.0 && dl[1] == 0.0 && dl[2] > 3000.0 && (d[1, 1].item() as i64) == a.label, "distances {dl}, label {d[1, 1].item()} (A is {a.label})")
+    // flights flying east along y = -30 km at 4.5 km: one meets A, one flies 25 km further south
+    let lat0 = gg.latlon(-50000.0, -30000.0)
+    let lat1 = gg.latlon(50000.0, -30000.0)
+    let lat2 = gg.latlon(-50000.0, -55000.0)
+    let lat3 = gg.latlon(50000.0, -55000.0)
+    let fl = ahead(tensor.from([lat0[0], lat2[0]], f64), tensor.from([lat0[1], lat2[1]], f64), tensor.from([lat1[0], lat3[0]], f64), tensor.from([lat1[1], lat3[1]], f64), tensor.from([100.0, 100.0], f64), tensor.from([4500.0, 4500.0], f64), n: 20, step: 60.0)
+    let h = hazards(near_cpu(gg, near, points(gg, fl), c.labels, vel), fl, within: 1000.0)
+    assert(h.len() == 1 && h[0].flight == 0 && h[0].label == a.label, "{h}")
+    // the flight (from x = -50 km at 100 m/s) meets A's west edge (-22.5 km + 15 t) at t = 324 s
+    assert(h[0].t >= 180.0 && h[0].t <= 420.0, "met at {h[0].t} s")
+}

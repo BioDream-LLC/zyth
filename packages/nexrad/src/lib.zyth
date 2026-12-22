@@ -1,0 +1,1038 @@
+//! nexrad: read NEXRAD Level II radar data (WSR-88D, the US weather radars) into tensors
+//! (STATUS item 200, Hyper Radar HR2).
+//!
+//!     use nexrad.{read}
+//!     let v = read("KATX20261221_001245_V06")?           // a whole volume (also .gz, ARCHIVE2)
+//!     print(v.site, v.vcp_number, v.sweeps.len())
+//!     let s = v.sweeps[0]
+//!     let z = s.moment("REF")?                              // reflectivity
+//!     print(s.elevation, s.radials, z.gates, z.first, z.spacing)
+//!     let dbz = z.data()                                    // f64 [radials, gates], NaN: no value
+//!
+//!     let rt = realtime()                                   // real-time chunks, as they arrive
+//!     rt.push(start_chunk)?                                 // the S chunk, then I chunks, then E
+//!     let so_far = rt.volume()
+//!
+//! What it reads (the RDA/RPG interface control document 2620002, as NOAA writes the files):
+//! the 24-byte volume header (`AR2V00nn.` or the old `ARCHIVE2.`), the LDM records (each a
+//! 4-byte size and a bzip2 stream) or the old uncompressed 2432-byte frames, message 31
+//! (digital radar data: REF, VEL, SW, ZDR, PHI, RHO, CFP and any other moment, 8 or 16 bits a
+//! gate, with the volume, elevation and radial constant blocks), the older message 1
+//! (reflectivity, velocity and spectrum width before 2008), message 2 (RDA status) and
+//! message 5 (the volume coverage pattern). Real-time chunk files (start, intermediate and end
+//! chunks of the chunks bucket) are read one at a time as they arrive.
+//!
+//! The records are decompressed and decoded on all cores (`parallel for`), the radials with
+//! tensor operations (gathers of bytes, no loop over gates): a whole volume of 10,000
+//! radials in about half a second.
+//! Checked field by field against MetPy 1.7.1's Level II reader (tests/make_reference.py).
+//! Gridding the sweeps into a 3D box is `nexrad.grid`; fetching from NOAA's buckets is
+//! `nexrad.live`.
+
+use zyth.bzip2
+use zyth.gzip
+
+// ------------------------------------------------------------------ bytes
+
+/// Bytes `[at, at + n)` of `b` (u8 tensor) as integers.
+fn bytes_at(b: tensor, at: i64, n: i64) -> i64[] = b[at..at + n].tolist()
+
+fn u16_at(b: tensor, at: i64) -> i64 {
+    let x = bytes_at(b, at, 2)
+    return x[0] * 256 + x[1]
+}
+
+fn u32_at(b: tensor, at: i64) -> i64 {
+    let x = bytes_at(b, at, 4)
+    return ((x[0] * 256 + x[1]) * 256 + x[2]) * 256 + x[3]
+}
+
+fn text_at(b: tensor, at: i64, n: i64) -> str = bytes_at(b, at, n).map(|c| chr(c)).join("")
+
+/// 2^(k - 149) for k = 0 to 404, as f64 (exact): the powers an IEEE single needs.
+fn pow2_f32() -> tensor {
+    var xs: f64[] = []
+    var x = 1.0
+    for _ in 0..149 {
+        x = x / 2.0
+    }
+    for _ in 0..405 {
+        xs.push(x)
+        x = x * 2.0
+    }
+    return tensor.from(xs, f64)
+}
+
+/// The bytes at `at + j` (j = 0 to n - 1) for every offset of `at` (i64 tensor [N]): [N, n] i64.
+/// Places past the end of `b` read as 0. `b` is the bytes as f32 (gathers from an f32 tensor
+/// take no copy of it).
+fn gather(b: tensor, at: tensor, n: i64) -> tensor {
+    let size = b.shape[0]
+    let idx = at.reshape([at.shape[0], 1]) + tensor.arange(n).to(i64).reshape([1, n])
+    let ok = idx < size
+    let safe = idx.where(ok, 0).reshape(at.shape[0] * n)
+    return b.index_select(safe).to(i64).reshape([at.shape[0], n]).where(ok, 0)
+}
+
+fn col16(h: tensor, c: i64) -> tensor = h[:, c] * 256 + h[:, c + 1]
+
+fn col16s(h: tensor, c: i64) -> tensor {
+    let x = col16(h, c)
+    return x.where(x < 32768, x - 65536)
+}
+
+fn col32(h: tensor, c: i64) -> tensor = ((h[:, c] * 256 + h[:, c + 1]) * 256 + h[:, c + 2]) * 256 + h[:, c + 3]
+
+/// IEEE singles (big-endian) in columns c to c + 3 of `h`, as f64 (exact).
+fn col_f32(h: tensor, c: i64, p2: tensor) -> tensor {
+    let u = col32(h, c)
+    let neg = u >= 2147483648
+    let e = (u / 8388608) % 256
+    let m = (u % 8388608).to(f64)
+    // normal: (2^23 + m) * 2^(e - 150); subnormal (e = 0): m * 2^-149
+    let normal = (m + 8388608.0) * p2.index_select((e - 1).where(e > 0, 0))
+    let sub = m * p2.index_select(e * 0)
+    var v = normal.where(e > 0, sub)
+    let nan = tensor.zeros(u.shape[0]).to(f64) / 0.0
+    v = v.where(e < 255, nan)
+    return v.where(neg == false, v * -1.0)
+}
+
+fn scalar_f32(b: tensor, at: i64, p2: tensor) -> f64 = col_f32(gather(b, tensor.from([at]).to(i64), 4), 0, p2)[0].item()
+
+/// A binary angle (16 bits for 360 degrees), as messages 1 and 5 write angles.
+fn angle16(x: tensor) -> tensor = x.to(f64) * (360.0 / 65536.0)
+
+/// "ABC" as the number a 4-byte block name reads as (type byte first).
+fn name_code(s: str) -> i64 {
+    var x = 0
+    for c in s.chars() {
+        x = x * 256 + ord(c)
+    }
+    return x
+}
+
+fn code_name(x: i64) -> str {
+    var s = ""
+    var v = x
+    for _ in 0..3 {
+        s = chr(v % 256) + s
+        v = v / 256
+    }
+    return s.trim()
+}
+
+// ------------------------------------------------------------------ what a volume holds
+
+/// One moment (a measured quantity) of a sweep: codes as the radar sent them and how to
+/// turn them into values: value = (code - offset) / scale; code 0 is "below threshold" (no
+/// signal), code 1 "range folded" (the echo's range is ambiguous).
+pub struct Moment {
+    /// REF (reflectivity, dBZ), VEL (radial velocity, m/s), SW (spectrum width, m/s), ZDR
+    /// (differential reflectivity, dB), PHI (differential phase, degrees), RHO (correlation
+    /// coefficient), CFP (clutter filter power removed, dB)
+    name: str,
+    /// gates of each radial (the most any radial of the sweep has; shorter radials are
+    /// padded with code 0)
+    gates: i64,
+    /// range to the first gate's centre and the distance between gates, metres
+    first: f64,
+    spacing: f64,
+    /// bits a gate: 8 or 16
+    word: i64,
+    scale: f64,
+    offset: f64,
+    /// how many radials of the sweep carry this moment
+    radials: i64,
+    /// [radials, gates] u16: the codes
+    codes: tensor,
+    /// [radials] f64: each radial's own scale and offset (the same along a sweep in practice)
+    scales: tensor,
+    offsets: tensor,
+    /// threshold parameters of the block (message 31): TOVER (dB) and the SNR threshold (dB)
+    tover: f64 = 0.0,
+    snr_threshold: f64 = 0.0,
+}
+
+impl Moment {
+    /// The values, f64 [radials, gates]; NaN where there is none (below threshold, range
+    /// folded, or past a radial's last gate).
+    pub fn data(self) -> tensor {
+        let c = self.codes.to(f64)
+        let r = self.codes.shape[0]
+        let v = (c - self.offsets.reshape([r, 1])) / self.scales.reshape([r, 1])
+        let nan = tensor.zeros(r, self.gates).to(f64) / 0.0
+        return v.where(c > 1.5, nan)
+    }
+
+    /// The same as f32 (half the memory; what a GPU takes).
+    pub fn data32(self) -> tensor = self.data().to(f32)
+
+    /// Where the echo was range folded (code 1): bool [radials, gates].
+    pub fn folded(self) -> tensor = self.codes.to(i64) == 1
+
+    /// Where there is a value: bool [radials, gates].
+    pub fn valid(self) -> tensor = self.codes.to(i64) > 1
+
+    /// The range of each gate's centre, metres: f64 [gates].
+    pub fn ranges(self) -> tensor = tensor.arange(self.gates).to(f64) * self.spacing + self.first
+}
+
+/// One sweep: the radials of one elevation cut, in the order the antenna sent them.
+pub struct Sweep {
+    /// place in the volume (0 for the first) and the radar's elevation number (1 for the first cut)
+    index: i64,
+    number: i64,
+    /// 1 or 31: the message the radials came in
+    message: i64,
+    radials: i64,
+    /// the mean elevation of the radials (degrees) and the VCP's angle for this cut, when the
+    /// volume has a VCP (otherwise the mean)
+    elevation: f64,
+    fixed_angle: f64,
+    /// [radials] f64: each radial's azimuth and elevation (degrees)
+    azimuths: tensor,
+    elevations: tensor,
+    /// [radials] i64: collection time, milliseconds since 1970-01-01 UTC
+    times: tensor,
+    /// [radials] i64: the radial status (0 start of elevation, 1 inside, 2 end of elevation,
+    /// 3 start of volume, 4 end of volume; message 31 adds 5, start of a new elevation)
+    status: tensor,
+    /// azimuth spacing (degrees: 0.5 for super resolution, 1.0) and cut sector number
+    az_spacing: f64,
+    sector: i64,
+    /// Nyquist velocity (m/s) and unambiguous range (metres) of the first radial
+    nyquist: f64,
+    unambiguous_range: f64,
+    /// the moments, by name
+    moments: map<str, Moment>,
+}
+
+impl Sweep {
+    pub fn has(self, name: str) -> bool = self.moments.contains_key(name)
+
+    pub fn moment(self, name: str) -> Result<Moment, str> {
+        if let Some(m) = self.moments.get(name) { return Ok(m) }
+        return Err("sweep {self.index} (elevation {self.elevation}) has no {name}; it has {self.names().join(", ")}")
+    }
+
+    /// The moments' names, sorted.
+    pub fn names(self) -> str[] = self.moments.keys().sorted()
+
+    /// Collection time of the first and last radial (seconds since 1970).
+    pub fn start(self) -> f64 = (self.times[0].item() as f64) / 1000.0
+    pub fn end(self) -> f64 = (self.times[self.radials - 1].item() as f64) / 1000.0
+}
+
+/// One elevation cut of a volume coverage pattern (message 5).
+pub struct Cut {
+    elevation: f64,
+    /// 0 constant phase, 1 random phase, 2 SZ2 phase
+    channel: i64,
+    /// 1 contiguous surveillance (CS), 2 contiguous Doppler with ambiguity resolution (CDW),
+    /// 3 contiguous Doppler without (CDWO), 4 batch (B), 5 staggered pulse pair (SPP)
+    waveform: i64,
+    /// bit flags: 1 half-degree azimuths and quarter-km gates, 2 Doppler to 300 km, 4 dual
+    /// polarisation, 8 dual polarisation to 300 km
+    super_res: i64,
+    surv_prf: i64,
+    surv_pulses: i64,
+    /// degrees a second
+    az_rate: f64,
+    /// thresholds (dB) for REF, VEL, SW, ZDR, PHI, RHO
+    thresholds: f64[],
+    /// the three Doppler sectors: edge angle, PRF number, pulse count
+    sector_edges: f64[],
+    doppler_prf: i64[],
+    doppler_pulses: i64[],
+    supplemental: i64,
+    ebc_angle: f64,
+}
+
+impl Cut {
+    pub fn waveform_name(self) -> str {
+        let names = ["none", "CS", "CDW", "CDWO", "B", "SPP"]
+        return if self.waveform >= 0 && self.waveform < 6 { names[self.waveform] } else { "waveform {self.waveform}" }
+    }
+}
+
+/// A volume coverage pattern (message 5): the cuts the radar makes in one volume.
+pub struct Vcp {
+    number: i64,
+    pattern_type: i64,
+    version: i64,
+    clutter_map_group: i64,
+    /// Doppler velocity resolution, m/s (0.5 or 1.0)
+    velocity_resolution: f64,
+    /// 2 short pulse, 4 long pulse
+    pulse_width: i64,
+    sequencing: i64,
+    supplemental: i64,
+    cuts: Cut[],
+}
+
+/// RDA status (message 2), as the radar reported it at the start of the volume.
+pub struct Status {
+    rda_status: i64,
+    operability: i64,
+    control: i64,
+    aux_power: i64,
+    avg_tx_power: i64,
+    /// reflectivity calibration correction, dB
+    ref_calibration: f64,
+    data_transmission: i64,
+    vcp: i64,
+    /// RDA build, as written ("24.2")
+    build: str,
+    operational_mode: i64,
+    super_res: i64,
+    alarms: i64,
+    spot_blanking: i64,
+}
+
+/// A whole volume (or as much of one as has arrived).
+pub struct Volume {
+    /// "AR2V0006." (or "ARCHIVE2." in old files) and the volume number from the header
+    version: str,
+    volume: str,
+    /// the four-letter site (blank in some old files: then the first radial's, or "")
+    site: str,
+    /// the header's date and time, seconds since 1970-01-01 UTC
+    time: f64,
+    /// the radar's place: latitude, longitude (degrees), ground height above sea level and
+    /// the feedhorn's height above ground (metres), from message 31's volume block (0 for
+    /// message 1 volumes, which do not say)
+    lat: f64,
+    lon: f64,
+    height: f64,
+    feedhorn: f64,
+    vcp_number: i64,
+    vcp: ?Vcp,
+    status: ?Status,
+    sweeps: Sweep[],
+    /// how many messages of each type were read ("31": 10080, "2": 1, ...)
+    messages: map<str, i64>,
+}
+
+impl Volume {
+    /// The sweeps that carry `name`, lowest elevation first; for cuts repeated at one angle
+    /// (split cuts, SAILS) only the first that has it.
+    pub fn sweeps_of(self, name: str, tolerance: f64 = 0.1) -> Sweep[] {
+        var out: Sweep[] = []
+        for s in self.sweeps {
+            if !s.has(name) { continue }
+            var again = false
+            for t in out {
+                if abs(t.elevation - s.elevation) < tolerance { again = true }
+            }
+            if !again { out.push(s) }
+        }
+        return out.sorted_by(|a, b| if a.elevation < b.elevation { -1 } else if a.elevation > b.elevation { 1 } else { 0 })
+    }
+
+    /// The antenna's height above sea level (metres).
+    pub fn antenna_height(self) -> f64 = self.height + self.feedhorn
+
+    /// Every radial in the volume.
+    pub fn radials(self) -> i64 {
+        var n = 0
+        for s in self.sweeps { n += s.radials }
+        return n
+    }
+}
+
+// ------------------------------------------------------------------ radials, decoded together
+
+/// The moment blocks of a batch of radials: one row per radial.
+struct Block {
+    present: tensor,
+    gates: tensor,
+    first: tensor,
+    spacing: tensor,
+    word: tensor,
+    scale: tensor,
+    offset: tensor,
+    tover: tensor,
+    snr: tensor,
+    codes: tensor,
+}
+
+/// A batch of radials (one record, one chunk or a whole file), each field one row per radial.
+struct Rads {
+    n: i64,
+    kind: i64,
+    az: tensor,
+    el: tensor,
+    el_num: tensor,
+    status: tensor,
+    time: tensor,
+    az_spacing: tensor,
+    sector: tensor,
+    nyquist: tensor,
+    unamb: tensor,
+    lat: f64,
+    lon: f64,
+    height: f64,
+    feedhorn: f64,
+    vcp: i64,
+    site: str,
+    blocks: map<str, Block>,
+}
+
+fn empty_rads() -> Rads {
+    let z = tensor.zeros(0).to(i64)
+    let f = tensor.zeros(0).to(f64)
+    return Rads { n: 0, kind: 0, az: f, el: f, el_num: z, status: z, time: z, az_spacing: f, sector: z, nyquist: f, unamb: f, lat: 0.0, lon: 0.0, height: 0.0, feedhorn: 0.0, vcp: 0, site: "", blocks: {} }
+}
+
+/// Days since 1970-01-01 (day 1) and milliseconds: milliseconds since 1970.
+fn epoch_ms(date: tensor, ms: tensor) -> tensor = (date - 1) * 86400000 + ms
+
+/// Codes of `n` radials' gates from byte offsets `start` (i64 [N]), `gates` per radial and
+/// `word` bits each: [N, G] u16 (0 past each radial's last gate and where `present` is false).
+fn gate_codes(b: tensor, start: tensor, gates: tensor, word: tensor, present: tensor, g: i64) -> tensor {
+    let n = start.shape[0]
+    if g == 0 { return tensor.zeros(n, 0).to(u16) }
+    let j = tensor.arange(g).to(i64).reshape([1, g])
+    let two = (word == 16).to(i64).reshape([n, 1])
+    let idx = start.reshape([n, 1]) + j * (two + 1)
+    let ok = (j < gates.reshape([n, 1])) & (present.reshape([n, 1]))
+    let size = b.shape[0]
+    // (a 16-bit gate needs both its bytes in the buffer; an 8-bit one only its own, which may
+    // be the buffer's last)
+    let fits = ok & (idx + two < size)
+    let safe = idx.where(fits, 0).reshape(n * g)
+    let hi = b.index_select(safe).reshape([n, g])
+    if two.sum().item() == 0 {
+        // all 8 bits: one gather (the codes are exact in f32)
+        return hi.where(fits, 0.0).to(u16)
+    }
+    let lo = b.index_select((safe + 1).clamp(0, size - 1)).reshape([n, g])
+    let c = (hi.to(i64) * (two * 255 + 1) + lo.to(i64) * two)
+    return c.where(fits, 0).to(u16)
+}
+
+/// Message 31 radials at data offsets `o` (the byte after each message header) in `b`.
+fn decode31(raw: tensor, b: tensor, o: tensor, p2: tensor) -> Rads {
+    let n = o.shape[0]
+    let h = gather(b, o, 72)
+    let nblk = col16(h, 30)
+        var ptrs: tensor[] = []
+    var names: tensor[] = []
+    for k in 0..10 {
+        let p = col32(h, 32 + 4 * k).where(nblk > k, 0)
+        let p2ok = p.where(p > 0, 0)
+        ptrs.push(p2ok)
+        let nm = col32(gather(b, o + p2ok, 4), 0)
+        names.push(nm.where(p2ok > 0, 0))
+    }
+    let block_at = |code: i64| -> tensor {
+        var at = tensor.zeros(n).to(i64)
+        for k in 0..10 {
+            at = at + ptrs[k] * (names[k] == code).to(i64)
+        }
+        return at
+    }
+    var r = empty_rads()
+    r.n = n
+    r.kind = 31
+    r.time = epoch_ms(col16(h, 8), col32(h, 4))
+    r.az = col_f32(h, 12, p2)
+    r.az_spacing = h[:, 20].to(f64) * 0.5
+    r.status = h[:, 21]
+    r.el_num = h[:, 22]
+    r.sector = h[:, 23]
+    r.el = col_f32(h, 24, p2)
+    r.site = text_at(raw, o[0].item(), 4).trim()
+    // volume constants (the first radial's: they hold for the volume)
+    let vol = block_at(name_code("RVOL"))
+    let rad = block_at(name_code("RRAD"))
+    let first_vol = vol[0].item()
+    if first_vol > 0 {
+        let at = o[0].item() + first_vol
+        r.lat = scalar_f32(b, at + 8, p2)
+        r.lon = scalar_f32(b, at + 12, p2)
+        let hh = u16_at(raw, at + 16)
+        r.height = (if hh >= 32768 { hh - 65536 } else { hh }) as f64
+        r.feedhorn = u16_at(raw, at + 18) as f64
+        r.vcp = u16_at(raw, at + 40)
+    }
+    let rh = gather(b, o + rad, 20)
+    let has_rad = rad > 0
+    r.unamb = (col16(rh, 6).to(f64) * 100.0).where(has_rad, 0.0)
+    r.nyquist = (col16(rh, 16).to(f64) / 100.0).where(has_rad, 0.0)
+    // moment blocks: every 'D' block name seen
+    var seen: i64[] = []
+    for k in 0..10 {
+        for c in names[k].tolist().unique() {
+            if c / 16777216 == 68 && !seen.contains(c) { seen.push(c) }
+        }
+    }
+    for c in seen {
+        let at: tensor = block_at(c)
+        let present = at > 0
+        let bh = gather(b, o + at, 28)
+        let gates = col16(bh, 8).where(present, 0)
+        let word = bh[:, 19]
+        let g = gates.max().item()
+        r.blocks[code_name(c)] = Block {
+            present: present,
+            gates: gates,
+            first: col16(bh, 10).to(f64),
+            spacing: col16(bh, 12).to(f64),
+            word: word,
+            scale: col_f32(bh, 20, p2),
+            offset: col_f32(bh, 24, p2),
+            tover: col16(bh, 14).to(f64) / 10.0,
+            snr: col16s(bh, 16).to(f64) / 10.0,
+            codes: gate_codes(b, o + at + 28, gates, word, present, g),
+        }
+    }
+    return r
+}
+
+/// Message 1 radials (before 2008) at data offsets `o`.
+fn decode1(b: tensor, o: tensor) -> Rads {
+    let n = o.shape[0]
+    let h = gather(b, o, 68)
+    var r = empty_rads()
+    r.n = n
+    r.kind = 1
+    r.time = epoch_ms(col16(h, 4), col32(h, 0))
+    r.unamb = col16(h, 6).to(f64) * 100.0
+    r.az = angle16(col16(h, 8))
+    r.status = col16(h, 12)
+    r.el = angle16(col16(h, 14))
+    r.el_num = col16(h, 16)
+    r.sector = col16(h, 30)
+    r.nyquist = col16(h, 60).to(f64) / 100.0
+    r.az_spacing = tensor.zeros(n).to(f64) + 1.0
+    r.vcp = col16(h, 44)[0].item()
+    let surv_gates = col16(h, 26)
+    let dop_gates = col16(h, 28)
+    let res = col16(h, 42)
+    // velocity resolution: code 2 is 0.5 m/s, 4 is 1 m/s (scale = 1 / resolution)
+    let vel_scale = (res == 2).to(f64) * 2.0 + (res != 2).to(f64)
+    let parts = [["REF", 36, 18, 22, 0], ["VEL", 38, 20, 24, 1], ["SW", 40, 20, 24, 2]]
+    for p in parts {
+        let name: str = p[0]
+        let ptr = col16(h, p[1])
+        let gates = if name == "REF" { surv_gates } else { dop_gates }
+        let present = (ptr > 0) & (gates > 0)
+        if present.to(i64).sum().item() == 0 { continue }
+        let gz = gates.where(present, 0)
+        let ones = tensor.zeros(n).to(f64) + 1.0
+        let scale = if name == "VEL" { vel_scale } else { ones * 2.0 }
+        let offset = if name == "REF" { ones * 66.0 } else { ones * 129.0 }
+        r.blocks[name] = Block {
+            present: present,
+            gates: gz,
+            first: col16s(h, p[2]).to(f64),
+            spacing: col16(h, p[3]).to(f64),
+            word: tensor.zeros(n).to(i64) + 8,
+            scale: scale,
+            offset: offset,
+            tover: tensor.zeros(n).to(f64),
+            snr: tensor.zeros(n).to(f64),
+            codes: gate_codes(b, o + ptr, gz, tensor.zeros(n).to(i64) + 8, present, gz.max().item()),
+        }
+    }
+    return r
+}
+
+fn pad_cols(t: tensor, g: i64) -> tensor {
+    let have = t.shape[1]
+    if have == g { return t }
+    return tensor.concat([t, tensor.zeros(t.shape[0], g - have).to(u16)], axis: 1)
+}
+
+fn missing_block(n: i64, g: i64) -> Block {
+    let zi = tensor.zeros(n).to(i64)
+    let zf = tensor.zeros(n).to(f64)
+    return Block { present: zi > 0, gates: zi, first: zf, spacing: zf, word: zi, scale: zf + 1.0, offset: zf, tover: zf, snr: zf, codes: tensor.zeros(n, g).to(u16) }
+}
+
+/// Batches of radials joined into one: the per-radial fields only (the moments stay in their
+/// batches, and each sweep takes its rows from them: `sweep_block`).
+fn join(parts: Rads[]) -> Rads {
+    var ps: Rads[] = []
+    for p in parts {
+        if p.n > 0 { ps.push(p) }
+    }
+    if ps.len() == 0 { return empty_rads() }
+    if ps.len() == 1 { return ps[0] }
+    var r = empty_rads()
+    let first = ps[0]
+    r.kind = first.kind
+    r.site = first.site
+    for p in ps {
+        r.n += p.n
+        if r.lat == 0.0 && p.lat != 0.0 {
+            r.lat = p.lat
+            r.lon = p.lon
+            r.height = p.height
+            r.feedhorn = p.feedhorn
+            r.vcp = p.vcp
+        }
+        if r.site == "" { r.site = p.site }
+    }
+    r.az = tensor.concat(ps.map(|p| p.az))
+    r.el = tensor.concat(ps.map(|p| p.el))
+    r.el_num = tensor.concat(ps.map(|p| p.el_num))
+    r.status = tensor.concat(ps.map(|p| p.status))
+    r.time = tensor.concat(ps.map(|p| p.time))
+    r.az_spacing = tensor.concat(ps.map(|p| p.az_spacing))
+    r.sector = tensor.concat(ps.map(|p| p.sector))
+    r.nyquist = tensor.concat(ps.map(|p| p.nyquist))
+    r.unamb = tensor.concat(ps.map(|p| p.unamb))
+    return r
+}
+
+fn slice_block(bk: Block, a: i64, e: i64) -> Block = Block {
+    present: bk.present[a..e],
+    gates: bk.gates[a..e],
+    first: bk.first[a..e],
+    spacing: bk.spacing[a..e],
+    word: bk.word[a..e],
+    scale: bk.scale[a..e],
+    offset: bk.offset[a..e],
+    tover: bk.tover[a..e],
+    snr: bk.snr[a..e],
+    codes: bk.codes[a..e],
+}
+
+/// Rows `a` to `e` of the joined radials' moment `name`, from the batches; None when no
+/// radial there has it.
+fn sweep_block(parts: Rads[], name: str, a: i64, e: i64) -> ?Block {
+    var bs: Block[] = []
+    var has = false
+    var g = 0
+    var start = 0
+    for p in parts {
+        if p.n == 0 { continue }
+        let lo = max(a, start)
+        let hi = min(e, start + p.n)
+        if hi > lo {
+            if let Some(bk) = p.blocks.get(name) {
+                has = true
+                g = max(g, bk.codes.shape[1])
+                bs.push(slice_block(bk, lo - start, hi - start))
+            } else {
+                bs.push(missing_block(hi - lo, 0))
+            }
+        }
+        start += p.n
+    }
+    if !has { return None }
+    if bs.len() == 1 { return Some(bs[0]) }
+    return Some(Block {
+        present: tensor.concat(bs.map(|x| x.present)),
+        gates: tensor.concat(bs.map(|x| x.gates)),
+        first: tensor.concat(bs.map(|x| x.first)),
+        spacing: tensor.concat(bs.map(|x| x.spacing)),
+        word: tensor.concat(bs.map(|x| x.word)),
+        scale: tensor.concat(bs.map(|x| x.scale)),
+        offset: tensor.concat(bs.map(|x| x.offset)),
+        tover: tensor.concat(bs.map(|x| x.tover)),
+        snr: tensor.concat(bs.map(|x| x.snr)),
+        codes: tensor.concat(bs.map(|x| pad_cols(x.codes, g)), axis: 0),
+    })
+}
+
+// ------------------------------------------------------------------ messages
+
+/// What the messages of a buffer hold.
+struct Found {
+    /// the radials' own fields joined, and the batches they came in (with the moments)
+    rads: Rads,
+    parts: Rads[],
+    vcp: ?Vcp,
+    status: ?Status,
+    counts: map<str, i64>,
+    end_of_volume: bool,
+}
+
+fn decode_vcp(b: tensor, at: i64) -> ?Vcp {
+    let h = bytes_at(b, at, 22)
+    let size = h[0] * 256 + h[1]
+    if size == 0 { return None }
+    let n = h[6] * 256 + h[7]
+    let res = h[10]
+    var cuts: Cut[] = []
+    for k in 0..n {
+        let c = bytes_at(b, at + 22 + 46 * k, 46)
+        let u = |i: i64| c[i] * 256 + c[i + 1]
+        let s = |i: i64| -> i64 { let x = c[i] * 256 + c[i + 1]
+            return if x >= 32768 { x - 65536 } else { x } }
+        let ang = |i: i64| (u(i) as f64) * 360.0 / 65536.0
+        cuts.push(Cut {
+            elevation: ang(0),
+            channel: c[2],
+            waveform: c[3],
+            super_res: c[4],
+            surv_prf: c[5],
+            surv_pulses: u(6),
+            az_rate: (s(8) as f64) * 90.0 / 65536.0,
+            thresholds: [10, 12, 14, 16, 18, 20].map(|i| (s(i) as f64) / 8.0),
+            sector_edges: [ang(22), ang(30), ang(38)],
+            doppler_prf: [u(24), u(32), u(40)],
+            doppler_pulses: [u(26), u(34), u(42)],
+            supplemental: u(28),
+            ebc_angle: ang(36),
+        })
+    }
+    return Some(Vcp {
+        number: h[4] * 256 + h[5],
+        pattern_type: h[2] * 256 + h[3],
+        version: h[8],
+        clutter_map_group: h[9],
+        velocity_resolution: if res == 2 { 0.5 } else if res == 4 { 1.0 } else { 0.0 },
+        pulse_width: h[11],
+        sequencing: h[16] * 256 + h[17],
+        supplemental: h[18] * 256 + h[19],
+        cuts: cuts,
+    })
+}
+
+fn decode_status(b: tensor, at: i64) -> Status {
+    let h = bytes_at(b, at, 54)
+    let u = |i: i64| h[i] * 256 + h[i + 1]
+    let s = |i: i64| -> i64 { let x = h[i] * 256 + h[i + 1]
+        return if x >= 32768 { x - 65536 } else { x } }
+    let build = u(18)
+    let ver = if build > 200 { (build as f64) / 100.0 } else { (build as f64) / 10.0 }
+    return Status {
+        rda_status: u(0),
+        operability: u(2),
+        control: u(4),
+        aux_power: u(6),
+        avg_tx_power: u(8),
+        ref_calibration: (s(10) as f64) / 100.0,
+        data_transmission: u(12),
+        vcp: s(14),
+        build: str.format("{:.1}", ver),
+        operational_mode: u(20),
+        super_res: u(22),
+        alarms: u(28),
+        spot_blanking: u(34),
+    }
+}
+
+/// Walk the messages of a buffer (decompressed records, or the old uncompressed frames):
+/// each starts with 12 bytes of CTM header and a 16-byte message header; messages 29 and 31
+/// are as long as their header says, the rest are 2432-byte frames.
+fn messages(b: tensor, p2: tensor) -> Found {
+    let size = b.shape[0]
+    var at = 0
+    var m31: i64[] = []
+    var m1: i64[] = []
+    var vcp: ?Vcp = None
+    var status: ?Status = None
+    var counts: map<str, i64> = {}
+    while at + 28 <= size {
+        let h = bytes_at(b, at + 12, 16)
+        let hw = h[0] * 256 + h[1]
+        let ty = h[3]
+        var len = 2432
+        if hw != 0 {
+            if hw == 65535 {
+                len = (h[12] * 256 + h[13]) * 65536 + h[14] * 256 + h[15] + 12
+            } else if ty == 31 || ty == 29 {
+                len = 12 + 2 * hw
+            }
+            counts["{ty}"] = (counts.get("{ty}") ?? 0) + 1
+            if ty == 31 { m31.push(at + 28) }
+            if ty == 1 { m1.push(at + 28) }
+            if ty == 5 && vcp == None { vcp = decode_vcp(b, at + 28) }
+            if ty == 2 && status == None && at + 28 + 54 <= size { status = Some(decode_status(b, at + 28)) }
+        }
+        at += len
+    }
+    var parts: Rads[] = []
+    let bf = b.to(f32)
+    if m31.len() > 0 {
+        // batches of 1,000 radials keep the gathers' temporaries small
+        var k = 0
+        while k < m31.len() {
+            parts.push(decode31(b, bf, tensor.from(m31[k..min(k + 1000, m31.len())]).to(i64), p2))
+            k += 1000
+        }
+    }
+    if m1.len() > 0 {
+        var k = 0
+        while k < m1.len() {
+            parts.push(decode1(bf, tensor.from(m1[k..min(k + 1000, m1.len())]).to(i64)))
+            k += 1000
+        }
+    }
+    let rads = join(parts)
+    var end = false
+    if rads.n > 0 { end = (rads.status == 4).to(i64).sum().item() > 0 }
+    return Found { rads: rads, parts: parts, vcp: vcp, status: status, counts: counts, end_of_volume: end }
+}
+
+/// What several buffers' messages hold, together (the first VCP and status).
+fn merge(fs: Found[]) -> Found {
+    var vcp: ?Vcp = None
+    var status: ?Status = None
+    var counts: map<str, i64> = {}
+    var end = false
+    for f in fs {
+        if vcp == None { vcp = f.vcp }
+        if status == None { status = f.status }
+        for (k, v) in f.counts.items() {
+            counts[k] = (counts.get(k) ?? 0) + v
+        }
+        if f.end_of_volume { end = true }
+    }
+    var parts: Rads[] = []
+    for f in fs {
+        for p in f.parts { parts.push(p) }
+    }
+    return Found { rads: join(parts), parts: parts, vcp: vcp, status: status, counts: counts, end_of_volume: end }
+}
+
+// ------------------------------------------------------------------ records and volumes
+
+/// The decompressed LDM records of `b` from byte `at` on (each a 4-byte big-endian size,
+/// negative for the last record of a volume, and a bzip2 stream), as u8 tensors. The records
+/// are decompressed at the same time on the CPU's cores (`parallel for`).
+pub fn records(b: tensor, at: i64 = 24) -> Result<tensor[], str> {
+    let size = b.shape[0]
+    var pieces: tensor[] = []
+    var starts: i64[] = []
+    var p = at
+    while p + 4 <= size {
+        var n = u32_at(b, p)
+        if n >= 2147483648 { n = 4294967296 - n }
+        if n == 0 { break }
+        if p + 4 + n > size { return Err("the LDM record at byte {p} says it is {n} bytes, but the data ends {size - p - 4} bytes after its size") }
+        pieces.push(b[p + 4..p + 4 + n])
+        starts.push(p)
+        p += 4 + n
+    }
+    let done = parallel for piece in pieces { bzip2.decompress(piece) }
+    var out: tensor[] = []
+    for k in 0..done.len() {
+        match done[k] {
+            Ok(r) => out.push(r),
+            Err(e) => return Err("the LDM record at byte {starts[k]}: {e}"),
+        }
+    }
+    return Ok(out)
+}
+
+fn is_bzip(b: tensor, at: i64) -> bool = b.shape[0] >= at + 3 && text_at(b, at, 3) == "BZh"
+
+struct Header {
+    version: str,
+    volume: str,
+    time: f64,
+    site: str,
+}
+
+fn header_of(b: tensor) -> Result<Header, str> {
+    if b.shape[0] < 24 { return Err("a Level II volume starts with a 24-byte header; this is {b.shape[0]} bytes") }
+    let tag = text_at(b, 0, 9)
+    if !tag.starts_with("AR2V") && !tag.starts_with("ARCHIVE2") {
+        return Err("not a NEXRAD Level II volume: it starts with \"{tag}\", not AR2V or ARCHIVE2")
+    }
+    let date = u32_at(b, 12)
+    let ms = u32_at(b, 16)
+    return Ok(Header { version: tag, volume: text_at(b, 9, 3), time: ((date - 1) as f64) * 86400.0 + (ms as f64) / 1000.0, site: text_at(b, 20, 4).trim() })
+}
+
+/// Sweeps from radials: a new sweep where the elevation number changes or a radial says it
+/// starts an elevation (status 0, 3 or 5).
+fn sweeps_of(r: Rads, parts: Rads[], vcp: ?Vcp) -> Sweep[] {
+    var out: Sweep[] = []
+    if r.n == 0 { return out }
+    let el_num = r.el_num.tolist()
+    let status = r.status.tolist()
+    var starts: i64[] = [0]
+    for i in 1..r.n {
+        let st = status[i] % 16
+        if el_num[i] != el_num[i - 1] || st == 0 || st == 3 || st == 5 { starts.push(i) }
+    }
+    starts.push(r.n)
+    var names: str[] = []
+    for p in parts {
+        for k in p.blocks.keys() {
+            if !names.contains(k) { names.push(k) }
+        }
+    }
+    for k in 0..starts.len() - 1 {
+        let a = starts[k]
+        let e = starts[k + 1]
+        let n = e - a
+        var moments: map<str, Moment> = {}
+        for name in names {
+            let found = sweep_block(parts, name, a, e)
+            if found == None { continue }
+            let bk = found.unwrap()
+            let present = bk.present
+            let count = present.to(i64).sum().item()
+            if count == 0 { continue }
+            let g = bk.gates.max().item()
+            let i0 = present.to(i64).argmax()
+            moments[name] = Moment {
+                name: name,
+                gates: g,
+                first: bk.first[i0].item(),
+                spacing: bk.spacing[i0].item(),
+                word: bk.word[i0].item(),
+                scale: bk.scale[i0].item(),
+                offset: bk.offset[i0].item(),
+                radials: count,
+                codes: if bk.codes.shape[1] == g { bk.codes } else { bk.codes[0..n, 0..g] },
+                scales: bk.scale.where(present, bk.scale[i0].item()),
+                offsets: bk.offset.where(present, bk.offset[i0].item()),
+                tover: bk.tover[i0].item(),
+                snr_threshold: bk.snr[i0].item(),
+            }
+        }
+        let num = el_num[a]
+        let mean = r.el[a..e].mean().item()
+        var fixed = mean
+        if let Some(v) = vcp {
+            if num >= 1 && num <= v.cuts.len() { fixed = v.cuts[num - 1].elevation }
+        }
+        out.push(Sweep {
+            index: out.len(),
+            number: num,
+            message: r.kind,
+            radials: n,
+            elevation: mean,
+            fixed_angle: fixed,
+            azimuths: r.az[a..e],
+            elevations: r.el[a..e],
+            times: r.time[a..e],
+            status: r.status[a..e],
+            az_spacing: r.az_spacing[a].item(),
+            sector: r.sector[a].item(),
+            nyquist: r.nyquist[a].item(),
+            unambiguous_range: r.unamb[a].item(),
+            moments: moments,
+        })
+    }
+    return out
+}
+
+fn volume_of(h: Header, f: Found) -> Volume {
+    let r = f.rads
+    var vcp_number = r.vcp
+    if vcp_number == 0 {
+        if let Some(v) = f.vcp { vcp_number = v.number }
+    }
+    return Volume {
+        version: h.version,
+        volume: h.volume,
+        site: if h.site != "" { h.site } else { r.site },
+        time: h.time,
+        lat: r.lat,
+        lon: r.lon,
+        height: r.height,
+        feedhorn: r.feedhorn,
+        vcp_number: vcp_number,
+        vcp: f.vcp,
+        status: f.status,
+        sweeps: sweeps_of(r, f.parts, f.vcp),
+        messages: f.counts,
+    }
+}
+
+/// A Level II volume from its bytes (a u8 tensor or a list of bytes): a whole file, or the
+/// start of one (as many records as there are). Gzip and whole-file bzip2 (as some archives
+/// hold them) are undone first.
+pub fn parse(data: tensor) -> Result<Volume, str> {
+    var b = if type_of(data) == "tensor" { data } else { tensor.from(data).to(u8) }
+    if b.shape[0] >= 2 && b[0].item() == 31 && b[1].item() == 139 {
+        b = gzip.decompress(b)?
+    } else if is_bzip(b, 0) {
+        b = bzip2.decompress(b)?
+    }
+    let h = header_of(b)?
+    let p2 = pow2_f32()
+    if is_bzip(b, 28) {
+        let recs = records(b, 24)?
+        let found = parallel for r in recs { messages(r, p2) }
+        return Ok(volume_of(h, merge(found)))
+    }
+    return Ok(volume_of(h, messages(b[24..b.shape[0]], p2)))
+}
+
+/// A Level II file (a path).
+pub fn read(path: str) -> Result<Volume, str> = parse(tensor.from_file(path, dtype: u8))
+
+// ------------------------------------------------------------------ real-time chunks
+
+/// A volume that arrives in pieces: the chunks bucket's files of one volume, pushed in the
+/// order of their numbers. The start chunk (S) holds the volume header and the metadata
+/// record (messages 15, 13, 18, 3, 5, 2), each intermediate chunk (I) a few LDM records of
+/// radials, the end chunk (E) the last ones.
+pub struct Realtime {
+    header: ?Header,
+    parts: Rads[],
+    vcp: ?Vcp,
+    status: ?Status,
+    counts: map<str, i64>,
+    p2: tensor,
+    /// chunks pushed, radials so far, and whether the end of the volume has arrived
+    chunks: i64,
+    radials: i64,
+    done: bool,
+}
+
+/// A new, empty real-time volume.
+pub fn realtime() -> Realtime = Realtime { header: None, parts: [], vcp: None, status: None, counts: {}, p2: pow2_f32(), chunks: 0, radials: 0, done: false }
+
+impl Realtime {
+    /// Add the next chunk (its bytes); gives how many radials it held.
+    pub fn push(mut self, data: tensor) -> Result<i64, str> {
+        let b = if type_of(data) == "tensor" { data } else { tensor.from(data).to(u8) }
+        var at = 0
+        if b.shape[0] >= 24 && (text_at(b, 0, 4) == "AR2V" || text_at(b, 0, 8) == "ARCHIVE2") {
+            self.header = Some(header_of(b)?)
+            at = 24
+        } else if self.header == None && self.chunks == 0 {
+            return Err("the first chunk of a volume is its start chunk (S), which begins with the volume header; this one begins with something else")
+        }
+        let recs = records(b, at)?
+        self.chunks += 1
+        if recs.len() == 0 { return Ok(0) }
+        let p2 = self.p2
+        let found = parallel for r in recs { messages(r, p2) }
+        let f = merge(found)
+        if self.vcp == None { self.vcp = f.vcp }
+        if self.status == None { self.status = f.status }
+        for (k, v) in f.counts.items() {
+            self.counts[k] = (self.counts.get(k) ?? 0) + v
+        }
+        if f.end_of_volume { self.done = true }
+        for p in f.parts { self.parts.push(p) }
+        self.radials += f.rads.n
+        return Ok(f.rads.n)
+    }
+
+    /// The volume as far as it has arrived (the last sweep may be partly there).
+    pub fn volume(self) -> Volume {
+        let h = self.header ?? Header { version: "", volume: "", time: 0.0, site: "" }
+        return volume_of(h, Found { rads: join(self.parts), parts: self.parts, vcp: self.vcp, status: self.status, counts: self.counts, end_of_volume: self.done })
+    }
+}
+
+/// What kind a chunks-bucket key is: "S" (start), "I" (intermediate) or "E" (end), from its
+/// name (`KATX/370/20261220-002100-001-S`).
+pub fn chunk_kind(key: str) -> str {
+    let parts = key.split("-")
+    return parts[parts.len() - 1]
+}
+
+/// The chunk's number within its volume (1 for the start chunk).
+pub fn chunk_number(key: str) -> i64 {
+    let parts = key.split("-")
+    return match parts[parts.len() - 2].parse_int() {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
+}

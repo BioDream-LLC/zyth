@@ -181,3 +181,30 @@ ro.prepare(cam)
 s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> ro.draw(f) }
 let oc = s.read()
 print("emission: green {round(green, 2)}; occlusion 0.25: {round((oc[32, 44, 0].item() as f64) / (oc[32, 20, 0].item() as f64), 3)} of the open side's sky light")
+
+// 8. mirrored objects (a model matrix with a negative determinant, glTF 2.0 3.7.2.1): their
+// triangles wind the other way on screen, so the GPU's front face is their back; they light
+// as the object they mirror, single-sided or double-sided, and a double-sided object seen
+// from behind is lit on the side facing the light
+let mirror_x = [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+let turned = [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+let mirror_z = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+fn centre(s: any, cam: Camera, g: any, m: Material, model: f64[]) -> f64 {
+    var r = Renderer.new(s, cascades: 0)
+    r.sun([0.3, 0.4, 1.0], intensity: 3.0)
+    r.environment(Environment.uniform([0.0, 0.0, 0.0]))
+    r.add(g, m, model: mul(model, scale(0.5)))
+    r.prepare(cam)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+    return s.read()[32, 32, 0].item() as f64
+}
+let one = material(base_color: [0.8, 0.8, 0.8, 1.0], roughness: 0.6)
+let two = material(base_color: [0.8, 0.8, 0.8, 1.0], roughness: 0.6, double_sided: true)
+let plain_lit = centre(s, cam, quad, one, scale(1.0))
+let same = |x: f64| abs(x / plain_lit - 1.0) < 0.001
+let m1 = centre(s, cam, quad, one, mirror_x)
+let m2 = centre(s, cam, quad, two, mirror_x)
+let b1 = centre(s, cam, quad, two, turned)
+let b2 = centre(s, cam, quad, two, mirror_z)
+let b3 = centre(s, cam, quad, one, turned)
+print("mirrored: lit {round(plain_lit, 3)}; mirrored single-sided {same(m1)}, double-sided {same(m2)}; double-sided from behind {same(b1)}, mirrored to face away {same(b2)}; single-sided from behind not drawn {b3 == 0.0}")

@@ -1,0 +1,98 @@
+// geo.shapefile (item 212). The files in data/shp were written by pyshp 3 (make_shapefile.py)
+// and its reading is the reference (shapefile_reference.zyth): shapes as its GeoJSON (rings
+// grouped into polygons with holes), points with Z and M, records and fields.
+use zyth.fs
+use geo.geojson.{Feature, features}
+use geo.shapefile.{read, read_record, header, count, projection, fields, parse_shp, group_rings, ring_area2}
+use geo.tests.shapefile_reference.{SHAPEFILE}
+
+fn reference() -> any = json.parse(SHAPEFILE).unwrap()
+
+/// pyshp's GeoJSON for a shape as a Feature (through geo.geojson).
+fn as_feature(geo: any) -> Feature {
+    if geo == None { return Feature {} }
+    return features(geo).unwrap()[0]
+}
+
+fn check(name: str) {
+    let want = reference()[name]
+    let fs_ = read("tests/data/shp/{name}.shp").unwrap()
+    assert(fs_.len() == want["count"], "{name}: {fs_.len()} records")
+    let h = header("tests/data/shp/{name}").unwrap()
+    assert(h.shape_type == want["type"] && h.bbox == want["bbox"], "{name}: {h.bbox} vs {want["bbox"]}")
+    assert(count("tests/data/shp/{name}.shp").unwrap() == want["count"])
+    for (i, f) in fs_.enumerate() {
+        let ws = want["shapes"][i]
+        let g = as_feature(ws["geo"])
+        if ws["type"] == 0 {
+            assert(f.kind == "" && f.points.len() == 0 && f.polygons.len() == 0, "{name} {i}: a null shape")
+            continue
+        }
+        // x and y as pyshp's GeoJSON has them (pyshp's GeoJSON keeps x, y and z)
+        let strip = |ps: f64[][]| ps.map(|p| p[0..2])
+        assert(f.points.map(|p| p[0..2]) == g.points.map(|p| p[0..2]), "{name} {i} points")
+        assert(f.lines.map(strip) == g.lines.map(strip), "{name} {i} lines")
+        assert(f.polygons.map(|poly| poly.map(strip)) == g.polygons.map(|poly| poly.map(strip)), "{name} {i}: {f.polygons.len()} polygons vs {g.polygons.len()}")
+        // Z and M as pyshp read them
+        var zs: f64[] = []
+        var ms: f64[] = []
+        let all = f.points + f.lines.flatten() + f.polygons.flatten().flatten()
+        let t = ws["type"]
+        for p in all {
+            if t >= 10 && t < 20 { zs.push(p[2]) }
+            if t >= 20 && t < 30 && p.len() > 2 { ms.push(p[2]) }
+        }
+        if t >= 10 && t < 20 { assert(zs.len() == ws["z"].len() && zs == ws["z"], "{name} {i} z {zs} {ws["z"]}") }
+        if t >= 20 && t < 30 && ws["m"].len() > 0 && ws["m"][0] != None { assert(ms == ws["m"], "{name} {i} m {ms} vs {ws["m"]}") }
+        // attributes
+        let wr = want["records"][i]
+        for (k, v) in wr {
+            assert(f.properties[k] == v, "{name} {i} {k}: {f.properties[k]} vs {v}")
+        }
+    }
+    let fl = fields("tests/data/shp/{name}").unwrap()
+    for (i, w) in want["fields"].enumerate() {
+        assert(fl[i].name == w[0] && fl[i].kind == w[1] && fl[i].width == w[2] && fl[i].decimals == w[3], "{name} field {i}")
+    }
+}
+
+@test
+fn airspace_polygons_with_holes_and_utf8_names() {
+    check("airspace")
+    let fs_ = read("tests/data/shp/airspace").unwrap()
+    // the outer shelf has a hole, the Charlie two outer rings, as pyshp's GeoJSON
+    assert(fs_[0].polygons.len() == 1 && fs_[0].polygons[0].len() == 2)
+    assert(fs_[2].polygons.len() == 2 && fs_[3].properties["NAME"] == "Délta Øne")
+    assert(fs_[3].properties["ACTIVE"] == None && fs_[2].properties["AREA_KM2"] == None && fs_[0].properties["EFFECTIVE"] == "2026-11-26")
+    assert(projection("tests/data/shp/airspace.shp").starts_with("GEOGCS[\"GCS_WGS_1984\""))
+    // one record through the index
+    let r = read_record("tests/data/shp/airspace.shp", 2).unwrap()
+    assert(r.polygons == fs_[2].polygons && read_record("tests/data/shp/airspace.shp", 9).is_err())
+    // an encoding given wins over the .cpg file: read as Latin-1, the UTF-8 bytes are other letters
+    assert(read("tests/data/shp/airspace", encoding: "latin-1").unwrap()[3].properties["NAME"].starts_with("DÃ©lta"))
+}
+
+@test
+fn lines_points_multipoints_and_nulls() {
+    check("routes")
+    check("spots")
+    check("clusters")
+    check("nulls")
+    let s = read("tests/data/shp/spots").unwrap()
+    assert(s[0].points == [[-118.29, 36.58, 4421.0]] && s[1].properties["ELEV_M"] == -85.5)
+    let r = read("tests/data/shp/routes").unwrap()
+    assert(r[0].lines.len() == 2 && r[0].lines[0][1] == [-99.0, 40.5, 10.5])
+}
+
+@test
+fn ring_grouping() {
+    let sq = |x0: f64, y0: f64, s: f64| [[x0, y0], [x0, y0 + s], [x0 + s, y0 + s], [x0 + s, y0], [x0, y0]]
+    let rev = |r: f64[][]| { var o = r.clone(); o.reverse(); o }
+    assert(ring_area2(sq(0.0, 0.0, 2.0)) < 0.0)
+    // two outer squares, a hole in the second, a hole in a hole's place of the first
+    let g = group_rings([sq(0.0, 0.0, 10.0), sq(20.0, 0.0, 10.0), rev(sq(22.0, 2.0, 2.0)), rev(sq(1.0, 1.0, 3.0))])
+    assert(g.len() == 2 && g[0].len() == 2 && g[1].len() == 2 && g[1][1][0] == [22.0, 2.0], "{g}")
+    // a lone counter-clockwise ring is an outer ring
+    assert(group_rings([rev(sq(0.0, 0.0, 1.0))]).len() == 1)
+    assert(parse_shp([1, 2, 3]).is_err() && read("tests/data/shp/none").is_err())
+}

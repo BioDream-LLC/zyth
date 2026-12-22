@@ -1,0 +1,79 @@
+// aviation.metar and aviation.taf (item 212) on invented reports covering the groups and
+// the edge cases (the live comparison with aviationweather.gov is tests/app/geodata/awc_live.zyth).
+use aviation.metar.{parse, category, weather_group}
+use aviation.taf.{parse as parse_taf}
+
+fn close(a: ?f64, b: f64) -> bool = a != None && (a.unwrap() - b).abs() < 1e-6
+
+@test
+fn us_metar() {
+    let m = parse("METAR KXYZ 221751Z 32012G18KT 280V350 1 1/2SM R04R/2200V4000FT/U -SHRA BR BKN008 OVC015CB M01/M04 A2992 RMK AO2 SLP132 T10061039 $").unwrap()
+    assert(m.kind == "METAR" && m.station == "KXYZ" && m.day == 22 && m.hour == 17 && m.minute == 51)
+    let w = m.wx
+    assert(w.wind_dir == Some(320) && close(w.wind_speed_kt, 12.0) && close(w.wind_gust_kt, 18.0) && w.wind_from == Some(280) && w.wind_to == Some(350))
+    assert(close(w.visibility_sm, 1.5), "{w.visibility_sm}")
+    assert(m.rvr.len() == 1 && m.rvr[0].runway == "04R" && m.rvr[0].value == 2200 && m.rvr[0].high == Some(4000) && m.rvr[0].unit == "FT" && m.rvr[0].tendency == "U")
+    assert(w.weather.len() == 2 && w.weather[0].intensity == "-" && w.weather[0].descriptor == "SH" && w.weather[0].phenomena == ["RA"] && w.weather[1].phenomena == ["BR"])
+    assert(w.clouds.len() == 2 && w.clouds[0].cover == "BKN" && w.clouds[0].base_ft == Some(800) && w.clouds[1].kind == "CB")
+    // the remarks' tenths win over the body's whole degrees
+    assert(close(m.temp_c, -0.6) && close(m.dewpoint_c, -3.9) && close(m.altimeter_inhg, 29.92) && close(m.sea_level_hpa, 1013.2))
+    assert(m.ceiling_ft == Some(800) && m.flight_category == "IFR" && m.remarks.starts_with("AO2"))
+    assert(w.unparsed.len() == 0, "{w.unparsed}")
+}
+
+@test
+fn international_metar() {
+    let m = parse("METAR EGXX 220620Z COR AUTO 28007KT 9999 NCD 04/02 Q1004 NOSIG").unwrap()
+    assert(m.corrected && m.auto && close(m.wx.visibility_m, 10000.0) && m.wx.visibility_more && m.wx.clouds[0].cover == "NCD")
+    assert(close(m.altimeter_hpa, 1004.0) && m.trend == "NOSIG" && m.flight_category == "VFR" && m.ceiling_ft == None)
+    let c = parse("LFXX 221030Z 24015MPS CAVOK 18/10 Q1018 BECMG 25020G30KT").unwrap()
+    assert(c.wx.cavok && c.flight_category == "VFR" && close(c.wx.wind_speed_kt, 15.0 * 3600.0 / 1852.0) && c.trend == "BECMG 25020G30KT")
+    let f = parse("METAR ULXX 220600Z 00000MPS 0300 R24/0450N FZFG VV001 M12/M13 Q1030").unwrap()
+    assert(close(f.wx.visibility_m, 300.0) && f.wx.weather[0].descriptor == "FZ" && f.wx.vertical_visibility_ft == Some(100) && f.ceiling_ft == Some(100) && f.flight_category == "LIFR")
+    assert(f.rvr[0].value == 450 && f.rvr[0].unit == "M" && f.rvr[0].tendency == "N")
+    // 5000 m is 3.1 SM: marginal
+    assert(parse("EDXX 221020Z 18005KT 5000 -RA SCT040 08/06 Q1010").unwrap().flight_category == "MVFR")
+    assert(parse("EDXX 221020Z 18005KT 4000 1500SW BR FEW005 08/06 Q1010").unwrap().wx.visibility_m == Some(4000.0))
+}
+
+@test
+fn odd_groups() {
+    let v = parse("SPECI KXYZ 221812Z VRB03KT M1/4SM +TSRAGR VCFG FEW002 SCT///CB BKN010TCU 15/14 A2990 RMK FUNNEL CLOUD").unwrap()
+    assert(v.kind == "SPECI" && v.wx.wind_variable && v.wx.wind_dir == None && v.wx.visibility_less && close(v.wx.visibility_sm, 0.25))
+    assert(v.wx.weather[0].intensity == "+" && v.wx.weather[0].descriptor == "TS" && v.wx.weather[0].phenomena == ["RA", "GR"] && v.wx.weather[1].intensity == "VC")
+    assert(v.wx.clouds[1].base_ft == None && v.wx.clouds[1].kind == "CB" && v.ceiling_ft == Some(1000) && v.flight_category == "LIFR")
+    let a = parse("METAR KXYZ 220553Z AUTO /////KT 10SM CLR ///// A3001 RMK AO2 PWINO").unwrap()
+    assert(a.wx.wind_speed_kt == None && a.flight_category == "VFR" && a.temp_c == None)
+    let p = parse("KXYZ 220553Z 05012KT P6SM OVC031 M02/M07 A2950").unwrap()
+    assert(p.wx.visibility_more && close(p.wx.visibility_sm, 6.0) && p.flight_category == "VFR")
+    // boundaries: 3,000 ft and 5 SM are still marginal; 500 ft and 1 SM are IFR
+    assert(category(Some(3000), Some(10.0)) == "MVFR" && category(Some(3100), Some(5.0)) == "MVFR" && category(Some(3100), Some(6.0)) == "VFR")
+    assert(category(Some(500), Some(10.0)) == "IFR" && category(Some(499), None) == "LIFR" && category(None, Some(1.0)) == "IFR" && category(None, Some(0.75)) == "LIFR" && category(None, None) == "")
+    let n = parse("METAR KXYZ 221755Z NIL").unwrap()
+    assert(n.nil && n.flight_category == "")
+    assert(parse("hello").is_err() && weather_group("SH") == None && weather_group("TS") != None && weather_group("RERA") == None)
+    let r = parse("METAR KXYZ 221855Z 27010KT 3SM -RA BR OVC006 11/10 A2985 RERA WS R27").unwrap()
+    assert(r.recent.len() == 1 && r.recent[0].phenomena == ["RA"] && r.flight_category == "IFR")
+    let k = parse("METAR CYXX 221800Z 31025G35KMH 15SM FEW030 BKN250 M05/M10 A3010 RMK SC1CI6").unwrap()
+    assert(close(k.wx.wind_speed_kt, 25.0 / 1.852) && close(k.wx.visibility_sm, 15.0) && k.ceiling_ft == Some(25000) && k.flight_category == "VFR")
+}
+
+@test
+fn tafs() {
+    let t = parse_taf("TAF AMD KXYZ 220527Z 2206/2312 31013G19KT P6SM SCT250\n  FM220900 32009KT 2SM BR OVC008\n  TEMPO 2210/2214 1/2SM FG VV002\n  FM221500 VRB05KT P6SM FEW250 WS020/31045KT\n  PROB30 2220/2224 3SM -TSRA BKN030CB\n  BECMG 2302/2304 NSW=").unwrap()
+    assert(t.amended && t.station == "KXYZ" && t.issue_day == 22 && t.from_hour == 6 && t.to_day == 23 && t.to_hour == 12)
+    assert(t.periods.len() == 6, "{t.periods.len()}")
+    let p = t.periods
+    assert(p[0].change == "" && p[0].category == "VFR" && p[0].to_hour == 9 && close(p[0].wx.wind_gust_kt, 19.0))
+    assert(p[1].change == "FM" && p[1].from_hour == 9 && p[1].to_hour == 15 && p[1].category == "IFR" && p[1].ceiling_ft == Some(800))
+    assert(p[2].change == "TEMPO" && p[2].from_hour == 10 && p[2].to_hour == 14 && p[2].category == "LIFR" && p[2].wx.vertical_visibility_ft == Some(200))
+    assert(p[3].change == "FM" && p[3].wx.wind_variable && p[3].wx.shear_ft == Some(2000) && p[3].wx.shear_dir == Some(310) && close(p[3].wx.shear_kt, 45.0))
+    assert(p[4].change == "PROB" && p[4].probability == 30 && p[4].category == "MVFR" && p[4].wx.clouds[0].kind == "CB")
+    assert(p[5].change == "BECMG" && p[5].wx.no_weather && p[5].category == "" && p[5].from_day == 23)
+    assert(p[1].text == "FM220900 32009KT 2SM BR OVC008", p[1].text)
+    let e = parse_taf("TAF EGXX 221100Z 2212/2318 22015KT 9999 SCT030 PROB40 TEMPO 2214/2218 4000 SHRA BKN012 TX12/2214Z TN03/2306Z").unwrap()
+    assert(e.periods.len() == 2 && e.periods[1].change == "PROB TEMPO" && e.periods[1].probability == 40 && e.periods[1].category == "IFR", "{e.periods.len()} {e.periods[1].change} {e.periods[1].category}")
+    assert(e.temps.len() == 2 && e.temps[0].kind == "max" && e.temps[0].temp_c == 12.0 && e.temps[1].kind == "min" && e.temps[1].hour == 6)
+    assert(parse_taf("TAF KXYZ 221130Z 2212/2318 CNL").unwrap().cancelled)
+    assert(parse_taf("TAF 2212/2318").is_err())
+}

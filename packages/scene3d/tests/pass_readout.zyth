@@ -1,0 +1,38 @@
+// The "built in Zyth" readout (item 218): frame time from run, GPU time per pass by timestamp
+// queries (named by surface), the adapter, counts; drawn as text over the frame.
+use zyth.gfx
+use scene3d.{Scene, Orbit, cube}
+use scene3d.readout.{Readout}
+
+var hud = Readout.new()
+let s = gfx.surface(width: 160, height: 120)
+hud.name(s.id, "scene")
+var sc = Scene.new(s)
+sc.add(cube(), color: [1.0, 0.5, 0.2])
+let view = Orbit.new(distance: 4.0).view()
+s.run(frames: 6) { f ->
+    sc.draw(f, view, aspect: f.aspect)
+    hud.draw(f, counts: {"aircraft": 15000})
+}
+let _ = gfx.gpu_times(wait: true)
+hud.take(0.016)
+let l = hud.lines(counts: {"aircraft": 15000})
+print(l[0])
+print("frame line: {l[1].starts_with("frame ") && l[1].ends_with(" fps)")}")
+// (on the CPU renderer: "CPU renderer, N threads, path cpu")
+let gpu_line = l[2].starts_with("GPU ") && l[2].ends_with(", path gpu")
+let cpu_line = l[2].starts_with("CPU renderer, ") && l[2].ends_with(", path cpu")
+print("adapter line: {gpu_line || cpu_line}")
+let timed = l[3].starts_with("GPU time ") && l.any(|x| x.starts_with("  scene "))
+let not_there = l[3].starts_with("GPU time: not available (")
+print("GPU time per pass, or why not: {timed || not_there}")
+print("count: {l[l.len() - 1]}")
+// text drawn over the frame: white pixels in the top left corner
+let px = s.read()
+var white = 0
+for y in 0..20 {
+    for x in 0..100 {
+        if px[y, x, 0].item() > 200 && px[y, x, 1].item() > 200 && px[y, x, 2].item() > 200 { white += 1 }
+    }
+}
+print("text drawn: {white > 20}")

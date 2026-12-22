@@ -1,0 +1,58 @@
+// storm.gpu against the CPU (STATUS items 214, 215): the GPU's labels equal `t.label`'s on the
+// made-up fields of tests/data (and so SciPy's, label_test.zyth) and on a bigger one, with 6-
+// and 26-connectivity; the jump-flooding distance field against the exact distance transform.
+// Lines starting with `~` are timings (not compared). Run by crates/zyth-cli/tests/storm.rs in
+// builds that draw.
+use storm.{grid}
+use storm.gpu.{label, field}
+
+fn load(name: str, shape: i64[]) -> tensor = tensor.from_file("tests/data/{name}.u8", dtype: u8, shape: shape).to(f32)
+
+fn same(a: tensor, b: tensor) -> bool = (a != b).to(i64).sum().item() == 0
+
+/// A bigger made-up field: blobs of every size from a few cells to long snakes.
+fn big(nz: i64, ny: i64, nx: i64) -> tensor {
+    let k = tensor.arange(nz).to(f64).reshape([nz, 1, 1])
+    let j = tensor.arange(ny).to(f64).reshape([1, ny, 1])
+    let i = tensor.arange(nx).to(f64).reshape([1, 1, nx])
+    let v = (i * 0.21 + j * 0.05).sin() * (j * 0.17 - k * 0.3).cos() + (i * 0.037 + k * 0.5).sin() * 0.6 + (i * j * 0.0011).cos() * 0.4
+    return (v * 25.0 + 40.0).to(f32)
+}
+
+for (name, shape) in [("cube", [24, 40, 48]), ("flat", [8, 64, 96]), ("rough", [16, 32, 32]), ("plane", [120, 160])] {
+    let v = load(name, shape)
+    var ok = true
+    for c in [if shape.len() == 3 { 6 } else { 4 }, if shape.len() == 3 { 26 } else { 8 }] {
+        ok = ok && same(label(v, threshold: 50.0, connectivity: c), v.label(threshold: 50.0, connectivity: c))
+    }
+    print("{name}: GPU labels equal the CPU's: {ok}")
+}
+
+let b = big(48, 300, 300)
+for c in [6, 26] {
+    let t0 = time.now()
+    let gl = label(b, threshold: 55.0, connectivity: c)
+    let t1 = time.now()
+    let cl = b.label(threshold: 55.0, connectivity: c)
+    let t2 = time.now()
+    print("300 x 300 x 48, {c}-connectivity: equal {same(gl, cl)}, components over 100: {cl.max().item() > 100}")
+    print("~ GPU {(t1 - t0) * 1000.0:.0f} ms, CPU {(t2 - t1) * 1000.0:.0f} ms, {cl.max().item()} components")
+}
+
+// distances: jump flooding against the exact transform (cells 1 km x 1 km x 0.5 km)
+let g = grid(35.0, -97.0, nx: 300, ny: 300, nz: 48, dx: 1000.0, dz: 500.0)
+for th in [70.0, 62.0] {
+    let t0 = time.now()
+    let f = field(b, g, threshold: th)
+    let d = f.distances().to(f64)
+    let t1 = time.now()
+    let e = b.distance_transform(threshold: th, sampling: [500.0, 1000.0, 1000.0])
+    let t2 = time.now()
+    let diff = d - e
+    let n = d.numel()
+    let exact = (diff.abs() < 0.5).to(i64).sum().item() as f64 / (n as f64)
+    let worst = diff.max().item()
+    let rel = (diff / e.clamp(1.0, 1.0e30)).max().item()
+    print("threshold {th}: never nearer than exact: {diff.min().item() > -0.5}, exact in over 99%: {exact > 0.99}, worst over by under 1 km: {worst < 1000.0}")
+    print("~ {f.passes} passes, exact in {exact * 100.0:.3f}% of {n} cells, worst {worst:.1f} m ({rel * 100.0:.2f}%); GPU {(t1 - t0) * 1000.0:.0f} ms, CPU exact {(t2 - t1) * 1000.0:.0f} ms")
+}

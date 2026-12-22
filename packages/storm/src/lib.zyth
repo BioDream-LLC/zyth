@@ -1,0 +1,418 @@
+//! storm: storm cores in 3D radar grids and their tracks from scan to scan (Hyper Radar HR16).
+//!
+//!     use storm.{grid, cores, tracker}
+//!     let g = grid(35.33, -97.28, nx: 300, ny: 300, nz: 24, dx: 1000.0, dz: 500.0, z0: 500.0)
+//!     var tr = tracker(g)
+//!     for (time, dbz) in scans {                       // f32 [nz, ny, nx] dBZ, NaN = no data
+//!         let c = cores(dbz, g, threshold: 50.0)       // the blobs above 50 dBZ
+//!         tr.update(c, time)
+//!         for t in tr.tracks { print("{t.id} {t.speed:.1f} m/s toward {t.heading:.0f}") }
+//!     }
+//!
+//! Cores are the connected components of the cells at or above the threshold (`t.label`,
+//! 26-connectivity by default) with their size, centroid, top and peak (`labels.components`).
+//! Tracks follow them: each previous core is moved by its track's motion to where it should be
+//! now, laid over the new labels, and linked to the new cores it overlaps (or, without overlap,
+//! the nearest within reach of `max_speed`); the best link of each continues the track, a
+//! second new core linked to one track is a split (a new track, `split_from`), and a second
+//! track linked to one new core is a merge (that track ends, `merged_into`). The GPU versions
+//! of the labelling and a distance field for "how far is the nearest core" are `storm.gpu`.
+//!
+//! Grids are boxes as `nexrad.grid.box` makes them: `nx` x `ny` x `nz` cells, azimuthal
+//! equidistant around (`lat`, `lon`), x east and y north of the centre, z height above sea
+//! level of level 0 = `z0`; tensors are [nz, ny, nx].
+
+use geo.{EARTH_RADIUS}
+
+/// A box of cells (the same fields and meaning as `nexrad.grid.Box`).
+pub struct Grid {
+    lat: f64,
+    lon: f64,
+    nx: i64,
+    ny: i64,
+    nz: i64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    z0: f64,
+}
+
+/// A box of `nx` x `ny` x `nz` cells centred on (`lat`, `lon`).
+pub fn grid(lat: f64, lon: f64, nx: i64 = 200, ny: i64 = 200, nz: i64 = 20, dx: f64 = 1000.0, dy: f64 = 0.0, dz: f64 = 500.0, z0: f64 = 500.0) -> Grid {
+    return Grid { lat: lat, lon: lon, nx: nx, ny: ny, nz: nz, dx: dx, dy: if dy > 0.0 { dy } else { dx }, dz: dz, z0: z0 }
+}
+
+/// The grid of a `nexrad.grid.Box` (or anything with the same fields).
+pub fn grid_of(b: any) -> Grid = grid(b.lat, b.lon, nx: b.nx, ny: b.ny, nz: b.nz, dx: b.dx, dy: b.dy, dz: b.dz, z0: b.z0)
+
+impl Grid {
+    /// x (east of the centre, metres) of the cells in column `i`
+    pub fn x_at(self, i: f64) -> f64 = (i - ((self.nx - 1) as f64) / 2.0) * self.dx
+    pub fn y_at(self, j: f64) -> f64 = (j - ((self.ny - 1) as f64) / 2.0) * self.dy
+    pub fn z_at(self, k: f64) -> f64 = k * self.dz + self.z0
+    /// x of column 0, y of row 0, z of level 0 (metres)
+    pub fn origin(self) -> f64[] = [self.x_at(0.0), self.y_at(0.0), self.z0]
+
+    /// Latitude and longitude of the point (x, y) metres east and north of the centre.
+    pub fn latlon(self, x: f64, y: f64, radius: f64 = EARTH_RADIUS) -> f64[] {
+        let d = sqrt(x * x + y * y) / radius
+        if d == 0.0 { return [self.lat, self.lon] }
+        let th = atan2(x, y)
+        let p1 = self.lat * PI / 180.0
+        let sp2 = (cos(d) * sin(p1) + sin(d) * cos(th) * cos(p1)).clamp(-1.0, 1.0)
+        let dl = atan2(sin(th) * sin(d) * cos(p1), cos(d) - sp2 * sin(p1))
+        return [asin(sp2) * 180.0 / PI, self.lon + dl * 180.0 / PI]
+    }
+
+    /// The box's x and y (metres) of points given by latitude and longitude (tensors of any
+    /// one shape): the azimuthal equidistant projection on the sphere.
+    pub fn xy(self, lat: tensor, lon: tensor, radius: f64 = EARTH_RADIUS) -> tensor[] {
+        let p1 = self.lat * PI / 180.0
+        let p2 = lat.to(f64) * (PI / 180.0)
+        let dl = (lon.to(f64) - self.lon) * (PI / 180.0)
+        let a = ((p2 - p1) / 2.0).sin()
+        let b = (dl / 2.0).sin()
+        let h = (a * a + p2.cos() * cos(p1) * b * b).clamp(0.0, 1.0)
+        let s = h.sqrt().asin() * (2.0 * radius)
+        let th = (dl.sin() * p2.cos()).atan2(p2.sin() * cos(p1) - p2.cos() * dl.cos() * sin(p1))
+        return [s * th.sin(), s * th.cos()]
+    }
+}
+
+/// One storm core (a connected blob at or above the threshold) of one scan.
+pub struct Core {
+    /// its number in `Cores.labels`
+    label: i64,
+    cells: i64,
+    /// cubic kilometres
+    volume: f64,
+    /// the centroid: metres east and north of the grid's centre, height above sea level
+    x: f64,
+    y: f64,
+    z: f64,
+    lat: f64,
+    lon: f64,
+    /// the highest value and where (metres)
+    max: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    /// the top: the height of the highest cell's top (metres)
+    top: f64,
+    /// bounding box in cells, [k, j, i] (level, row, column), both ends included
+    lo: i64[],
+    hi: i64[],
+}
+
+/// The cores of one scan: the labels of every cell (i64 [nz, ny, nx], 0 = none) and a Core for
+/// each label kept (labels of blobs under `min_cells` stay in `labels` but have no Core).
+pub struct Cores {
+    labels: tensor,
+    cores: Core[],
+    count: i64,
+    threshold: f64,
+}
+
+impl Cores {
+    /// The core with label `l`, if kept.
+    pub fn of(self, l: i64) -> ?Core {
+        for c in self.cores { if c.label == l { return Some(c) } }
+        return None
+    }
+}
+
+/// The storm cores of `dbz` (f32 or f64 [nz, ny, nx]): cells at or above `threshold`,
+/// joined by faces (`connectivity: 6`) or also edges and corners (26). `labels:` gives labels
+/// made elsewhere (`storm.gpu.label`), which must be the ones `label` gives.
+pub fn cores(dbz: tensor, g: Grid, threshold: f64 = 50.0, connectivity: i64 = 26, min_cells: i64 = 1, labels: ?tensor = None) -> Cores {
+    let lab = labels ?? dbz.label(threshold: threshold, connectivity: connectivity)
+    let comps = lab.components(dbz.to(f64), cell: [g.dz / 1000.0, g.dy / 1000.0, g.dx / 1000.0])
+    var out: Core[] = []
+    for c in comps {
+        if c.cells < min_cells { continue }
+        let x = g.x_at(c.centroid[2])
+        let y = g.y_at(c.centroid[1])
+        let ll = g.latlon(x, y)
+        out.push(Core {
+            label: c.label, cells: c.cells, volume: c.volume,
+            x: x, y: y, z: g.z_at(c.centroid[0]), lat: ll[0], lon: ll[1],
+            max: c.max, max_x: g.x_at(c.max_at[2] as f64), max_y: g.y_at(c.max_at[1] as f64), max_z: g.z_at(c.max_at[0] as f64),
+            top: g.z_at(c.hi[0] as f64) + g.dz / 2.0, lo: c.lo, hi: c.hi,
+        })
+    }
+    return Cores { labels: lab, cores: out, count: comps.len(), threshold: threshold }
+}
+
+/// A storm core followed from scan to scan.
+pub struct Track {
+    id: i64,
+    /// its core's label in the latest scan
+    label: i64,
+    x: f64,
+    y: f64,
+    z: f64,
+    lat: f64,
+    lon: f64,
+    /// motion, metres a second east and north
+    vx: f64,
+    vy: f64,
+    /// metres a second, and the direction it moves toward (degrees from north, clockwise)
+    speed: f64,
+    heading: f64,
+    cells: i64,
+    volume: f64,
+    max: f64,
+    top: f64,
+    /// scans seen, the first and the latest time (seconds)
+    scans: i64,
+    first: f64,
+    time: f64,
+    /// [time, x, y] of every scan
+    path: f64[][],
+    /// the track it split from (0: none), the tracks merged into it, the one it merged into
+    split_from: i64,
+    merged_from: i64[],
+    merged_into: i64,
+    /// why it ended: "" while alive, "merged" or "gone"
+    ended: str,
+}
+
+impl Track {
+    /// Where its centroid should be `dt` seconds after its latest scan: [x, y].
+    pub fn predict(self, dt: f64) -> f64[] = [self.x + self.vx * dt, self.y + self.vy * dt]
+}
+
+/// What one update did.
+pub struct Update {
+    continued: i64,
+    started: i64,
+    splits: i64,
+    merges: i64,
+    ended: i64,
+}
+
+/// Tracks of storm cores; `update` it with each scan's cores, oldest first.
+pub struct Tracker {
+    g: Grid,
+    tracks: Track[],
+    /// tracks that ended (merged or gone), latest last
+    ended: Track[],
+    next_id: i64,
+    time: f64,
+    labels: ?tensor,
+    /// the fastest a storm is taken to move (m/s): how far a core without overlap may be matched
+    max_speed: f64,
+    /// a link needs this share of the smaller core's cells to overlap once moved
+    min_overlap: f64,
+    /// weight of the newest motion against the track's motion so far
+    alpha: f64,
+    last: Update,
+}
+
+/// A tracker on grid `g`.
+pub fn tracker(g: Grid, max_speed: f64 = 40.0, min_overlap: f64 = 0.05, alpha: f64 = 0.6) -> Tracker {
+    return Tracker { g: g, tracks: [], ended: [], next_id: 1, time: 0.0, labels: None, max_speed: max_speed, min_overlap: min_overlap, alpha: alpha, last: Update { continued: 0, started: 0, splits: 0, merges: 0, ended: 0 } }
+}
+
+fn heading_of(vx: f64, vy: f64) -> f64 {
+    let h = atan2(vx, vy) * 180.0 / PI
+    return if h < 0.0 { h + 360.0 } else { h }
+}
+
+/// A link between a previous track (index p) and a new core (index q).
+struct Link {
+    p: i64,
+    q: i64,
+    overlap: i64,
+    dist: f64,
+    score: f64,
+}
+
+/// How many of each previous core's cells, moved by its track's motion over `dt`, land on each
+/// new label: {"p,q-label": count}, p the track's index.
+fn overlaps(prev: tensor, now: tensor, tracks: Track[], g: Grid, dt: f64) -> map<str, i64> {
+    var out: map<str, i64> = {}
+    if tracks.len() == 0 { return out }
+    let nz = g.nz
+    let ny = g.ny
+    let nx = g.nx
+    // the cells of the previous cores, and the track of each (by its label)
+    let at = (prev > 0).nonzero()                    // [K, 3] (k, j, i)
+    let k_cells = at.shape[0]
+    if k_cells == 0 { return out }
+    let lab = prev.reshape([nz * ny * nx]).index_select((at.select(1, 0) * (ny * nx) + at.select(1, 1) * nx + at.select(1, 2)))
+    let maxl = prev.max().item() as i64
+    var sx = [0] * (maxl + 1)
+    var sy = [0] * (maxl + 1)
+    var ti = [-1] * (maxl + 1)
+    for (p, t) in tracks.enumerate() {
+        sx[t.label] = round(t.vx * dt / g.dx) as i64
+        sy[t.label] = round(t.vy * dt / g.dy) as i64
+        ti[t.label] = p
+    }
+    let i2 = at.select(1, 2) + tensor.from(sx).index_select(lab)
+    let j2 = at.select(1, 1) + tensor.from(sy).index_select(lab)
+    let k2 = at.select(1, 0)
+    let inside = (i2 >= 0) & (i2 < nx) & (j2 >= 0) & (j2 < ny)
+    let flat = (k2 * (ny * nx) + j2.clamp(0, ny - 1) * nx + i2.clamp(0, nx - 1))
+    let hit = now.reshape([nz * ny * nx]).index_select(flat).where(inside, 0)
+    let keep = (hit > 0) & (tensor.from(ti).index_select(lab) >= 0)
+    if !keep.any() { return out }
+    let ids = keep.nonzero().reshape([-1])
+    let pl = lab.index_select(ids).tolist()
+    let ql = hit.index_select(ids).tolist()
+    for n in 0..pl.len() {
+        let key = "{ti[pl[n]]},{ql[n]}"
+        out[key] = (out.get(key) ?? 0) + 1
+    }
+    return out
+}
+
+impl Tracker {
+    /// The tracks alive after the latest update, by id.
+    pub fn get(self, id: i64) -> ?Track {
+        for t in self.tracks { if t.id == id { return Some(t) } }
+        for t in self.ended { if t.id == id { return Some(t) } }
+        return None
+    }
+
+    /// Motion (m/s east, north) of every label of the latest scan: f32 [labels + 1, 2] (row 0
+    /// and labels without a track: no motion), for `storm.gpu` and `storm.route` queries.
+    pub fn velocities(self) -> tensor {
+        let n = match self.labels { Some(l) => l.max().item() as i64, None => 0 }
+        var v = [0.0] * (2 * (n + 1))
+        for t in self.tracks {
+            v[2 * t.label] = t.vx
+            v[2 * t.label + 1] = t.vy
+        }
+        return tensor.from(v, f64).reshape([n + 1, 2]).to(f32)
+    }
+
+    /// Take the cores of the next scan, made at `time` (seconds, any epoch, increasing).
+    pub fn update(mut self, c: Cores, time: f64) -> Update {
+        let g = self.g
+        var u = Update { continued: 0, started: 0, splits: 0, merges: 0, ended: 0 }
+        let dt = time - self.time
+        let first = self.labels == None || dt <= 0.0
+        var links: Link[] = []
+        if !first {
+            let ov = overlaps(self.labels.unwrap(), c.labels, self.tracks, g, dt)
+            let reach = self.max_speed * dt + 2.0 * max(g.dx, g.dy)
+            for (p, t) in self.tracks.enumerate() {
+                let pr = t.predict(dt)
+                for (q, k) in c.cores.enumerate() {
+                    let n = ov.get("{p},{k.label}") ?? 0
+                    let d = sqrt((k.x - pr[0]) ** 2.0 + (k.y - pr[1]) ** 2.0)
+                    let share = (n as f64) / (min(t.cells, k.cells) as f64)
+                    if share >= self.min_overlap {
+                        links.push(Link { p: p, q: q, overlap: n, dist: d, score: 1.0 + share })
+                    } else if n == 0 && d <= reach {
+                        links.push(Link { p: p, q: q, overlap: 0, dist: d, score: 1.0 - d / reach })
+                    }
+                }
+            }
+        }
+        links = links.sorted_by(|a, b| if a.score > b.score { -1 } else if a.score < b.score { 1 } else { 0 })
+        let np = self.tracks.len()
+        let nq = c.cores.len()
+        var p_main = [-1] * np            // the new core each track continues as
+        var q_main = [-1] * nq            // the track each new core continues
+        var q_split = [-1] * nq           // the track a new core split from
+        var p_merged = [-1] * np          // the new core a track merged into
+        for l in links {
+            if p_main[l.p] < 0 && q_main[l.q] < 0 {
+                p_main[l.p] = l.q
+                q_main[l.q] = l.p
+            }
+        }
+        for l in links {
+            if p_main[l.p] == l.q { continue }
+            if q_main[l.q] < 0 && q_split[l.q] < 0 && p_main[l.p] >= 0 {
+                q_split[l.q] = l.p
+            } else if p_main[l.p] < 0 && p_merged[l.p] < 0 && q_main[l.q] >= 0 {
+                p_merged[l.p] = l.q
+            }
+        }
+        // a core with a split or merge beside it moved by more than its motion: keep the motion
+        var busy = [false] * nq
+        for q in 0..nq { if q_split[q] >= 0 { busy[p_main[q_split[q]]] = true } }
+        for p in 0..np { if p_merged[p] >= 0 { busy[p_merged[p]] = true } }
+        var alive: Track[] = []
+        var new_of = [-1] * nq            // the id of the track each new core is now
+        for (q, k) in c.cores.enumerate() {
+            let p = q_main[q]
+            if p >= 0 {
+                var t = self.tracks[p]
+                let rvx = (k.x - t.x) / dt
+                let rvy = (k.y - t.y) / dt
+                if !busy[q] || t.scans < 2 {
+                    let a = if t.scans >= 2 { self.alpha } else { 1.0 }
+                    t.vx = a * rvx + (1.0 - a) * t.vx
+                    t.vy = a * rvy + (1.0 - a) * t.vy
+                }
+                t.label = k.label
+                t.x = k.x
+                t.y = k.y
+                t.z = k.z
+                t.lat = k.lat
+                t.lon = k.lon
+                t.cells = k.cells
+                t.volume = k.volume
+                t.max = k.max
+                t.top = k.top
+                t.scans += 1
+                t.time = time
+                t.path.push([time, k.x, k.y])
+                t.speed = sqrt(t.vx * t.vx + t.vy * t.vy)
+                t.heading = heading_of(t.vx, t.vy)
+                new_of[q] = t.id
+                alive.push(t)
+                u.continued += 1
+            } else {
+                let parent = q_split[q]
+                var vx = 0.0
+                var vy = 0.0
+                var from = 0
+                if parent >= 0 {
+                    vx = self.tracks[parent].vx
+                    vy = self.tracks[parent].vy
+                    from = self.tracks[parent].id
+                    u.splits += 1
+                } else {
+                    u.started += 1
+                }
+                let t = Track {
+                    id: self.next_id, label: k.label, x: k.x, y: k.y, z: k.z, lat: k.lat, lon: k.lon,
+                    vx: vx, vy: vy, speed: sqrt(vx * vx + vy * vy), heading: heading_of(vx, vy),
+                    cells: k.cells, volume: k.volume, max: k.max, top: k.top, scans: if parent >= 0 { 2 } else { 1 },
+                    first: time, time: time, path: [[time, k.x, k.y]], split_from: from, merged_from: [], merged_into: 0, ended: "",
+                }
+                self.next_id += 1
+                new_of[q] = t.id
+                alive.push(t)
+            }
+        }
+        for (p, t0) in self.tracks.enumerate() {
+            if p_main[p] >= 0 { continue }
+            var t = t0
+            if p_merged[p] >= 0 {
+                let into = new_of[p_merged[p]]
+                t.merged_into = into
+                t.ended = "merged"
+                for (i, a) in alive.enumerate() {
+                    if a.id == into { alive[i].merged_from.push(t.id) }
+                }
+                u.merges += 1
+            } else {
+                t.ended = "gone"
+                u.ended += 1
+            }
+            self.ended.push(t)
+        }
+        self.tracks = alive
+        self.labels = Some(c.labels)
+        self.time = time
+        self.last = u
+        return u
+    }
+}

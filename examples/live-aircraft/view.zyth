@@ -1,0 +1,27 @@
+// What the page (page.zyth) and the native check (client.zyth) both do with the feed: decode
+// every message straight into tensors (one per field) and print what came.
+use zyth.net.pack
+
+pub fn follow(ws: any) {
+    let d = pack.decoder(pack.aircraft())
+    var n = 0
+    while let Some(m) = ws.recv(bytes: true) {
+        if m == "end" {
+            break
+        }
+        match d.apply(m) {
+            Ok(r) => print(r["kind"], r["seq"], "applied", r["applied"], "count", r["count"], "added", r["added"] ?? 0, "changed", r["changed"] ?? 0, "removed", r["removed"] ?? 0),
+            Err(e) => {
+                print("bad message:", e)
+                break
+            }
+        }
+        n += 1
+    }
+    let t = d.tensors()
+    print(n, "messages;", d.count, "aircraft; tensors", t["lat"].shape, t["lat"].dtype, t["id"].dtype)
+    // altitudes not given are NaN (the stored number -32768)
+    let raw = d.tensor("alt", dtype: i64)
+    let given = raw.ne(-32768)
+    print("sum lat", round(t["lat"].to(f64).sum().item(), 3), "sum lon", round(t["lon"].to(f64).sum().item(), 3), "sum alt", round(t["alt"].where(given, 0.0).to(f64).sum().item(), 0), "no altitude", given.eq(false).to(i64).sum().item(), "on the ground", t["flags"].sum().item())
+}
