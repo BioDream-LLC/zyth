@@ -6,14 +6,16 @@
 //     zyth run packages/scene3d/examples/wind_globe.zyth -- --png           120 frames off screen, saved as wind_globe.png
 //     zyth run packages/scene3d/examples/wind_globe.zyth -- --grib FILE     another file's 850 hPa wind (e.g. ECMWF open data)
 //     zyth run packages/scene3d/examples/wind_globe.zyth -- --gfs           today's GFS run (0.25 degree) from NOAA's open-data bucket
-//     zyth run packages/scene3d/examples/wind_globe.zyth -- --url URL       any GRIB2 file with an .idx beside it (only UGRD/VGRD at 850 mb are fetched)
+//     zyth run packages/scene3d/examples/wind_globe.zyth -- --hrrr          today's HRRR run (3 km Lambert over the US): winds turned to east/north, regridded to 0.05 degree
+//     zyth run packages/scene3d/examples/wind_globe.zyth -- --ecmwf         today's ECMWF IFS run (0.25 degree, CCSDS packing) from data.ecmwf.int
+//     zyth run packages/scene3d/examples/wind_globe.zyth -- --url URL       any GRIB2 file with an .idx (NOAA) or .index (ECMWF) beside it (only the 850 hPa wind is fetched)
 //
 // Keys: s evenly spaced streamlines, b barbs, h particle heads. Needs the grib and geo packages
 // beside scene3d (`.zyth/pkg/grib`, `.zyth/pkg/geo`; inside this repository link them to
 // ../../../grib and ../../../geo).
 use zyth.gfx
 use zyth.datetime.{datetime, timezone, timedelta}
-use grib.{read, find, Message}
+use grib.{read, find, earth_winds, regrid, Message}
 use grib.remote.{fetch}
 use scene3d.globe.{Globe, GlobeControl, made_tiles}
 use scene3d.wind.{WindField}
@@ -36,10 +38,39 @@ if a.contains("--gfs") {
     let hh = if run < 10 { "0{run}" } else { "{run}" }
     url = "https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{day}/{hh}/atmos/gfs.t{hh}z.pgrb2.0p25.f000"
 }
-let msgs: Message[] = if url != "" { fetch(url, ["UGRD:850 mb", "VGRD:850 mb"])? } else { read(file)? }
+if a.contains("--ecmwf") {
+    // ECMWF's open data: the 00 and 12 UTC runs, about 8 h after the run
+    let t = datetime.now(timezone.utc) - timedelta(hours: 10)
+    let run = if t.hour >= 12 { "12" } else { "00" }
+    let day = t.strftime("%Y%m%d")
+    url = "https://data.ecmwf.int/forecasts/{day}/{run}z/ifs/0p25/oper/{day}{run}0000-0h-oper-fc.grib2"
+}
+let hrrr = a.contains("--hrrr")
+if hrrr {
+    // HRRR runs every hour and appears about an hour later
+    let t = datetime.now(timezone.utc) - timedelta(hours: 2)
+    let day = t.strftime("%Y%m%d")
+    let hh = if t.hour < 10 { "0{t.hour}" } else { "{t.hour}" }
+    url = "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{day}/conus/hrrr.t{hh}z.wrfprsf00.grib2"
+}
+// (NOAA's .idx names the fields UGRD/VGRD and the level "850 mb"; ECMWF's .index u/v and "850")
+let wanted = if url.contains("data.ecmwf.int") || url.ends_with("-fc.grib2") { ["u:850", "v:850"] } else { ["UGRD:850 mb", "VGRD:850 mb"] }
+let msgs: Message[] = if url != "" { fetch(url, wanted)? } else { read(file)? }
 if url != "" { print("fetched {msgs.len()} fields from {url}: {msgs[0].ni} x {msgs[0].nj}") }
-let su = find(msgs, "UGRD", level: 85000.0)?.south_up()
-let sv = find(msgs, "VGRD", level: 85000.0)?.south_up()
+var mu = find(msgs, "UGRD", level: 85000.0)?
+var mv = find(msgs, "VGRD", level: 85000.0)?
+if mu.grid_template != 0 && mu.grid_template != 40 {
+    // a model grid on a map projection (HRRR's Lambert, a rotated grid): its winds turned to
+    // east/north, then put on a latitude/longitude grid around it (NaN outside, where no
+    // particle goes)
+    let ev = earth_winds(mu, mv)?
+    let box = [-135.0, 20.0, -58.0, 55.0]
+    mu = regrid(ev[0], box, 1541, 701)?
+    mv = regrid(ev[1], box, 1541, 701)?
+    print("regridded to {mu.ni} x {mu.nj} (0.05 degree), {mu.count} points inside the model grid")
+}
+let su = mu.south_up()
+let sv = mv.south_up()
 let s = if png { gfx.surface(width: 1280, height: 800) } else { gfx.window(title: "wind on the globe", width: 1280, height: 800) }
 // a plain dark Earth (any imagery source works here)
 var globe = Globe.new(s, made_tiles(|z: i64, x: i64, y: i64| tensor.ones(256, 256, 3).to(i64) * 28))
@@ -65,7 +96,8 @@ fn redraw(marks: any, lines: ?EvenStreamlines, barbs: Barbs, a: bool, b: bool, w
     }
 }
 redraw(marks, lines, barbs, show_lines, show_barbs, world)
-var control = GlobeControl { lat: 35.0, lon: -40.0, alt: 9000000.0 }
+var control = if hrrr { GlobeControl { lat: 38.0, lon: -97.0, alt: 5000000.0 } } else { GlobeControl { lat: 35.0, lon: -40.0, alt: 9000000.0 } }
+let lon0 = control.lon
 var turn = 0.0
 let n = s.run(frames: if png { 120 } else { 1000000000 }, clear: [0.0, 0.0, 0.0, 1.0]) { f ->
     control.handle(f.events)
@@ -83,7 +115,7 @@ let n = s.run(frames: if png { 120 } else { 1000000000 }, clear: [0.0, 0.0, 0.0,
     if png {
         // turning while the trails flow (they stay put on the ground)
         turn += 0.25
-        control.lon = -40.0 + turn
+        control.lon = lon0 + turn * (if hrrr { 0.2 } else { 1.0 })
     }
     let cam = control.camera_on(globe)
     globe.update(cam, f.width, f.height)

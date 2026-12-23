@@ -215,3 +215,50 @@ fn newest_realtime_volume_from_noaa() {
     }
     print("~ KATX real-time volume {n}: {rt.chunks} chunks, {v.sweeps.len()} sweeps, {v.radials()} radials, done {rt.done}")
 }
+
+// Messages 15 (clutter filter map) and 13 (clutter filter bypass map) against MetPy 1.7.1's
+// clutter_filter_map and clutter_filter_bypass_map (make_maps_reference.py into
+// maps_reference.json). MetPy fills every azimuth of a message 13 segment from the first
+// azimuth's words, so only the first azimuth is compared; ours differ from one another.
+@test
+fn clutter_maps_match_metpy() {
+    let all = json.parse(fs.read("tests/maps_reference.json").unwrap()).unwrap()
+    for name in ["katx_chunk_001_S", "katx_part.ar2v", "klgx_part.ar2v", "ktlx_2025.ar2v", "ktlx_1999.gz"] {
+        let r = all[name]
+        let v = read("tests/data/{name}").unwrap()
+        if r.contains_key("m15") {
+            let m = r["m15"]
+            let c = v.clutter_map.unwrap()
+            assert(c.time == num(m["time"]) && c.segments == m["segments"], "{name}: message 15 time {c.time} segments {c.segments}, MetPy {m["time"]} {m["segments"]}")
+            var check = 0
+            for s in 0..c.segments {
+                assert(c.ends[s].map(|a| a.len()).sum() == m["zones"][s] && c.ends[s].map(|a| a.sum()).sum() == m["end_sum"][s] && c.codes[s].map(|a| a.sum()).sum() == m["code_sum"][s], "{name}: message 15 segment {s}")
+                for a in 0..360 {
+                    for k in 0..c.ends[s][a].len() {
+                        check += (s + 1) * (a + 1) * (k + 1) * (3 * c.ends[s][a][k] + c.codes[s][a][k])
+                    }
+                }
+            }
+            assert(check == m["check"], "{name}: message 15 checksum {check}, MetPy {m["check"]}")
+            assert(c.code_at(0, 123.4, 200.0) == 1 && c.code_at(4, 359.9, 600.0) == -1)
+        } else {
+            assert(v.clutter_map == None, "{name}: a message 15 MetPy did not find")
+        }
+        if r.contains_key("m13") {
+            let m = r["m13"]
+            let b = v.bypass_map.unwrap()
+            assert(b.time == None && m["time"] == None && b.bypass.shape == m["shape"].map(|x| x as i64), "{name}: message 13 shape {b.bypass.shape}, MetPy {m["shape"]}")
+            let bi = b.bypass.to(i64)
+            for s in 0..b.segments {
+                assert(bi[s, 0].sum().item() == m["first_set"][s] && (bi[s, 0] * tensor.arange(512)).sum().item() == m["first_weighted"][s], "{name}: message 13 segment {s}")
+            }
+            assert(bi[0, 1].sum().item() != bi[0, 0].sum().item(), "the azimuths of a segment have their own bits")
+        } else {
+            assert(v.bypass_map == None)
+        }
+    }
+    // a real-time start chunk carries them too
+    var rt = realtime()
+    rt.push(tensor.from_file("tests/data/katx_chunk_001_S", dtype: u8)).unwrap()
+    assert(rt.volume().clutter_map != None)
+}

@@ -1,5 +1,5 @@
 // geo.proj and geo.tiles (item 53) against PROJ 9.8 and mercantile 1.2: numbers in reference.zyth.
-use geo.proj.{Projection, web_mercator, plate_carree, lambert_conformal, polar_stereographic}
+use geo.proj.{Projection, web_mercator, plate_carree, lambert_conformal, polar_stereographic, mercator}
 use geo.tiles.{Tile, tile_at, tile_bounds, quadkey, parent, children, tile_url, tiles_covering, tile_frac, ground_resolution}
 use geo.{wrap_lon}
 use geo.tests.reference.{DATA}
@@ -73,4 +73,25 @@ fn tile_tree_and_urls() {
     assert_close(f[1], 1.0, tol: 1e-12)
     // 156543.03 m per pixel at zoom 0 on the equator
     assert_close(ground_resolution(0.0, 0), 156543.03392804097, tol: 1e-6)
+}
+
+@test
+fn forward_many_equals_forward() {
+    // the tensor form (grib.regrid's) against the scalar one, point by point, for every kind
+    let ps = [web_mercator(), plate_carree(lon0: 10.0, lat_ts: 30.0), mercator(lat_ts: 20.0, lon0: -5.0),
+        lambert_conformal(33.0, 45.0, 39.0, -96.0), lambert_conformal(-20.0, -40.0, -30.0, 135.0),
+        polar_stereographic(north: true, lon0: -105.0, lat_ts: Some(60.0)), polar_stereographic(north: false, lon0: 0.0, lat_ts: Some(-71.0))]
+    let lats = [-80.0, -45.5, -10.0, 0.0, 12.25, 38.5, 60.0, 84.0]
+    let lons = [-179.5, -120.0, -96.0, -3.0, 0.0, 47.7, 135.0, 179.9]
+    for p in ps {
+        let xy = p.forward_many(tensor.from(lats, dtype: f64), tensor.from(lons, dtype: f64))
+        let xs: f64[] = xy[0].tolist()
+        let ys: f64[] = xy[1].tolist()
+        for i in 0..lats.len() {
+            // (each projection where it is defined: polar ones on their own hemisphere)
+            if p.kind == "polar_stereographic" && (lats[i] > 0.0) != p.north { continue }
+            let q = p.forward(lats[i], lons[i])
+            assert(abs(xs[i] - q[0]) < 1e-6 * max(1.0, abs(q[0])) && abs(ys[i] - q[1]) < 1e-6 * max(1.0, abs(q[1])), "{p.kind} at {lats[i]}, {lons[i]}: {xs[i]}, {ys[i]} against {q}")
+        }
+    }
 }

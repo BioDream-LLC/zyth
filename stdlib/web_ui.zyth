@@ -36,6 +36,10 @@
 ///   is the default), `route()` is the current path (followed like a state), `navigate(to)`
 ///   goes there, `link(to: "/about") { "About" }` is a link that does, and
 ///   `route_match("/users/:id", route())` gives `Some({"id": "7"})` or `None`.
+/// - The page's head: `page_title("Notes ({n})")` and `page_meta("description", "...")` in a
+///   component set the document's title and a `<meta name=...>` tag, followed like a view's
+///   text; on the server (`zyth build --target static`, `zyth.web.ssr`) they go into each
+///   page's `<head>`.
 /// - Assets (spec 14.5 "Assets"): `style(r""" .box { color: red } """)` in a component scopes
 ///   its CSS to the component's own elements; `asset("logo.png")` is the URL of a file of the
 ///   `assets/` folder beside the program (as `zyth assets` wrote it: smaller, hashed), and

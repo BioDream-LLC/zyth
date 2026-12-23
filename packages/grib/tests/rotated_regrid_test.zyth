@@ -1,0 +1,172 @@
+// Rotated latitude/longitude grids (3.1) and regridding onto latitude/longitude (items 144 and
+// 220): grids written by ecCodes (make_rotated_regrid.py); the expected points are ecCodes'
+// `latitudes`/`longitudes`, the turned winds come from PROJ's ob_tran directions and the
+// regridded values from PROJ's forward projections plus a NumPy bilinear blend, not from the
+// package's formulas.
+use grib.{read, earth_winds, regrid, rotate, unrotate}
+use grib.tests.rotated_regrid_reference.{rotated_cases, regrid_cases}
+
+fn lon_diff(a: f64, b: f64) -> f64 {
+    var d = (a - b) % 360.0
+    if d > 180.0 { d -= 360.0 }
+    if d < -180.0 { d += 360.0 }
+    return abs(d)
+}
+
+fn same(a: f64, b: f64, tol: f64) -> bool {
+    if b != b { return a != a }
+    return abs(a - b) <= tol
+}
+
+@test
+fn rotated_grids_points_and_winds() {
+    let msgs = read("tests/data/rotated.grib2").unwrap()
+    let want = rotated_cases()
+    assert(msgs.len() == 2 * want.len(), "{msgs.len()} messages")
+    for k in 0..want.len() {
+        let r = want[k]
+        let u = msgs[2 * k]
+        let v = msgs[2 * k + 1]
+        assert(u.grid_template == 1 && u.grid_relative, "{r["name"]}: template {u.grid_template}")
+        let ll = u.latlons().unwrap()
+        let la: f64[] = ll[0].reshape(u.points).tolist()
+        let lo: f64[] = ll[1].reshape(u.points).tolist()
+        var wp = 0.0
+        for i in 0..la.len() {
+            wp = max(wp, max(abs(la[i] - r["lats"][i]), lon_diff(lo[i], r["lons"][i])))
+        }
+        // and back to the rotated coordinates PROJ gives
+        let back = rotate(ll[0], ll[1], u.pole_lat, u.pole_lon, u.rotation)
+        let bl: f64[] = back[0].reshape(u.points).tolist()
+        let bo: f64[] = back[1].reshape(u.points).tolist()
+        var wb = 0.0
+        for i in 0..bl.len() {
+            wb = max(wb, max(abs(bl[i] - r["rlats"][i]), lon_diff(bo[i], r["rlons"][i])))
+        }
+        let a: f64[] = u.turn_angles().unwrap().reshape(u.points).tolist()
+        let ev = earth_winds(u, v).unwrap()
+        let ue: f64[] = ev[0].data().tolist()
+        let vn: f64[] = ev[1].data().tolist()
+        var wa = 0.0
+        var wu = 0.0
+        for i in 0..ue.len() {
+            wa = max(wa, lon_diff(a[i] * 180.0 / PI, r["angles"][i]))
+            wu = max(wu, max(abs(ue[i] - r["ue"][i]), abs(vn[i] - r["vn"][i])))
+        }
+        print("{r["name"]}: {la.len()} points within {wp < 1e-5} of 1e-5 degrees of ecCodes, rotated back within {wb < 1e-5}, angles within {wa < 1e-5} of 1e-5 degrees, winds within {wu < 1e-5} of 1e-5 m/s")
+        assert(wp < 1e-5, "{r["name"]}: points differ by {wp} degrees")
+        assert(wb < 1e-5, "{r["name"]}: rotated back differ by {wb} degrees")
+        assert(wa < 1e-5, "{r["name"]}: angles differ by {wa} degrees")
+        assert(wu < 1e-5, "{r["name"]}: winds differ by {wu} m/s")
+        // the turned winds regridded onto a latitude/longitude box
+        let box: f64[] = r["box"]
+        let gu = regrid(ev[0], box, 9, 7).unwrap()
+        let gv = regrid(ev[1], box, 9, 7).unwrap()
+        assert(gu.grid_template == 0 && gu.scan == 64 && gu.lat1 == box[1] && gu.lon2 == box[2])
+        let xu: f64[] = gu.data().tolist()
+        let xv: f64[] = gv.data().tolist()
+        var nan = 0
+        for i in 0..xu.len() {
+            assert(same(xu[i], r["ru"][i], 1e-5) && same(xv[i], r["rv"][i], 1e-5), "{r["name"]} regridded point {i}: {xu[i]} {xv[i]} against {r["ru"][i]} {r["rv"][i]}")
+            if xu[i] != xu[i] { nan += 1 }
+        }
+        print("  regridded onto {box}: 63 points as PROJ and NumPy say ({nan} outside)")
+    }
+    // refused while the winds follow the grid
+    assert(regrid(msgs[0], [0.0, 40.0, 10.0, 50.0], 4, 4).is_err())
+}
+
+@test
+fn projected_grids_regridded() {
+    for r in regrid_cases() {
+        let m = read("tests/data/{r["file"]}").unwrap()[r["message"]]
+        let g = regrid(m, r["box"], r["ni"], r["nj"]).unwrap()
+        let got: f64[] = g.data().tolist()
+        let want: f64[] = r["values"]
+        var nan = 0
+        var worst = 0.0
+        for i in 0..got.len() {
+            assert(same(got[i], want[i], 1e-6), "{r["file"]} #{r["message"]} point {i}: {got[i]} against {want[i]}")
+            if got[i] != got[i] { nan += 1 } else { worst = max(worst, abs(got[i] - want[i])) }
+        }
+        assert(g.missing == nan && g.count == got.len() - nan)
+        print("{r["file"]} #{r["message"]} (grid 3.{m.grid_template}): {got.len()} points as PROJ and NumPy say ({nan} outside the grid)")
+    }
+}
+
+@test
+fn rotation_round_trip() {
+    let la = tensor.from([-60.0, 0.0, 45.5, 89.0], dtype: f64)
+    let lo = tensor.from([-170.0, 0.0, 33.3, 179.0], dtype: f64)
+    let g = unrotate(la, lo, -40.0, 10.0, 0.0)
+    let b = rotate(g[0], g[1], -40.0, 10.0, 0.0)
+    let bl: f64[] = b[0].tolist()
+    let bo: f64[] = b[1].tolist()
+    for i in 0..4 {
+        assert(abs(bl[i] - la.tolist()[i]) < 1e-9 && lon_diff(bo[i], lo.tolist()[i]) < 1e-9)
+    }
+    // the rotated south pole is at (-40, 10), the rotated origin on its meridian at 50 N
+    let sp = unrotate(tensor.from([-90.0], dtype: f64), tensor.from([0.0], dtype: f64), -40.0, 10.0)
+    assert(abs(sp[0].tolist()[0] + 40.0) < 1e-9)
+    let o = unrotate(tensor.from([0.0], dtype: f64), tensor.from([0.0], dtype: f64), -40.0, 10.0)
+    assert(abs(o[0].tolist()[0] - 50.0) < 1e-9 && abs(o[1].tolist()[0] - 10.0) < 1e-9)
+}
+
+// a [nj, ni] f64 tensor with its columns (axis 1) or rows (axis 0) in reverse order
+fn flip(t: any, axis: i64) -> any {
+    let rows: f64[][] = t.tolist()
+    var out: f64[][] = []
+    for r in rows { out.push(if axis == 1 { r.reversed() } else { r }) }
+    if axis == 0 { out = out.reversed() }
+    return tensor.from(out, dtype: f64)
+}
+
+@test
+fn winds_along_the_scanning_directions() {
+    // the Europe grid written with i scanning negatively: the same points, columns reversed, so
+    // with along_scan u along increasing i is the old u turned round
+    let msgs = read("tests/data/rotated.grib2").unwrap()
+    let u = msgs[0]
+    let v = msgs[1]
+    let base = earth_winds(u, v).unwrap()
+    // (the same as the default where i and j scan positively: Europe's scanning mode is 64)
+    let same_scan = earth_winds(u, v, along_scan: true).unwrap()
+    assert(same_scan[0].data().tolist() == base[0].data().tolist() && same_scan[1].data().tolist() == base[1].data().tolist())
+    var ur = u
+    var vr = v
+    let lons = u.lons()
+    ur.scan = 64 + 128
+    vr.scan = 64 + 128
+    ur.lon1 = lons[lons.len() - 1]
+    ur.lon2 = lons[0]
+    vr.lon1 = ur.lon1
+    vr.lon2 = ur.lon2
+    ur.values = -flip(u.values, 1)
+    vr.values = flip(v.values, 1)
+    let got = earth_winds(ur, vr, along_scan: true).unwrap()
+    let gu: f64[] = flip(got[0].values, 1).reshape(u.points).tolist()
+    let bu: f64[] = base[0].data().tolist()
+    let gv: f64[] = flip(got[1].values, 1).reshape(u.points).tolist()
+    let bv: f64[] = base[1].data().tolist()
+    for i in 0..bu.len() {
+        assert(abs(gu[i] - bu[i]) < 1e-9 && abs(gv[i] - bv[i]) < 1e-9, "point {i}: {gu[i]} {gv[i]} against {bu[i]} {bv[i]}")
+    }
+    // and j scanning negatively flips v the same way
+    var uj = u
+    var vj = v
+    uj.scan = 0
+    vj.scan = 0
+    let rows = u.lats()
+    uj.lat1 = rows[rows.len() - 1]
+    uj.lat2 = rows[0]
+    vj.lat1 = uj.lat1
+    vj.lat2 = uj.lat2
+    uj.values = flip(u.values, 0)
+    vj.values = -flip(v.values, 0)
+    let gj = earth_winds(uj, vj, along_scan: true).unwrap()
+    let ju: f64[] = flip(gj[0].values, 0).reshape(u.points).tolist()
+    let jv: f64[] = flip(gj[1].values, 0).reshape(u.points).tolist()
+    for i in 0..bu.len() {
+        assert(abs(ju[i] - bu[i]) < 1e-9 && abs(jv[i] - bv[i]) < 1e-9, "j point {i}")
+    }
+}

@@ -290,6 +290,41 @@ pub struct Status {
     spot_blanking: i64,
 }
 
+/// The clutter filter map (message 15): for each elevation segment (up to 5) and each of 360
+/// one-degree azimuths, the range zones out to their end (km) with the filter's code there
+/// (0 bypass filter, 1 bypass map in control, 2 force filter), as MetPy's
+/// `Level2File.clutter_filter_map` gives them.
+pub struct ClutterMap {
+    /// when the map was made, seconds since 1970-01-01 UTC
+    time: f64,
+    segments: i64,
+    /// `ends[segment][azimuth]` and `codes[segment][azimuth]`, one entry per zone
+    ends: i64[][][],
+    codes: i64[][][],
+}
+
+impl ClutterMap {
+    /// The code in force at `azimuth` (degrees) and `range_km` in `segment` (-1 past the last zone).
+    pub fn code_at(self, segment: i64, azimuth: f64, range_km: f64) -> i64 {
+        let a = (azimuth.floor() as i64) % 360
+        let ends = self.ends[segment][if a < 0 { a + 360 } else { a }]
+        for (k, e) in ends.enumerate() {
+            if range_km <= (e as f64) { return self.codes[segment][if a < 0 { a + 360 } else { a }][k] }
+        }
+        return -1
+    }
+}
+
+/// The clutter filter bypass map (message 13): for each elevation segment, azimuth (360, or 256
+/// in old files) and range bin (512, 1 km each), whether the clutter filter is bypassed there
+/// (u8 0 or 1, `bypass[segment, azimuth, bin]`). `time` is None in the old format.
+pub struct BypassMap {
+    time: ?f64,
+    segments: i64,
+    azimuths: i64,
+    bypass: tensor,
+}
+
 /// A whole volume (or as much of one as has arrived).
 pub struct Volume {
     /// "AR2V0006." (or "ARCHIVE2." in old files) and the volume number from the header
@@ -312,6 +347,9 @@ pub struct Volume {
     sweeps: Sweep[],
     /// how many messages of each type were read ("31": 10080, "2": 1, ...)
     messages: map<str, i64>,
+    /// messages 15 and 13 when the volume carries them (in the metadata record)
+    clutter_map: ?ClutterMap = None,
+    bypass_map: ?BypassMap = None,
 }
 
 impl Volume {
@@ -650,6 +688,81 @@ struct Found {
     status: ?Status,
     counts: map<str, i64>,
     end_of_volume: bool,
+    clutter_map: ?ClutterMap = None,
+    bypass_map: ?BypassMap = None,
+}
+
+/// A segmented message's bytes as signed 16-bit numbers (big-endian).
+fn halfwords(t: tensor) -> i64[] {
+    let n = t.shape[0] / 2
+    let h = t[0..2 * n].to(i64).reshape([n, 2])
+    return col16s(h, 0).tolist()
+}
+
+fn day_ms(date: i64, ms: i64) -> f64 = ((date - 1) as f64) * 86400.0 + (ms as f64) / 1000.0
+
+/// Message 15 (MetPy's `_decode_msg15`): date, minutes, segments, then per segment and azimuth
+/// a zone count and (code, end) pairs. None for the legacy notch-width layout.
+fn decode15(t: tensor) -> ?ClutterMap {
+    let d = halfwords(t)
+    if d.len() < 3 { return None }
+    let n = d[2]
+    if n <= 0 || n > 5 { return None }
+    var at = 3
+    var ends: i64[][][] = []
+    var codes: i64[][][] = []
+    for _ in 0..n {
+        var es: i64[][] = []
+        var cs: i64[][] = []
+        for _ in 0..360 {
+            if at >= d.len() { return None }
+            let z = d[at]
+            if at + 1 + 2 * z > d.len() { return None }
+            var e: i64[] = []
+            var c: i64[] = []
+            for k in 0..z {
+                c.push(d[at + 1 + 2 * k])
+                e.push(d[at + 2 + 2 * k])
+            }
+            es.push(e)
+            cs.push(c)
+            at += 2 * z + 1
+        }
+        ends.push(es)
+        codes.push(cs)
+    }
+    return Some(ClutterMap { time: day_ms(d[0], 60000 * d[1]), segments: n, ends: ends, codes: codes })
+}
+
+/// Message 13 (MetPy's `_decode_msg13`): per segment a segment number and, per azimuth, 32
+/// 16-bit words of bypass bits (bit 0 of a word first). Old files: segments first, 256 azimuths.
+fn decode13(t: tensor) -> ?BypassMap {
+    let n_hw = t.shape[0] / 2
+    if n_hw < 1 { return None }
+    let h = t[0..2 * n_hw].to(i64).reshape([n_hw, 2])
+    let w = col16(h, 0)
+    let first = col16s(h, 0)[0].item()
+    var time: ?f64 = None
+    var segs = first
+    var az = 256
+    var off = 1
+    if first > 5 {
+        let d3 = col16s(h[0..3], 0).tolist()
+        time = Some(day_ms(d3[0], 60000 * d3[1]))
+        segs = d3[2]
+        az = 360
+        off = 3
+    }
+    if segs <= 0 || off + segs * (az * 32 + 1) > n_hw { return None }
+    var maps: tensor[] = []
+    for e in 0..segs {
+        let a = off + e * (az * 32 + 1) + 1
+        let words = w[a..a + az * 32].reshape([az * 32, 1])
+        // each word's 16 bits, the lowest first
+        let bits = (words / tensor.from([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]).to(i64).reshape([1, 16])) % 2
+        maps.push(bits.reshape([1, az, 512]))
+    }
+    return Some(BypassMap { time: time, segments: segs, azimuths: az, bypass: tensor.concat(maps).to(u8) })
 }
 
 fn decode_vcp(b: tensor, at: i64) -> ?Vcp {
@@ -729,6 +842,10 @@ fn messages(b: tensor, p2: tensor) -> Found {
     var vcp: ?Vcp = None
     var status: ?Status = None
     var counts: map<str, i64> = {}
+    // segments of messages 15 and 13 until each is whole
+    var segs: map<str, tensor[]> = {}
+    var clutter: ?ClutterMap = None
+    var bypass: ?BypassMap = None
     while at + 28 <= size {
         let h = bytes_at(b, at + 12, 16)
         let hw = h[0] * 256 + h[1]
@@ -745,6 +862,19 @@ fn messages(b: tensor, p2: tensor) -> Found {
             if ty == 1 { m1.push(at + 28) }
             if ty == 5 && vcp == None { vcp = decode_vcp(b, at + 28) }
             if ty == 2 && status == None && at + 28 + 54 <= size { status = Some(decode_status(b, at + 28)) }
+            if (ty == 15 || ty == 13) && hw < 65535 && at + 12 + 2 * hw <= size {
+                let total = h[12] * 256 + h[13]
+                let k = "{ty}"
+                var have = segs.get(k) ?? []
+                have.push(b[at + 28..at + 12 + 2 * hw])
+                segs[k] = have
+                if have.len() == total {
+                    let whole = tensor.concat(have)
+                    if ty == 15 && clutter == None { clutter = decode15(whole) }
+                    if ty == 13 && bypass == None { bypass = decode13(whole) }
+                    segs[k] = []
+                }
+            }
         }
         at += len
     }
@@ -768,18 +898,22 @@ fn messages(b: tensor, p2: tensor) -> Found {
     let rads = join(parts)
     var end = false
     if rads.n > 0 { end = (rads.status == 4).to(i64).sum().item() > 0 }
-    return Found { rads: rads, parts: parts, vcp: vcp, status: status, counts: counts, end_of_volume: end }
+    return Found { rads: rads, parts: parts, vcp: vcp, status: status, counts: counts, end_of_volume: end, clutter_map: clutter, bypass_map: bypass }
 }
 
 /// What several buffers' messages hold, together (the first VCP and status).
 fn merge(fs: Found[]) -> Found {
     var vcp: ?Vcp = None
     var status: ?Status = None
+    var clutter: ?ClutterMap = None
+    var bypass: ?BypassMap = None
     var counts: map<str, i64> = {}
     var end = false
     for f in fs {
         if vcp == None { vcp = f.vcp }
         if status == None { status = f.status }
+        if clutter == None { clutter = f.clutter_map }
+        if bypass == None { bypass = f.bypass_map }
         for (k, v) in f.counts.items() {
             counts[k] = (counts.get(k) ?? 0) + v
         }
@@ -789,7 +923,7 @@ fn merge(fs: Found[]) -> Found {
     for f in fs {
         for p in f.parts { parts.push(p) }
     }
-    return Found { rads: join(parts), parts: parts, vcp: vcp, status: status, counts: counts, end_of_volume: end }
+    return Found { rads: join(parts), parts: parts, vcp: vcp, status: status, counts: counts, end_of_volume: end, clutter_map: clutter, bypass_map: bypass }
 }
 
 // ------------------------------------------------------------------ records and volumes
@@ -938,6 +1072,8 @@ fn volume_of(h: Header, f: Found) -> Volume {
         status: f.status,
         sweeps: sweeps_of(r, f.parts, f.vcp),
         messages: f.counts,
+        clutter_map: f.clutter_map,
+        bypass_map: f.bypass_map,
     }
 }
 
@@ -976,6 +1112,8 @@ pub struct Realtime {
     vcp: ?Vcp,
     status: ?Status,
     counts: map<str, i64>,
+    clutter_map: ?ClutterMap = None,
+    bypass_map: ?BypassMap = None,
     p2: tensor,
     /// chunks pushed, radials so far, and whether the end of the volume has arrived
     chunks: i64,
@@ -1005,6 +1143,8 @@ impl Realtime {
         let f = merge(found)
         if self.vcp == None { self.vcp = f.vcp }
         if self.status == None { self.status = f.status }
+        if self.clutter_map == None { self.clutter_map = f.clutter_map }
+        if self.bypass_map == None { self.bypass_map = f.bypass_map }
         for (k, v) in f.counts.items() {
             self.counts[k] = (self.counts.get(k) ?? 0) + v
         }
@@ -1017,7 +1157,7 @@ impl Realtime {
     /// The volume as far as it has arrived (the last sweep may be partly there).
     pub fn volume(self) -> Volume {
         let h = self.header ?? Header { version: "", volume: "", time: 0.0, site: "" }
-        return volume_of(h, Found { rads: join(self.parts), parts: self.parts, vcp: self.vcp, status: self.status, counts: self.counts, end_of_volume: self.done })
+        return volume_of(h, Found { rads: join(self.parts), parts: self.parts, vcp: self.vcp, status: self.status, counts: self.counts, end_of_volume: self.done, clutter_map: self.clutter_map, bypass_map: self.bypass_map })
     }
 }
 

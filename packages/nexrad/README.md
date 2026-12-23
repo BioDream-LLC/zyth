@@ -23,7 +23,8 @@ let vol = texture(grid)                           // r16f 3D texture for scene3d
 ## Modules
 
 - `nexrad` (src/lib.zyth): `read(path)`, `parse(bytes)` give a `Volume` (header, site place,
-  `vcp: ?Vcp` from message 5, `status: ?Status` from message 2, `sweeps`, message counts).
+  `vcp: ?Vcp` from message 5, `status: ?Status` from message 2, `clutter_map` (message 15) and
+  `bypass_map` (message 13), `sweeps`, message counts).
   A `Sweep` has azimuths, elevations, times and status per radial, Nyquist velocity,
   unambiguous range and `moments`; a `Moment` keeps the codes as sent (u16 [radials, gates])
   with scale and offset, and gives `data()` (f64, NaN for no value), `data32()`, `valid()`,

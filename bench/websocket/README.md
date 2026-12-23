@@ -82,6 +82,38 @@ g++ -O2 -std=c++20 -pthread load.cpp -o load
 ZYTH=path/to/release/zyth ./run.sh echo 1000 10 4
 ```
 
+## io_uring (Linux, STATUS item 159b)
+
+Measured 2026-12-23 with one build, `SERVERS="zyth-epoll zyth-uring zyth-uring-ring" ./run.sh ...`:
+`zyth-epoll` is the loops as above (`ZYTH_NET_IO=epoll`), `zyth-uring` the loops on io_uring
+(receives through the ring, writes tried at once and through the ring only when the socket is
+full), `zyth-uring-ring` every write through the ring too (`ZYTH_NET_URING_SEND=ring`). Other
+jobs kept the machine at a load of 21 to 33 (of 24 cores) throughout, so all numbers are well
+below the tables above and cells vary up to 2 times between rounds; each cell has two rounds,
+one after the other.
+
+| test | conns | cores | epoll | uring | uring, writes through the ring | p99 (round 1/round 2): epoll ; uring ; ring |
+|---|---:|---:|---:|---:|---:|---|
+| echo | 100 | 1 | 88,979 / 70,370 | 136,118 / 92,658 | 138,744 / 145,643 | 5.9/7.7 ; 2.0/5.1 ; 1.6/3.1 ms |
+| echo | 1,000 | 1 | 74,228 / 61,511 | 52,872 / 66,515 | 63,130 / 66,400 | 24/29 ; 41/35 ; 25/25 ms |
+| echo | 10,000 | 1 | 67,024 / 68,071 | 60,975 / 58,752 | 57,522 / 60,026 | 186/213 ; 244/204 ; 203/186 ms |
+| echo | 100 | 4 | 342,438 / 353,431 | 453,536 / 378,048 | 467,534 / 424,456 | 4.2/2.5 ; 0.7/2.5 ; 1.8/2.2 ms |
+| echo | 1,000 | 4 | 271,842 / 264,810 | 270,514 / 340,426 | 306,764 / 335,376 | 12/12 ; 12/8.8 ; 12/8.3 ms |
+| echo | 10,000 | 4 | 205,078 / 249,227 | 231,806 / 206,939 | 188,997 / 187,953 | 102/79 ; 85/106 ; 67/106 ms |
+| fan-out | 100 | 1 | 496,012 / 567,587 | 237,432 / 327,614 | 570,208 / 558,915 | 3.0/2.6 ; 5.0/1.7 ; 3.2/2.4 ms |
+| fan-out | 1,000 | 1 | 429,569 / 353,249 | 272,442 / 245,480 | 458,023 / 344,898 | 20/29 ; 20/27 ; 16/21 ms |
+| fan-out | 5,000 | 1 | 382,437 / 384,377 | 287,545 / 210,080 | 260,012 / 341,284 | 96/92 ; 109/116 ; 67/115 ms |
+| fan-out | 100 | 4 | 656,755 / 270,401 | 492,980 / 337,941 | 650,749 / 591,866 | 6.7/14 ; 6.0/9.0 ; 6.8/6.9 ms |
+| fan-out | 1,000 | 4 | 897,783 / 870,307 | 454,408 / 466,362 | 1,095,044 / 793,848 | 15/18 ; 22/17 ; 16/19 ms |
+| fan-out | 5,000 | 4 | 1,195,543 / 725,097 | 534,570 / 568,790 | 789,848 / 1,043,122 | 47/73 ; 68/73 ; 53/34 ms |
+
+What it says: io_uring gives more echoes with 100 connections (1.3 to 2 times, with shorter
+tails), about the same at 1,000 to 10,000, and with writes tried at once it loses fan-out
+(a woken subscriber's writer waits for the loop's next turn, which is now a system call); with
+every write through the ring fan-out is even or ahead up to 1,000 subscribers and behind at
+5,000. No setting wins everywhere, so `io: "auto"` stays epoll and io_uring is there to be
+asked for (`io: "uring"`, `ZYTH_NET_IO=uring`); to be measured again on a quiet machine.
+
 ## Windows (event loops on IOCP against a thread per connection)
 
 Measured 2026-12-21 on the same machine's Windows 11 side (STATUS item 161): `zyth.exe` built
@@ -219,11 +251,15 @@ docker run --rm --network host -v $PWD:/config -v $PWD/reports:/reports crossbar
     wstest -m fuzzingclient -s /config/fuzzingclient.json
 docker run --rm --network host -v $PWD:/config -v $PWD/reports:/reports crossbario/autobahn-testsuite \
     wstest -m fuzzingserver -s /config/fuzzingserver.json &
-ZT_COMPRESS=1 zyth run client.zyth   # and again without ZT_COMPRESS
+ZT_COMPRESS=1 zyth run client.zyth   # and again without ZT_COMPRESS, and with ZT_COMPRESS=context
+# (echo.zyth takes ZT_COMPRESS=context too: context takeover, STATUS item 158)
 ```
 
 Result (2026-12-09): the server passes all 517 cases; the client passes all 517 with compression
 (and the 301 that do not test compression without it). Every case is OK apart from 3
 informational and 2 non-strict ones (6.4.3, 6.4.4: bad UTF-8 in the middle of a frame is found
-when the frame is complete). The Windows build's loop server (2026-12-21, run from WSL against
+when the frame is complete). With context takeover (2026-12-22, `ZT_COMPRESS=context` for both
+programs; the fuzzingserver run with `-p 127.0.0.1:9002:9002` instead of `--network host` when
+port 8080 is taken here): the server 517 cases and the client 517 cases, each 512 OK, 3
+informational, 2 non-strict. The Windows build's loop server (2026-12-21, run from WSL against
 the Windows side) gives the same: 512 OK, 3 informational, 2 non-strict.

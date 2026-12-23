@@ -1,0 +1,50 @@
+// KHR_meshopt_compression (vertex codec version 1, the COLOR filter, a placeholder buffer with no
+// data) and Draco point clouds, read by scene3d.gltf (item 44), against independent decoders:
+// meshoptimizer 1.3.0's own decoder and Google's draco3d 1.5.7 (tests/ref/make_meshopt_khr.mjs
+// made the files with their encoders and wrote what their decoders give back into
+// tests/ref/gltf_khr_reference.json). The files are made here (no outside licence).
+use zyth.gfx
+use zyth.fs
+use zyth.json
+use scene3d.gltf
+
+fn read_text(p: str) -> str {
+    let r = fs.read(p)
+    if r.is_ok() { return r.unwrap() }
+    return fs.read("tests/" + p).unwrap()
+}
+fn load(p: str) -> any {
+    let r = gltf.load(p)
+    if r.is_ok() { return r.unwrap() }
+    return gltf.load("tests/" + p).unwrap()
+}
+// the largest difference between two lists of numbers (infinity when their lengths differ)
+fn worst(a: f64[], b: any[]) -> f64 {
+    if a.len() != b.len() { return 1e300 }
+    var w = 0.0
+    for i in 0..a.len() { w = max(w, abs(a[i] - (b[i] as f64))) }
+    return w
+}
+
+let r = json.parse(read_text("ref/gltf_khr_reference.json")).unwrap()
+let g = load("assets/made/meshopt/khr_v1.glb")
+let p = g.meshes[0].primitives[0]
+print("KHR_meshopt_compression: vertex streams of version {r["headers"][0]} (a1 is version 1), {g.meshes[0].primitives.len()} triangle primitive and {g.meshes[0].points.len()} point primitive")
+print("positions (exponential filter) as meshoptimizer decodes them: {worst(p.positions, r["positions"]) < 1e-6}")
+print("normals (octahedral) within 1e-6: {worst(p.normals, r["normals"]) < 1e-6}; colours (COLOR, YCoCg) within 1e-6: {worst(p.colors, r["colors"]) < 1e-6}; texture coordinates within 1e-6: {worst(p.uvs, r["uvs"]) < 1e-6}")
+let ix: f64[] = p.indices.map(|i| i as f64)
+print("triangles: {p.indices.len() / 3}, the same indices: {worst(ix, r["indices"]) == 0.0}")
+let q = g.meshes[0].points[0]
+let qix: f64[] = q.indices.map(|i| i as f64)
+print("points: {q.positions.len() / 3}, positions within 1e-6: {worst(q.positions, r["points"]) < 1e-6}, indices (mode INDICES) the same: {worst(qix, r["point_indices"]) == 0.0}")
+
+let d = load("assets/made/draco_points.gltf")
+let dp = d.meshes[0].points[0]
+let rd = r["draco_points"]
+print("a Draco point cloud (kd-tree): {dp.positions.len() / 3} points ({rd["count"]} from draco3d), positions within 1e-6: {worst(dp.positions, rd["positions"]) < 1e-6}")
+var rgb: f64[] = []
+for k in 0..dp.colors.len() / 4 { for c in 0..3 { rgb.push(dp.colors[k * 4 + c]) } }
+print("its colours within 1e-6: {worst(rgb, rd["colors"]) < 1e-6}, alpha 1: {dp.colors.len() > 0 && dp.colors[3] == 1.0}")
+let seq = fs.read_bytes("assets/made/draco_points_sequential.drc") ?? fs.read_bytes("tests/assets/made/draco_points_sequential.drc").unwrap()
+let why = match try { gfx.draco(seq) } { Ok(_) => "", Err(e) => "{e}" }
+print("a sequentially coded Draco point cloud is refused by name: {why.contains("sequentially")}")

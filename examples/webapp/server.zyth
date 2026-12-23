@@ -1,0 +1,24 @@
+// The team notes app's server (examples/webapp): sessions, CSRF tokens, accounts, the API and
+// the built page. Run it after building the page:
+//   zyth build --target page app.zyth -o dist && zyth run server.zyth
+// PORT (default 8080), DIST (default dist), NOTES_DB (default in memory).
+use zyth.net.{server}
+use zyth.net
+use zyth.net.auth
+use zyth.process
+use notes
+
+let accounts = auth.passwords(on_reset: |r| print("reset link for {r.email}: {r.link}"))
+accounts.add("admin@example.com", "admin-password", name: "Admin", roles: ["admin"])
+accounts.add("ann@example.com", "ann-password", name: "Ann")
+
+let port = (process.env("PORT") ?? "8080").parse_int().unwrap()
+let s = server(port: port, background: true) { app ->
+    app.use(net.sessions(secret: process.env("SESSION_SECRET") ?? "a demo secret, change it: thirty-two characters or more"))
+    app.use(net.csrf())
+    app.use(accounts)
+    app.api()
+    app.files(process.env("DIST") ?? "dist", fallback: "index.html")
+}
+print("port {s.port}")
+sleep(1000000.0)

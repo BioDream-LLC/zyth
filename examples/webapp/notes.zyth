@@ -1,0 +1,48 @@
+// The server half of the team notes app (examples/webapp): notes in SQLite, each user's own,
+// a live list, and a report only admins may read.
+use zyth.api.{api, live, min, max, label}
+use zyth.db.{sqlite}
+use zyth.net
+use zyth.process
+
+pub struct Note { id: i64, title: str, body: str, tag: str, author: str }
+
+pub struct NewNote {
+    @min(2)
+    @max(80)
+    title: str,
+    @max(2000)
+    body: str,
+    @label("Tag")
+    tag: str = "general",
+}
+
+pub struct Report { notes: i64, authors: i64 }
+
+let db = sqlite.open(process.env("NOTES_DB") ?? ":memory:")
+db.batch("create table if not exists notes (id integer primary key, title text not null, body text not null, tag text not null, author text not null)")
+
+fn who(req: net.Request) -> str {
+    match req.user {
+        Some(u) => return "{u["email"] ?? u["name"] ?? u["id"]}"
+        None => return ""
+    }
+}
+
+/// Every note, newest first, followed by the pages that show it.
+@api(auth: "user")
+pub fn notes() -> Note[] = live(|| db.query("select id, title, body, tag, author from notes order by id desc").map(|r| Note { id: r["id"], title: r["title"], body: r["body"], tag: r["tag"], author: r["author"] }))
+
+/// A new note by whoever is signed in.
+@api(auth: "user")
+pub fn add_note(req: net.Request, n: NewNote) -> i64 {
+    db.exec("insert into notes (title, body, tag, author) values (?, ?, ?, ?)", n.title, n.body, n.tag, who(req))
+    return db.last_id ?? 0
+}
+
+/// How many notes and authors there are.
+@api(auth: "admin")
+pub fn report() -> Report {
+    let r = db.query("select count(*) as n, count(distinct author) as a from notes")
+    return Report { notes: r[0]["n"], authors: r[0]["a"] }
+}

@@ -10,9 +10,12 @@
 use aviation.metar.{Conditions, read_conditions, ceiling, conditions_category}
 
 /// One period of a TAF. `change` is "" for the base forecast, "FM", "BECMG", "TEMPO",
-/// "PROB" (with `probability`), "PROB TEMPO" or "PROB BECMG". A change group holds only what
-/// it changes (aviationweather.gov's decoding carries the rest over from the period before). Times are day of the month, hour and minute
-/// (UTC); an hour of 24 is the end of that day.
+/// "PROB" (with `probability`), "PROB TEMPO" or "PROB BECMG". `wx` holds what the group
+/// says, which for BECMG, TEMPO and PROB is only what changes (as aviationweather.gov's
+/// decoding gives it); `full` is the weather in force during the period: the conditions
+/// prevailing then (the base or last FM forecast, with every BECMG before it applied) with
+/// the group's changes over them, and `full_ceiling_ft` and `full_category` are its. Times are
+/// day of the month, hour and minute (UTC); an hour of 24 is the end of that day.
 pub struct Period {
     change: str = "",
     probability: i64 = 0,
@@ -24,6 +27,9 @@ pub struct Period {
     wx: Conditions = Conditions {},
     ceiling_ft: ?i64 = None,
     category: str = "",
+    full: Conditions = Conditions {},
+    full_ceiling_ft: ?i64 = None,
+    full_category: str = "",
     text: str = "",
 }
 
@@ -174,7 +180,67 @@ pub fn parse(text: str) -> Result<Taf, str> {
             }
         }
     }
+    // what is in force in each period (WMO No. 306 FM 51: a change group gives only the
+    // elements that change; a BECMG change lasts after its period, TEMPO and PROB do not)
+    var prevailing = Conditions {}
+    for k in 0..t.periods.len() {
+        let ch = t.periods[k].change
+        let full = if ch == "" || ch == "FM" { t.periods[k].wx } else { carried(prevailing, t.periods[k].wx) }
+        if ch == "" || ch == "FM" || ch == "BECMG" { prevailing = full }
+        t.periods[k].full = full
+        t.periods[k].full_ceiling_ft = ceiling(full)
+        t.periods[k].full_category = conditions_category(full)
+    }
     return Ok(t)
+}
+
+/// `before` with the elements a change group gives replaced: the wind (with its gusts and
+/// varying directions), the visibility, the weather (NSW: none), the clouds and vertical
+/// visibility (CAVOK replaces visibility, weather and clouds), wind shear.
+pub fn carried(before: Conditions, change: Conditions) -> Conditions {
+    var c = before
+    if change.wind_speed_kt != None || change.wind_variable || change.wind_dir != None {
+        c.wind_dir = change.wind_dir
+        c.wind_variable = change.wind_variable
+        c.wind_speed_kt = change.wind_speed_kt
+        c.wind_gust_kt = change.wind_gust_kt
+        c.wind_from = change.wind_from
+        c.wind_to = change.wind_to
+    }
+    if change.cavok {
+        c.cavok = true
+        c.weather = []
+        c.clouds = []
+        c.vertical_visibility_ft = None
+        c.no_weather = false
+    }
+    if change.visibility_sm != None || change.visibility_m != None {
+        c.visibility_sm = change.visibility_sm
+        c.visibility_m = change.visibility_m
+        c.visibility_more = change.visibility_more
+        c.visibility_less = change.visibility_less
+        if !change.cavok { c.cavok = false }
+    }
+    if change.no_weather {
+        c.weather = []
+        c.no_weather = true
+    } else if change.weather.len() > 0 {
+        c.weather = change.weather
+        c.no_weather = false
+        c.cavok = false
+    }
+    if change.clouds.len() > 0 || change.vertical_visibility_ft != None {
+        c.clouds = change.clouds
+        c.vertical_visibility_ft = change.vertical_visibility_ft
+        if !change.cavok { c.cavok = false }
+    }
+    if change.shear_ft != None {
+        c.shear_ft = change.shear_ft
+        c.shear_dir = change.shear_dir
+        c.shear_kt = change.shear_kt
+    }
+    c.unparsed = change.unparsed
+    return c
 }
 
 fn finish(t: mut Taf, p: Period, toks: str[], a: i64, b: i64) {

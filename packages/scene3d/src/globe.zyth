@@ -30,6 +30,7 @@ use geo.{to_ecef, from_ecef, enu_axes, up_vector, radians, degrees, add3, sub3, 
 use geo.proj.{Projection, web_mercator, MERCATOR_MAX_LAT}
 use geo.tiles.{Tile, tile_bounds, children, row_lat, col_lon, tile_at}
 use scene3d.{perspective, mul}
+use scene3d.globecam.{Gestures}
 
 // ------------------------------------------------------------------ cameras
 
@@ -92,10 +93,28 @@ pub struct GlobeControl {
     pitch: f64 = -90.0,
     button: str = "",
     last: f64[] = [0.0, 0.0],
+    /// fingers on a touch screen (one drags the ground, two pinch to zoom, turn to change
+    /// the heading and move up or down together to tilt)
+    gestures: Gestures = Gestures {},
 }
 
 impl GlobeControl {
+    /// Steer by a frame's events: the mouse (left button drags the ground, the others turn and
+    /// tilt, the wheel zooms), touches (`scene3d.globecam.Gestures`: one finger drags, two pinch,
+    /// turn and tilt) and the browser's own pinch and rotate events (Ctrl+wheel, Safari).
     pub fn handle(mut self, events: any[]) {
+        for g in self.gestures.feed(events) {
+            let k: str = g["kind"]
+            if k == "pan" && g["fingers"] == 1 {
+                self.drag(g["dx"], g["dy"])
+            } else if k == "pan" {
+                self.pitch = (self.pitch - g["dy"] * 0.3).clamp(-90.0, -5.0)
+            } else if k == "pinch" {
+                self.alt = (self.alt / g["scale"]).clamp(50.0, 40000000.0)
+            } else if k == "rotate" {
+                self.heading = self.heading + degrees(g["angle"])
+            }
+        }
         for e in events {
             let k = e["kind"]
             if k == "mouse_down" {
@@ -108,19 +127,28 @@ impl GlobeControl {
                 let dy = e["y"] - self.last[1]
                 self.last = [e["x"], e["y"]]
                 if self.button == "left" {
-                    // degrees per pixel at this height
-                    let k = (self.alt / 6371000.0).clamp(0.0000001, 2.0) * 0.12
-                    let h = radians(self.heading)
-                    self.lat = (self.lat + (dy * cos(h) + dx * sin(h)) * k).clamp(-89.0, 89.0)
-                    self.lon = self.lon + (-dx * cos(h) + dy * sin(h)) * k / max(cos(radians(self.lat)), 0.05)
+                    self.drag(dx, dy)
                 } else {
                     self.heading = self.heading + dx * 0.3
                     self.pitch = (self.pitch - dy * 0.3).clamp(-90.0, -5.0)
                 }
             } else if k == "wheel" {
                 self.alt = (self.alt * (1.0 - e["dy"] * 0.1)).clamp(50.0, 40000000.0)
+            } else if k == "pinch" {
+                self.alt = (self.alt / e["scale"]).clamp(50.0, 40000000.0)
+            } else if k == "rotate" {
+                self.heading = self.heading + degrees(e["angle"])
             }
         }
+    }
+
+    /// The ground dragged by (dx, dy) pixels.
+    fn drag(mut self, dx: f64, dy: f64) {
+        // degrees per pixel at this height
+        let k = (self.alt / 6371000.0).clamp(0.0000001, 2.0) * 0.12
+        let h = radians(self.heading)
+        self.lat = (self.lat + (dy * cos(h) + dx * sin(h)) * k).clamp(-89.0, 89.0)
+        self.lon = self.lon + (-dx * cos(h) + dy * sin(h)) * k / max(cos(radians(self.lat)), 0.05)
     }
 
     pub fn camera(self, fov: f64 = 0.8) -> Camera = camera_at(self.lat, self.lon, self.alt, self.heading, self.pitch, fov)
@@ -270,6 +298,8 @@ pub struct GlobeStats {
     missing: i64 = 0,
     /// pictures wanted but not started yet (the loads at once are full)
     queued: i64 = 0,
+    /// elevation tiles waiting for a free load
+    heights_queued: i64 = 0,
 }
 
 /// A globe of map tiles. Make it with `Globe.new(surface, imagery)`; each frame call
@@ -319,6 +349,15 @@ pub struct Globe {
     log_loads: bool = false,
     load_log: str[] = [],
     loading_host: map<str, str> = {},
+    /// elevation tiles are loaded the same way (nearest the middle first, at most `max_loading`
+    /// at once and `per_host` from one server of the terrain source, dropped when no chosen tile
+    /// uses them); `heights_dropped` counts those dropped; `log_loads` logs them as "h" + key
+    heights_dropped: i64 = 0,
+    /// how many elevation tiles have arrived so far (`VectorLayer.refresh` drapes again when
+    /// it changes)
+    heights_arrived: i64 = 0,
+    hloading_host: map<str, str> = {},
+    hselected: str[] = [],
     max_meshes: i64 = 1500,
     meshes: map<str, TileMesh> = {},
     slot_of: map<str, i64> = {},
@@ -753,6 +792,7 @@ impl Globe {
                 if into_heights {
                     let (w, h, vals) = decode_heights(v, self.terrain.unwrap().encoding)
                     self.heights[key] = Heights { w: w, h: h, v: vals, used: self.stamp }
+                    self.heights_arrived += 1
                     // meshes under this tile made from coarser heights are made again
                     let t = tile_of(key)
                     var stale: str[] = []
@@ -828,6 +868,7 @@ impl Globe {
         for k in hdone {
             let h = self.hloading[k]
             self.hloading.remove(k)
+            self.hloading_host.remove(k)
             self.arrive(k, h.join(), true)
         }
     }
@@ -875,13 +916,15 @@ impl Globe {
 
     /// Drop the loads of tiles chosen neither now nor in the update before (nor over such a
     /// tile), then start the wanted pictures nearest the middle of the view first, within
-    /// `max_loading` and `per_host`.
-    fn schedule(mut self, chosen: str[], want: (f64, str)[]) {
+    /// `max_loading` and `per_host`; the same for elevation tiles (`heights`: their keys are
+    /// the elevation tiles the chosen tiles use), counted on their own.
+    fn schedule(mut self, chosen: str[], before: str[], want: (f64, str)[], heights: bool) {
         var keep: map<str, bool> = {}
         for k in chosen { keep[k] = true }
-        for k in self.selected { keep[k] = true }
+        for k in before { keep[k] = true }
+        let going = if heights { self.hloading } else { self.loading }
         var gone: str[] = []
-        for (k, h) in self.loading.items() {
+        for (k, h) in going.items() {
             if !keep.contains(k) { gone.push(k) }
         }
         if gone.len() > 0 {
@@ -900,19 +943,35 @@ impl Globe {
             gone = gone.filter(|k| !over.contains(k))
         }
         for k in gone {
-            let h = self.loading[k]
-            self.loading.remove(k)
-            self.loading_host.remove(k)
-            h.cancel()
-            self.dropped += 1
+            if heights {
+                let h = self.hloading[k]
+                self.hloading.remove(k)
+                self.hloading_host.remove(k)
+                h.cancel()
+                self.heights_dropped += 1
+            } else {
+                let h = self.loading[k]
+                self.loading.remove(k)
+                self.loading_host.remove(k)
+                h.cancel()
+                self.dropped += 1
+            }
         }
-        if want.len() == 0 { return }
+        if want.len() == 0 {
+            if heights { self.stats.heights_queued = 0 } else { self.stats.queued = 0 }
+            return
+        }
+        let src = if heights { self.terrain.unwrap() } else { self.imagery }
         var per: map<str, i64> = {}
-        for (k, host) in self.loading_host.items() { per[host] = (per.get(host) ?? 0) + 1 }
-        let hf = self.imagery.host
+        for (k, host) in (if heights { self.hloading_host } else { self.loading_host }).items() { per[host] = (per.get(host) ?? 0) + 1 }
+        let hf = src.host
         var queued = 0
+        var started: map<str, bool> = {}
         for (_, k) in want.sorted_by_key(|w| w.0) {
-            if self.loading.len() >= self.max_loading {
+            // (several chosen tiles share one elevation tile)
+            if started.contains(k) { continue }
+            let n = if heights { self.hloading.len() } else { self.loading.len() }
+            if n >= self.max_loading {
                 queued += 1
                 continue
             }
@@ -925,16 +984,17 @@ impl Globe {
                     continue
                 }
             }
-            self.start_load(k, self.imagery, false)
-            if self.loading.contains(k) {
+            started[k] = true
+            self.start_load(k, src, heights)
+            if (heights && self.hloading.contains(k)) || (!heights && self.loading.contains(k)) {
                 if hf != None {
-                    self.loading_host[k] = host
+                    if heights { self.hloading_host[k] = host } else { self.loading_host[k] = host }
                     per[host] = (per.get(host) ?? 0) + 1
                 }
-                if self.log_loads { self.load_log.push(k) }
+                if self.log_loads { self.load_log.push(if heights { "h" + k } else { k }) }
             }
         }
-        self.stats.queued = queued
+        if heights { self.stats.heights_queued = queued } else { self.stats.queued = queued }
     }
 
     /// Nothing is loading or waiting to be made: the view is as detailed as it will get.
@@ -991,6 +1051,8 @@ impl Globe {
         var waiting = 0
         var rise_pm = 0.0
         var want: (f64, str)[] = []
+        var hwant: (f64, str)[] = []
+        var hchosen: str[] = []
         let middle = if self.imagery.background { self.view_middle(cam) } else { [0.0, 0.0] }
         let (mid_lat, mid_lon) = (middle[0], middle[1])
         while stack.len() > 0 {
@@ -1078,10 +1140,12 @@ impl Globe {
                 let tz = min(t.z, tmax)
                 let s = t.z - tz
                 let hk = key_of(tz, t.x >> s, t.y >> s)
+                hchosen.push(hk)
                 if !self.heights.contains(hk) && !self.hloading.contains(hk) && !self.failed.contains("h" + hk) {
                     let ts = self.terrain.unwrap()
                     if ts.background {
-                        self.start_load(hk, ts, true)
+                        // (started after the walk, as the pictures are)
+                        hwant.push((self.distance_to(tile_of(hk), mid_lat, mid_lon), hk))
                     } else if sync_budget > 0 {
                         sync_budget -= 1
                         self.start_load(hk, ts, true)
@@ -1111,8 +1175,10 @@ impl Globe {
             let drop = self.meshes.len() - self.max_meshes
             for i in 0..drop { self.meshes.remove(old[i].1) }
         }
-        if self.imagery.background { self.schedule(chosen, want) }
+        if self.imagery.background { self.schedule(chosen, self.selected, want, false) }
+        if self.terrain != None && self.terrain.unwrap().background { self.schedule(hchosen, self.hselected, hwant, true) }
         self.selected = chosen
+        self.hselected = hchosen
         self.rise_per_metre = rise_pm
         // more tiles than pictures fit in the atlas would push each other out for ever: choose
         // coarser ones from the next update on (finer again when they fit easily)

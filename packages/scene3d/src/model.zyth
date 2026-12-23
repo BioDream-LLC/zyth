@@ -119,8 +119,10 @@ fn morph_vertices(p: Primitive, pos: f64[], nor: f64[], tan: f64[]) -> any = gfx
     [tan, 4, [1.0, 0.0, 0.0, 1.0]], [p.colors, 4, [1.0, 1.0, 1.0, 1.0]], [p.joints, 4, [0.0, 0.0, 0.0, 0.0]], [p.weights, 4, [0.0, 0.0, 0.0, 0.0]]], pos.len() / 3)
 
 impl Model {
-    /// Add scene `scene` of `g` (-1: its default scene) to renderer `r`, placed by `at`.
-    pub fn new(r: mut Renderer, file: Gltf, at: f64[] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], scene: i64 = -1) -> Model {
+    /// Add scene `scene` of `g` (-1: its default scene) to renderer `r`, placed by `at`. With
+    /// `shadows: true` the file's lights (KHR_lights_punctual) cast shadows (`PunctualLight.shadow`;
+    /// at most the renderer's `light_shadows` at once, the nearest to the camera first).
+    pub fn new(r: mut Renderer, file: Gltf, at: f64[] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], scene: i64 = -1, shadows: bool = false) -> Model {
         // glTF: a normal-mapped primitive without tangents gets MikkTSpace's
         var g = file
         for mi in 0..g.meshes.len() {
@@ -182,7 +184,7 @@ impl Model {
         }
         // the file's lights
         for (l, pos, dir) in g.placed_lights(m.pose, scene: scene) {
-            m.light_ids.push(r.light(PunctualLight { kind: l.kind, position: transform_point(at, pos), direction: dir, color: l.color, intensity: l.intensity, range: l.range, inner_cone: l.inner_cone, outer_cone: l.outer_cone }))
+            m.light_ids.push(r.light(PunctualLight { kind: l.kind, position: transform_point(at, pos), direction: dir, color: l.color, intensity: l.intensity, range: l.range, inner_cone: l.inner_cone, outer_cone: l.outer_cone, shadow: shadows }))
         }
         m.apply(r)
         return m

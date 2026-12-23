@@ -1,0 +1,73 @@
+// Hyper Radar's Phase 0 view in a page (STATUS item 230): bench/phase0.zyth's globe, 2,000
+// aircraft and 256 x 256 x 40 volume, at 640 x 360 (or ?size=WxH), drawn `?frames=N` times
+// (default 20) and the frame rate printed. ?on=window draws into a canvas (each frame shown,
+// the program waiting for the browser's next frame), otherwise off screen with a read-back
+// each frame. Built with `zyth build --target web bench/phase0_page.zyth -o site`; the CPU
+// renderer draws it where the page has no WebGPU (or with ?r=cpu).
+use zyth.gfx
+use zyth.web.url
+use scene3d.{mul, look_at, perspective}
+use scene3d.globe.{Globe, made_tiles, camera_at}
+use scene3d.lines.{Sprites}
+use scene3d.volume.{Volume}
+use scene3d.storms.{storm}
+
+let q = url.params()
+if (q.get("r") ?? "") == "cpu" { gfx.renderer("cpu") }
+let size = (q.get("size") ?? "640x360").split("x")
+let W = size[0].parse_int().unwrap_or(640)
+let H = size[1].parse_int().unwrap_or(360)
+let n = (q.get("frames") ?? "20").parse_int().unwrap_or(20)
+let step = (q.get("steps") ?? "0.5").parse_float().unwrap_or(0.5)
+let windowed = (q.get("on") ?? "") == "window"
+
+let info = gfx.renderer()
+print("renderer: {info["path"]}, {info["adapter"]}, threads {info["threads"]}")
+let s = if windowed { gfx.window(title: "phase 0", width: W, height: H) } else { gfx.surface(width: W, height: H) }
+
+fn tile(z: i64, x: i64, y: i64) -> any {
+    let c = [0.15 + 0.035 * (z as f32), if (x + y) % 2 == 0 { 0.55 } else { 0.4 }, 0.3]
+    return tensor.stack([tensor.ones(256, 256) * c[0], tensor.ones(256, 256) * c[1], tensor.ones(256, 256) * c[2]], axis: 2)
+}
+var globe = Globe.new(s, made_tiles(tile))
+let cam = camera_at(39.0, -97.0, 1500000.0, heading: 0.0, pitch: -70.0)
+for i in 0..40 {
+    globe.update(cam, W, H)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> globe.draw(f, cam) }
+    if globe.settled() { break }
+}
+var planes = Sprites.new(s)
+var seed = 7
+let rnd = || -> f64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return (seed as f64) / 2147483648.0
+}
+for i in 0..2000 {
+    planes.add([rnd() * 20.0 - 10.0, rnd() * 11.0 - 5.5, 0.0], size: 14.0, shape: "aircraft", heading: rnd() * 6.28, color: [1.0, 0.9, 0.2, 1.0])
+}
+let pview = look_at([0.0, 0.0, 10.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+let pvp = mul(perspective(1.0, (W as f64) / (H as f64), 9.9, 10.2), pview)
+let dbz = storm(256, 256, 40)
+var vol = Volume.new(s, dbz, size: [2.0, 2.0, 0.3], z_up: true, density: 3.0, step: step)
+
+var yaw = 0.0
+let frame = || {
+    globe.update(cam, W, H)
+    // (the volume turns a little each frame, as a view that moves would)
+    yaw += 0.01
+    let vview = look_at([2.6 * yaw.sin(), 1.6, 2.6 * yaw.cos()], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+        globe.draw(f, cam)
+        vol.draw(f, vview, aspect: (W as f64) / (H as f64))
+        planes.draw(f, pvp)
+    }
+    if !windowed { let _ = s.read() }
+}
+frame()
+let t0 = clock()
+for i in 0..n { frame() }
+let dt = (clock() - t0) / (n as f64)
+let px = s.read()
+var sum = 0
+for y in [60, 180, 300] { for x in [100, 320, 540] { sum += px[y * H / 360, x * W / 640, 0].item() as i64 } }
+print("phase 0 view at {W} x {H}: {1.0 / dt:.1f} frames per second ({dt * 1000.0:.1f} ms a frame), {globe.stats.tiles} globe tiles, 2000 aircraft, a 256 x 256 x 40 volume, step {step}, check {sum}")

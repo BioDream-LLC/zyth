@@ -103,3 +103,16 @@ let far = [3.0 * R, 0.0, 0.0]
 let svp = mul(perspective(0.8, 1.0, 100.0, 100000.0), look_at(far, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]))
 var earth = Earth.new(s)
 check("from space with the haze", sky, fine, svp, far, [0.3, 1.0, 0.2], earth)
+// the sky-view table is drawn again only when the eye's height or the sun's angle changed: three
+// frames of one view draw it once and give the same picture; a new sun draws it again, and the
+// picture is a fresh sky's for that sun
+let cvp = view(ground_eye, north, up, 1.5707963)
+var cached = Sky.new(s)
+let p1 = picture(cached, cvp, ground_eye, sun_at(30.0, 180.0), None)
+let p2 = picture(cached, cvp, ground_eye, sun_at(30.0, 180.0), None)
+let p3 = picture(cached, cvp, add3(ground_eye, [0.0, 0.0, 0.0]), sun_at(30.0, 180.0), None)
+let (once, _) = cached.view_tables_drawn()
+let p4 = picture(cached, cvp, ground_eye, sun_at(10.0, 180.0), None)
+let (twice, _) = cached.view_tables_drawn()
+let fresh = picture(Sky.new(s), cvp, ground_eye, sun_at(10.0, 180.0), None)
+print("the sky-view table over three frames of one view: drawn {once} time(s), the same picture {(p1 - p2).abs().max().item() == 0.0 && (p1 - p3).abs().max().item() == 0.0}; after the sun moved drawn {twice} times, the picture a fresh sky's {(p4 - fresh).abs().max().item() == 0.0}")

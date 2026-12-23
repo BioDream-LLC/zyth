@@ -19,8 +19,8 @@
 //! sampler and texture transform. Light comes from a sun (a directional light with cascaded
 //! shadows, blended at the cascades' borders, alpha-masked casters cutting their shadows, and a
 //! planet's shadow with `planet(center, radius)`), up to 8 punctual lights (KHR_lights_punctual;
-//! points and spots with `shadow: true` cast shadows through cube maps and spot maps in one
-//! atlas, up to `light_shadows` at once) and from an environment: an irradiance map for the diffuse part and a prefiltered map for the specular
+//! points, spots and directional lights with `shadow: true` cast shadows through cube maps, spot and
+//! orthographic maps in one atlas, up to `light_shadows` at once) and from an environment: an irradiance map for the diffuse part and a prefiltered map for the specular
 //! part (split sum, with a BRDF lookup table), made on the GPU from an equirectangular image,
 //! a uniform colour or scene3d.sky's atmosphere.
 //!
@@ -1041,8 +1041,9 @@ pub struct PunctualLight {
     range: f64 = 0.0,
     inner_cone: f64 = 0.0,
     outer_cone: f64 = 0.7853981633974483,
-    /// casts shadows (a cube shadow map for a point light, one perspective map for a spot;
-    /// up to the renderer's `light_shadows` at once, the nearest to the camera first)
+    /// casts shadows (a cube shadow map for a point light, one perspective map for a spot, one
+    /// orthographic map over the casting objects for a directional light; up to the renderer's
+    /// `light_shadows` at once, the nearest to the camera first, directional lights before them)
     shadow: bool = false,
 }
 
@@ -1121,6 +1122,8 @@ pub struct Renderer {
     light_far: f64 = 100.0,
     /// the lights given a slot at the last `prepare` (their numbers), in slot order
     casting: i64[] = [],
+    /// draws into the punctual lights' shadow maps the last time they were drawn
+    light_shadow_draws: i64 = 0,
     atlas: any = None,
     atlas_rows: i64 = 0,
     atlas_pipe: any = None,
@@ -1393,13 +1396,67 @@ impl Renderer {
         self.light_shadow_pass()
     }
 
+    /// Object `i`'s bounding sphere in the world, `(centre, radius)`: its geometry's box through
+    /// its model matrix; for a skinned object (after `pose_joints`) the sphere around the box's
+    /// sphere carried by each joint matrix, which holds every skinned vertex (each is a blend
+    /// of its joints' matrices with weights that add up to 1, so it lies in the hull of those
+    /// spheres); a skinned object not posed yet has no bound (radius 1e30).
+    pub fn bounds(self, i: i64) -> (f64[], f64) {
+        let ob = self.objects[i]
+        let m = ob.model
+        let sc = max(length3([m[0], m[1], m[2]]), max(length3([m[4], m[5], m[6]]), length3([m[8], m[9], m[10]])))
+        let c0 = scale3(add3(ob.geo.min, ob.geo.max), 0.5)
+        let r0 = length3(sub3(ob.geo.max, ob.geo.min)) * 0.5
+        if !ob.geo.skinned { return (transform_point(m, c0), r0 * sc) }
+        let d = ob.joint_data
+        if d.len() != 1024 { return (transform_point(m, c0), 1e30) }
+        var cs: f64[][] = []
+        var rs: f64[] = []
+        for k in 0..64 {
+            let j = d[k * 16..k * 16 + 16]
+            // (the matrices after the last joint are zeros)
+            if j[15] == 0.0 && j[0] == 0.0 && j[5] == 0.0 && j[10] == 0.0 { continue }
+            cs.push(transform_point(j, c0))
+            rs.push(r0 * max(length3([j[0], j[1], j[2]]), max(length3([j[4], j[5], j[6]]), length3([j[8], j[9], j[10]]))))
+        }
+        if cs.len() == 0 { return (transform_point(m, c0), 1e30) }
+        var mid = [0.0, 0.0, 0.0]
+        for c in cs { mid = add3(mid, c) }
+        mid = scale3(mid, 1.0 / (cs.len() as f64))
+        var rad = 0.0
+        for (k, c) in cs.enumerate() { rad = max(rad, length3(sub3(c, mid)) + rs[k]) }
+        return (transform_point(m, mid), rad * sc)
+    }
+
+    /// The sphere around every object that can cast a shadow (shown, not blended, with a
+    /// bound): where a directional punctual light's map goes.
+    fn casters_sphere(self) -> (f64[], f64) {
+        var lo = [1e300, 1e300, 1e300]
+        var hi = [-1e300, -1e300, -1e300]
+        var any = false
+        for i in 0..self.objects.len() {
+            let ob = self.objects[i]
+            if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
+            let (c, rad) = self.bounds(i)
+            if rad >= 1e29 { continue }
+            any = true
+            for k in 0..3 {
+                lo[k] = min(lo[k], c[k] - rad)
+                hi[k] = max(hi[k], c[k] + rad)
+            }
+        }
+        if !any { return ([0.0, 0.0, 0.0], 1.0) }
+        return (scale3(add3(lo, hi), 0.5), max(length3(sub3(hi, lo)) * 0.5, 1e-3))
+    }
+
     /// Which lights cast shadows this frame: those with `shadow: true` (points and spots), the
     /// nearest to the camera first, at most `light_shadows`.
     fn light_slots(mut self, camera: Camera) -> i64[] {
         var want: (f64, i64)[] = []
         for (k, l) in self.lights.enumerate() {
-            if k >= 8 || !l.shadow || l.kind == "directional" { continue }
-            want.push((length3(sub3(l.position, camera.eye)), k))
+            if k >= 8 || !l.shadow { continue }
+            // (a directional light is as near as can be: it lights everything)
+            want.push((if l.kind == "directional" { 0.0 } else { length3(sub3(l.position, camera.eye)) }, k))
         }
         want.sort_by_key(|x| x.0)
         var out: i64[] = []
@@ -1438,6 +1495,17 @@ impl Renderer {
         let far = if l.range > 0.0 { l.range } else { self.light_far }
         let p = l.position
         var out: (f64[], f64[])[] = []
+        if l.kind == "directional" {
+            // one orthographic map over the sphere around every object that can cast (the
+            // guard band as for the others); the "tan" given back is the map's half width
+            let (c, rad) = self.casters_sphere()
+            let t = rad * size / (size - 8.0)
+            let dir = unit3(l.direction)
+            let up = if abs(dir[1]) > 0.99 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }
+            let eye = sub3(c, scale3(dir, rad + 1.0))
+            out.push((mul(ortho(-t, t, -t, t, 0.5, 2.0 * rad + 1.5), look_at(eye, c, up)), dir))
+            return (out, t)
+        }
         if l.kind == "spot" && l.outer_cone <= 1.2 {
             let t = tan(l.outer_cone) * size / (size - 8.0)
             let dir = unit3(l.direction)
@@ -1459,7 +1527,7 @@ impl Renderer {
         var key = [self.changes as f64, self.light_shadow_size as f64, self.light_normal_offset, self.light_depth_bias, self.light_near, self.light_far, self.atlas_rows as f64]
         for k in self.casting {
             let l = self.lights[k]
-            key = key + [k as f64, if l.kind == "spot" { 2.0 } else { 1.0 }, l.range, l.outer_cone] + l.position + l.direction
+            key = key + [k as f64, if l.kind == "spot" { 2.0 } else if l.kind == "directional" { 3.0 } else { 1.0 }, l.range, l.outer_cone] + l.position + l.direction
         }
         if key == self.light_key { return }
         self.light_key = key
@@ -1483,7 +1551,14 @@ impl Renderer {
             let (faces, t) = self.light_faces(k)
             pos = pos + [l.position[0], l.position[1], l.position[2], if faces.len() == 6 { 1.0 } else { 2.0 }]
             prm = prm + [t, size as f64, self.light_normal_offset, self.light_depth_bias]
-            let reach = if l.range > 0.0 { l.range } else { self.light_far }
+            var reach = if l.range > 0.0 { l.range } else { self.light_far }
+            var from = l.position
+            if l.kind == "directional" {
+                // (everything is within its reach; faces are culled from the map's eye)
+                let (c, rad) = self.casters_sphere()
+                reach = 1e30
+                from = sub3(c, scale3(unit3(l.direction), rad + 1.0))
+            }
             for fi in 0..6 {
                 if fi < faces.len() {
                     let (vp, ax) = faces[fi]
@@ -1491,7 +1566,7 @@ impl Renderer {
                     // (the face's clip space scaled into its tile: column fi, row sl)
                     let u = self.atlas_u[sl * 6 + fi]
                     u.write(vp + [1.0 / 6.0, 1.0 / (rows as f64), (2.0 * (fi as f64) + 1.0) / 6.0 - 1.0, 1.0 - (1.0 + 2.0 * (sl as f64)) / (rows as f64)])
-                    jobs.push((u, k, ax, if faces.len() == 6 { 1.0 } else { 0.0 }, l.position, reach))
+                    jobs.push((u, k, ax, if faces.len() == 6 { 1.0 } else { 0.0 }, from, reach))
                 } else {
                     mats = mats + [0.0; 16]
                 }
@@ -1501,13 +1576,7 @@ impl Renderer {
         if jobs.len() == 0 { return }
         // (each object's bounding sphere, to leave out the lights and faces it cannot be seen in)
         var spheres: (f64[], f64)[] = []
-        for ob in self.objects {
-            let c = transform_point(ob.model, scale3(add3(ob.geo.min, ob.geo.max), 0.5))
-            let m = ob.model
-            let sc = max(length3([m[0], m[1], m[2]]), max(length3([m[4], m[5], m[6]]), length3([m[8], m[9], m[10]])))
-            let rad = if ob.geo.skinned { 1e30 } else { length3(sub3(ob.geo.max, ob.geo.min)) * 0.5 * sc }
-            spheres.push((c, rad))
-        }
+        for i in 0..self.objects.len() { spheres.push(self.bounds(i)) }
         // (the objects within each light's reach, found once per light)
         var near: map<i64, i64[]> = {}
         for (u, k, ax, cube, lp, reach) in jobs {
@@ -1520,28 +1589,34 @@ impl Renderer {
             }
             near[k] = ids
         }
+        // (what each face draws: the objects whose sphere is in the face's pyramid)
+        var draws: (any, i64)[] = []
+        for (u, k, ax, cube, lp, reach) in jobs {
+            for oi in near[k] {
+                let (c, rad) = spheres[oi]
+                let d = sub3(c, lp)
+                let along = dot3(d, ax)
+                if along + rad < 0.0 { continue }
+                if cube > 0.5 {
+                    // (outside the face's pyramid: across it farther than along it)
+                    let side = sub3(d, scale3(ax, along))
+                    let lim = along * 1.02 + rad * 1.4143
+                    if abs(side[0]) > lim || abs(side[1]) > lim || abs(side[2]) > lim { continue }
+                }
+                draws.push((u, oi))
+            }
+        }
+        self.light_shadow_draws = draws.len()
         let pipe = self.atlas_pipe
         let cut = self.atlas_cut_pipe
         let me = self
         self.atlas.frame { fr ->
-            for (u, k, ax, cube, lp, reach) in jobs {
-                for oi in near[k] {
-                    let (c, rad) = spheres[oi]
-                    let d = sub3(c, lp)
-                    let along = dot3(d, ax)
-                    if along + rad < 0.0 { continue }
-                    if cube > 0.5 {
-                        // (outside the face's pyramid: across it farther than along it)
-                        let side = sub3(d, scale3(ax, along))
-                        let lim = along * 1.02 + rad * 1.4143
-                        if abs(side[0]) > lim || abs(side[1]) > lim || abs(side[2]) > lim { continue }
-                    }
-                    let ob = me.objects[oi]
-                    if ob.mat.alpha_mode == "MASK" {
-                        fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)])
-                    } else {
-                        fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints])
-                    }
+            for (u, oi) in draws {
+                let ob = me.objects[oi]
+                if ob.mat.alpha_mode == "MASK" {
+                    fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)])
+                } else {
+                    fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints])
                 }
             }
         }

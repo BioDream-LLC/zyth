@@ -21,5 +21,54 @@
 /// Marks a function as part of the API. `path`: its route (default `/api/NAME`); `method`:
 /// "POST" (the default; arguments in a JSON body) or "GET" (arguments in the query); `summary`
 /// and `tag` go into its OpenAPI description (the summary defaults to the first line of the
-/// function's `///` comment).
-pub annotation api(path: str = "", method: str = "POST", summary: str = "", tag: str = "") on fn
+/// function's `///` comment). `auth`: who may call it (STATUS item 192): `"user"` anyone signed
+/// in (else a 401), another name a role the signed-in user must have (`req.user`'s `roles`,
+/// e.g. `"admin"`; else a 403); a page's call of it outside a `guard` for it is W0998.
+pub annotation api(path: str = "", method: str = "POST", summary: str = "", tag: str = "", auth: str = "") on fn
+
+// ---- Field rules (spec 14.5 "Forms from types"): checked by `app.api()` on every struct
+// argument before the function runs (a 400 `{"error", "fields"}` naming each field that is
+// wrong), by `validate(v)`, and by a page's `form(T)` as the user types. Text: `min`/`max` count
+// characters; numbers: the value; lists: the items. A field that is not optional (`?T`) and has
+// no default is required (text must not be empty). `message:` replaces the rule's own text.
+
+/// At least `n` (characters for text, items for lists).
+pub annotation min(n: float, message: str = "") on field
+/// At most `n` (characters for text, items for lists).
+pub annotation max(n: float, message: str = "") on field
+/// An email address (something@domain.tld, no spaces).
+pub annotation email(message: str = "") on field
+/// Text the regular expression matches (`@pattern(r"^[A-Z]{2}$")`).
+pub annotation pattern(re: str, message: str = "") on field
+/// One of these values (a page shows a choice).
+pub annotation one_of(values: str[], message: str = "") on field
+/// The field's name as a form shows it (default: the field's name with spaces for `_`).
+pub annotation label(text: str) on field
+/// A hint shown in the empty input.
+pub annotation hint(text: str) on field
+/// A file the page reads and sends as a `data:` URL (the field is `str` or `?str`); `accept`:
+/// the kinds of file (`"image/*"`), `max_bytes`: the largest file taken (0: any).
+pub annotation file(accept: str = "", max_bytes: i64 = 0) on field
+
+/// What is wrong with a value by its fields' rules: field path -> message (`{"email": "not an
+/// email address", "address.zip": "required"}`); empty when every rule holds. Struct fields
+/// inside the value and lists of structs are checked too (`items.0.name`).
+pub fn validate(value: any) -> map<str, str> = {}
+
+// ---- One program from the database to the page (spec 19.6.5 "One program"): `zyth check`
+// reads the project's migrations and checks each `@table` struct against its table.
+
+/// The struct is a row of `name` (default: the struct's name in lower case), as the `.sql` files
+/// of `migrations` (beside the file) leave it: every field a column, of a type it can hold,
+/// optional where the column may be NULL.
+pub annotation table(name: str = "", migrations: str = "migrations") on struct
+/// The column a field is (default: the field's name).
+pub annotation column(name: str) on field
+
+// ---- Live queries (spec 19.6.7): a page that follows an `@api` function whose body gives
+// `live(|| ...)` gets its value again, only the rows that changed, whenever a table it read
+// changes.
+
+/// `f`'s value; an `@api` function that gives it can be followed by a page (its value updates
+/// by itself). `poll`: seconds between runs for changes nobody reports (0: never).
+pub fn live<T>(f: fn() -> T, poll: float = 2.0) -> T = f()

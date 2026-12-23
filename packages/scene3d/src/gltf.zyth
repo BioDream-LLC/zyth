@@ -65,6 +65,10 @@ impl Primitive {
 pub struct Mesh {
     name: str = "",
     primitives: Primitive[] = [],
+    /// the primitives drawn as points (glTF mode 0, plain or a Draco point cloud): positions and
+    /// colours (and whatever else they have), `indices` the points in order; `Model` does not
+    /// draw them (draw them with `scene3d.lines`' points or sprites)
+    points: Primitive[] = [],
     /// the default weight of each morph target
     weights: f64[] = [],
 }
@@ -429,14 +433,16 @@ fn texref(v: any) -> TexRef {
 }
 
 /// The extensions this reader understands (a file may require any of these).
-const KNOWN_EXTENSIONS: str[] = ["KHR_materials_unlit", "KHR_mesh_quantization", "KHR_materials_emissive_strength", "KHR_texture_transform", "KHR_lights_punctual", "EXT_meshopt_compression", "KHR_draco_mesh_compression"]
+const KNOWN_EXTENSIONS: str[] = ["KHR_materials_unlit", "KHR_mesh_quantization", "KHR_materials_emissive_strength", "KHR_texture_transform", "KHR_lights_punctual", "EXT_meshopt_compression", "KHR_meshopt_compression", "KHR_draco_mesh_compression"]
 
-/// Buffer views compressed with EXT_meshopt_compression, decoded: each such view gets a buffer
-/// of its own (appended to `buffers`) and its JSON is pointed at it.
+/// Buffer views compressed with EXT_meshopt_compression or KHR_meshopt_compression (the
+/// Khronos version: vertex codec version 1 and the COLOR filter too), decoded: each such view
+/// gets a buffer of its own (appended to `buffers`) and its JSON is pointed at it.
 fn decode_meshopt(doc: any, buffers: mut i64[][]) -> Result<any[], str> {
     var views: any[] = []
     for (i, bv) in (member(doc, "bufferViews") ?? []).enumerate() {
-        let e = member(member(bv, "extensions"), "EXT_meshopt_compression")
+        let ext = if member(member(bv, "extensions"), "KHR_meshopt_compression") != None { "KHR_meshopt_compression" } else { "EXT_meshopt_compression" }
+        let e = member(member(bv, "extensions"), ext)
         if e == None {
             views.push(bv)
             continue
@@ -449,7 +455,7 @@ fn decode_meshopt(doc: any, buffers: mut i64[][]) -> Result<any[], str> {
         let out = try { gfx.meshopt(data, count: int_of(e["count"], 0), stride: int_of(e["byteStride"], 0), mode: "{e["mode"]}", filter: "{member(e, "filter") ?? "NONE"}") }
         match out {
             Ok(b) => buffers.push(b),
-            Err(m) => return Err("buffer view {i} (EXT_meshopt_compression): {m}"),
+            Err(m) => return Err("buffer view {i} ({ext}): {m}"),
         }
         var nv = bv
         nv["buffer"] = buffers.len() - 1
@@ -586,8 +592,10 @@ pub fn parse(json_text: str, bin: i64[] = [], folder: str = "") -> Result<Gltf, 
     for (i, b) in bs.enumerate() {
         let uri = member(b, "uri")
         if uri == None {
-            // (a fallback buffer of EXT_meshopt_compression has no data: its views are decoded)
-            if member(member(b, "extensions"), "EXT_meshopt_compression") != None {
+            // (a fallback buffer of EXT_ or KHR_meshopt_compression has no data: its views are
+            // decoded; KHR's placeholder need not say it is one)
+            let used = member(doc, "extensionsUsed") ?? []
+            if member(member(b, "extensions"), "EXT_meshopt_compression") != None || member(member(b, "extensions"), "KHR_meshopt_compression") != None || (i > 0 && "KHR_meshopt_compression" in used) {
                 buffers.push([])
                 continue
             }
@@ -666,7 +674,8 @@ pub fn parse(json_text: str, bin: i64[] = [], folder: str = "") -> Result<Gltf, 
         var mesh = Mesh { name: "{member(m, "name") ?? ""}", weights: nums(member(m, "weights"), []) }
         for pr in m["primitives"] {
             let mode = int_of(member(pr, "mode"), 4)
-            if mode < 4 { continue }
+            // (lines and line strips are left out)
+            if mode != 0 && mode < 4 { continue }
             let at = pr["attributes"]
             if member(at, "POSITION") == None { continue }
             var p = Primitive { material: int_of(member(pr, "material"), -1) }
@@ -714,7 +723,8 @@ pub fn parse(json_text: str, bin: i64[] = [], folder: str = "") -> Result<Gltf, 
                     else if name == "WEIGHTS_0" { p.weights = vals }
                 }
                 ix = dm["indices"]
-                drawn_ix = true
+                // (a point cloud has no indices: its points in order)
+                drawn_ix = !(dm["points"] ?? false)
             } else {
                 p.positions = r.accessor(at["POSITION"] as i64)?
                 if member(at, "NORMAL") != None { p.normals = r.accessor(at["NORMAL"] as i64)? }
@@ -773,6 +783,11 @@ pub fn parse(json_text: str, bin: i64[] = [], folder: str = "") -> Result<Gltf, 
                 } else {
                     for k in 0..n { ix.push(k) }
                 }
+            }
+            if mode == 0 {
+                p.indices = ix
+                mesh.points.push(p)
+                continue
             }
             p.indices = as_triangles(ix, mode)
             if p.normals.len() == 0 { p = flatten(p) }

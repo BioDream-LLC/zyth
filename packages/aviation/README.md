@@ -6,8 +6,8 @@ the clients against `net.fake` answers).
 
 | Module | What it does |
 | --- | --- |
-| `aviation.metar` | METAR/SPECI text: wind, visibility, RVR, weather, clouds, temperatures, pressure, trend, remarks; ceiling and flight category (VFR, MVFR, IFR, LIFR) |
-| `aviation.taf` | TAF text: validity, FM/BECMG/TEMPO/PROB periods with their times and conditions, wind shear, TX/TN; a category per period |
+| `aviation.metar` | METAR/SPECI text: wind, visibility, RVR, weather, clouds, temperatures, pressure, trend, remarks (the US coded ones decoded, `rmk`); ceiling and flight category (VFR, MVFR, IFR, LIFR) |
+| `aviation.taf` | TAF text: validity, FM/BECMG/TEMPO/PROB periods with their times and conditions (as written and as in force, `full`), wind shear, TX/TN; a category per period |
 | `aviation.awc` | aviationweather.gov's data API (METARs, TAFs, US and international SIGMETs, AIRMETs, G-AIRMETs) and the FAA's TFRs, shapes as `geo.geojson` features |
 
 ```zyth

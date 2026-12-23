@@ -154,11 +154,19 @@ fn code_of(names: str[], name: str) -> Result<i64, str> {
     return Err("PMTiles: unknown name {name}; one of {names}")
 }
 
-/// Bytes uncompressed as `how` says ("none", "gzip"); brotli and zstd are refused.
+/// Bytes uncompressed as `how` says ("none", "gzip", "brotli", "zstd"). Brotli and zstd need
+/// a runtime with those decoders (`zyth run` natively; the browser runtimes have neither and
+/// give the reason as an `Err`).
 pub fn uncompress(b: i64[], how: str) -> Result<i64[], str> {
     if how == "none" || how == "unknown" { return Ok(b) }
     if how == "gzip" { return gzip.decompress(b) }
-    return Err("PMTiles: {how} compression is not supported (gzip and none are)")
+    if how == "brotli" || how == "zstd" {
+        return match gzip.decompress(b, format: how) {
+            Ok(x) => Ok(x),
+            Err(e) => Err("PMTiles: {how}: {e}"),
+        }
+    }
+    return Err("PMTiles: {how} compression is not supported (gzip, brotli, zstd and none are)")
 }
 
 fn compress(b: i64[], how: str) -> Result<i64[], str> {

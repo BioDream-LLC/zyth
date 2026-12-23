@@ -3,7 +3,7 @@
 use zyth.fs
 use zyth.gzip
 use zyth.media
-use geo.pmtiles.{PMTiles, Entry, TileData, open, open_with, bytes_reader, zxy_to_tileid, tileid_to_zxy, parse_directory, directory_bytes, find_entry, build, parse_header}
+use geo.pmtiles.{PMTiles, Entry, TileData, open, open_with, bytes_reader, zxy_to_tileid, tileid_to_zxy, parse_directory, directory_bytes, find_entry, build, parse_header, uncompress}
 use geo.tests.pmtiles_reference.{PMTILES}
 
 fn reference() -> any = json.parse(PMTILES).unwrap()
@@ -182,5 +182,32 @@ fn archives_written_here_read_back_and_in_python() {
             let b = pm.tile_raw(t["z"], t["x"], t["y"]).unwrap().unwrap()
             assert(gzip.crc32(b) == t["crc"])
         }
+    }
+}
+
+/// Brotli and zstd directories (item 209): vector.pmtiles with its root directory and metadata
+/// compressed again by Node's Brotli and zstd (make_pmtiles_br_zstd.mjs) reads to the same
+/// metadata, entries and tiles.
+@test
+fn brotli_and_zstd_directories_read_as_gzip_ones() {
+    var plain = open("tests/data/vector.pmtiles").unwrap()
+    let want_entries = plain.entries().unwrap()
+    for (name, how) in [("vector_brotli", "brotli"), ("vector_zstd", "zstd")] {
+        var pm = open("tests/data/{name}.pmtiles").unwrap()
+        assert(pm.header.internal_compression == how, "{name}: {pm.header.internal_compression}")
+        assert(pm.header.tile_entries == plain.header.tile_entries, "{name} entries")
+        assert(pm.metadata().unwrap() == plain.metadata().unwrap(), "{name} metadata")
+        let es = pm.entries().unwrap()
+        assert(es.len() == want_entries.len(), "{name}: {es.len()} entries")
+        for e in es {
+            let z = tileid_to_zxy(e.tile_id)
+            assert(pm.tile_raw(z[0], z[1], z[2]).unwrap() == plain.tile_raw(z[0], z[1], z[2]).unwrap(), "{name} tile {z}")
+        }
+        assert(pm.vector(2, 1, 3).unwrap().len() == plain.vector(2, 1, 3).unwrap().len(), "{name} decoded tile")
+    }
+    // data that is not brotli or zstd is an Err with the reason
+    match uncompress([1, 2, 3], "brotli") {
+        Ok(_) => assert(false, "three bytes read as brotli"),
+        Err(e) => assert(e.contains("brotli"), e),
     }
 }

@@ -77,3 +77,55 @@ fn tafs() {
     assert(parse_taf("TAF KXYZ 221130Z 2212/2318 CNL").unwrap().cancelled)
     assert(parse_taf("TAF 2212/2318").is_err())
 }
+
+// The coded remarks, as python-metar 2.0.2 (BSD) decodes the same reports (its numbers are
+// written in here: peak wind 35 kt from 320 at 17:26, wind shift 17:15 with a front, 6-hour
+// max -1.1 and min -1.7, 24-hour 10.6 and -1.7, 3-hour change 1.8 hPa rising, precipitation
+// 0.12 in the hour, 0.34 in 6 hours (an 18 UTC report), 1.25 in 24, snow depth 5 in).
+@test
+fn us_remarks() {
+    let m = parse("METAR KXYZ 221751Z 32012KT 10SM BKN008 M01/M04 A2992 RMK AO2 PK WND 32035/1726 WSHFT 1715 FROPA PRESRR SLP132 P0012 60034 70125 T10061039 11011 21017 401061017 52018 4/005 933012 98123 PWINO $").unwrap()
+    let r = m.rmk
+    assert(r.station_type == "AO2" && r.peak_wind_dir == Some(320) && close(r.peak_wind_kt, 35.0) && r.peak_wind_hour == Some(17) && r.peak_wind_minute == Some(26))
+    assert(r.wind_shift_hour == Some(17) && r.wind_shift_minute == Some(15) && r.frontal_passage)
+    assert(close(r.max_6h_c, -1.1) && close(r.min_6h_c, -1.7) && close(r.max_24h_c, 10.6) && close(r.min_24h_c, -1.7))
+    assert(r.pressure_tendency == Some(2) && close(r.pressure_change_hpa, 1.8) && r.pressure_rising_rapidly && !r.pressure_falling_rapidly)
+    assert(close(r.precip_1h_in, 0.12) && r.precip_3h_in == None && close(r.precip_6h_in, 0.34) && close(r.precip_24h_in, 1.25), "{r.precip_3h_in} {r.precip_6h_in}")
+    assert(r.snow_depth_in == Some(5) && close(r.snow_water_in, 1.2) && r.sunshine_minutes == Some(123) && r.maintenance && r.missing == ["PWINO"])
+    assert(r.unparsed.len() == 0, "{r.unparsed}")
+    // a 3-hour amount at 21 UTC is 3 hours here and in python-metar; a falling tendency is negative;
+    // the peak wind's minute only, "////" not measured, a trace, and plain words kept
+    let n = parse("METAR KXYZ 222053Z 18005KT 10SM CLR 10/02 A3001 RMK AO1 PK WND 20028/12 WSHFT 30 P0000 6//// 56012 PRESFR LAST").unwrap().rmk
+    // (minute-only times take the report's hour: 20:12 and 20:30 in a 20:53 report)
+    assert(n.station_type == "AO1" && n.peak_wind_hour == Some(20) && n.peak_wind_minute == Some(12) && n.wind_shift_hour == Some(20) && n.wind_shift_minute == Some(30) && !n.frontal_passage)
+    // a minute later than the report's is in the hour before (python-metar: 22:30 for a 23:15 report)
+    let b = parse("METAR KXYZ 222315Z AUTO 04018G24KT 10SM FEW014 M01/M04 A2956 RMK AO2 PK WND 03026/30").unwrap().rmk
+    assert(b.peak_wind_hour == Some(22) && b.peak_wind_minute == Some(30))
+    assert(close(n.precip_1h_in, 0.0) && n.precip_3h_in == None && n.precip_6h_in == None && n.pressure_tendency == Some(6) && close(n.pressure_change_hpa, -1.2) && n.pressure_falling_rapidly)
+    assert(n.unparsed == ["LAST"], "{n.unparsed}")
+    let h = parse("METAR KXYZ 222053Z 18005KT 10SM CLR 10/02 A3001 RMK AO2 60009").unwrap().rmk
+    assert(close(h.precip_3h_in, 0.09) && h.precip_6h_in == None)
+}
+
+// A TAF's change groups over what prevails (WMO No. 306 FM 51): TEMPO and PROB over the
+// prevailing forecast without changing it, BECMG for good, FM starting afresh, CAVOK and NSW.
+@test
+fn taf_changes_carried_over() {
+    let t = parse_taf("TAF EGXX 221100Z 2212/2318 22015KT 9999 SCT030 TEMPO 2212/2216 4000 SHRA BECMG 2216/2218 27020G32KT BKN012 PROB30 TEMPO 2218/2222 1500 +TSRA BKN008CB BECMG 2222/2224 CAVOK FM230200 VRB03KT 0800 FG VV002 BECMG 2304/2306 3000 BR NSW").unwrap()
+    let p = t.periods
+    assert(p.len() == 7, "{p.len()}")
+    // TEMPO: the base's wind and clouds, its own visibility and weather; IFR? 4000 m is 2.5 SM: IFR
+    assert(p[1].wx.wind_speed_kt == None && p[1].category == "IFR")
+    assert(close(p[1].full.wind_speed_kt, 15.0) && p[1].full.wind_dir == Some(220) && close(p[1].full.visibility_m, 4000.0) && p[1].full.clouds[0].cover == "SCT" && p[1].full.weather[0].phenomena == ["RA"] && p[1].full_category == "IFR")
+    // BECMG: the base's visibility (9999) with a new wind and clouds; the TEMPO's shower is gone
+    assert(p[2].full.wind_dir == Some(270) && close(p[2].full.wind_gust_kt, 32.0) && close(p[2].full.visibility_m, 10000.0) && p[2].full.weather.len() == 0 && p[2].full_ceiling_ft == Some(1200) && p[2].full_category == "MVFR")
+    // PROB30 TEMPO after the BECMG: its wind (the BECMG's), its own visibility (1500 m, under 1 SM), weather, clouds
+    assert(p[3].full.wind_dir == Some(270) && close(p[3].full.visibility_m, 1500.0) && p[3].full.clouds[0].kind == "CB" && p[3].full_ceiling_ft == Some(800) && p[3].full_category == "LIFR")
+    // BECMG CAVOK: the BECMG wind kept, no clouds or weather, VFR
+    assert(p[4].full.cavok && p[4].full.wind_dir == Some(270) && p[4].full.clouds.len() == 0 && p[4].full.weather.len() == 0 && p[4].full_category == "VFR")
+    // FM starts afresh (nothing of CAVOK); the last BECMG keeps the fog's VV, ends the weather
+    assert(p[5].full.wind_variable && !p[5].full.cavok && p[5].full_category == "LIFR")
+    assert(p[6].full.wind_variable && close(p[6].full.visibility_m, 3000.0) && p[6].full.weather.len() == 0 && p[6].full.no_weather && p[6].full.vertical_visibility_ft == Some(200) && p[6].full_category == "LIFR")
+    // the base and FM periods: `full` is what they say
+    assert(p[0].full.wind_dir == Some(220) && p[0].full_category == p[0].category && p[5].full_category == p[5].category)
+}

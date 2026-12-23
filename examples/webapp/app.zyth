@@ -1,0 +1,69 @@
+// The team notes app (examples/webapp): sign-in, routing, a form from a type, live lists, a
+// table, an admin page and the accessible components, in zyth.web.ui. The server is
+// server.zyth; the same app in React is react/app.jsx (STATUS item 197).
+use zyth.web.ui.{div, header, nav, main, h1, h2, p, ul, li, span, state, load, link, route, form, current_user, sign_out, guard, SignIn, SignUp, Button, TextField, DataTable, toast, View}
+use notes as api
+
+@export
+fn NoteList() -> View {
+    var q = state("")
+    let all = load(|| api.notes())
+    return div {
+        TextField(label: "Search", value: q, on_input: |v| { q = v })
+        if let Some(ns) = all.value {
+            p(class: "count") { "{ns.len()} notes" }
+            ul(class: "notes") {
+                for n in ns.filter(|n| q == "" || n.title.lower().contains(q.lower())) {
+                    li(key: n.id) {
+                        h2 { n.title }
+                        p { n.body }
+                        span(class: "meta") { "{n.tag} · {n.author}" }
+                    }
+                }
+            }
+        } else {
+            p(class: "count") { "loading" }
+        }
+    }
+}
+
+@export
+fn NewNoteForm() -> View {
+    return form(api.NewNote, on_submit: |n| api.add_note(n: n), on_done: |id| { toast("Saved note {id}") }, submit: "Save")
+}
+
+@export
+fn Admin() -> View {
+    let r = load(|| api.report())
+    let all = load(|| api.notes())
+    return div {
+        if let Some(x) = r.value { p(class: "report") { "{x.notes} notes by {x.authors} authors" } }
+        if let Some(ns) = all.value { DataTable(caption: "All notes", rows: ns, columns: ["id", "title", "tag", "author"], labels: ["#", "Title", "Tag", "Author"], height: 300) }
+    }
+}
+
+@export
+fn App() -> View {
+    return div(class: "app") {
+        header {
+            h1 { "Team notes" }
+            nav {
+                link(to: "/") { "Notes" }
+                link(to: "/new") { "New" }
+                link(to: "/admin") { "Admin" }
+            }
+            if let Some(u) = current_user() {
+                span(class: "who") { u.name }
+                Button(variant: "ghost", on_click: || { sign_out() }) { "Sign out" }
+            }
+        }
+        main {
+            match route() {
+                "/signup" => SignUp(next: "/")
+                "/new" => guard { NewNoteForm() }
+                "/admin" => guard(role: "admin") { Admin() }
+                _ => guard { NoteList() }
+            }
+        }
+    }
+}

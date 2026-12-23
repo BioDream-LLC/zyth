@@ -676,8 +676,8 @@ pub struct Sky {
     ms: any = None,
     ms_sampler: any = None,
     /// Hillaire 2020's lookup tables (on by default): the transmittance table (made once by
-    /// `Sky.new`) and a sky-view table made again at every `draw` and `haze` for the eye's height
-    /// and the sun's angle, so the sky costs a few texture reads a pixel when the eye is in the
+    /// `Sky.new`) and a sky-view table made again at `draw` and `haze` when the eye's height or
+    /// the sun's angle changed, so the sky costs a few texture reads a pixel when the eye is in the
     /// atmosphere; from space the march stays, with the sun's transmittance from the table.
     /// false: the sky marched per pixel as before (40 steps, 8 towards the sun at each).
     tables: bool = true,
@@ -693,6 +693,11 @@ pub struct Sky {
     view_haze_u: any = None,
     back_tables: any = None,
     over_tables: any = None,
+    /// what each sky-view table (row 0 `draw`'s, row 1 `haze`'s) was last drawn for, and how
+    /// many times it was drawn (column 7): a tensor, so `draw` (which takes the sky by value)
+    /// can remember it; a table is drawn again only when the eye's height, the sun's angle or
+    /// the atmosphere changed
+    view_key: any = None,
 }
 
 impl Sky {
@@ -717,17 +722,30 @@ impl Sky {
         self.view_haze = gfx.surface(width: self.view_width, height: self.view_height, format: "rgba16f")
         self.view_pipe = self.view.pipeline(sh)
         self.view_haze_pipe = self.view_haze.pipeline(sh)
+        self.view_key = tensor.zeros(2, 8).to(f64)
     }
+
+    /// How many times the sky-view tables were drawn (`draw`'s, `haze`'s): they are drawn
+    /// again only when what they depend on changed.
+    pub fn view_tables_drawn(self) -> (i64, i64) = (self.view_key[0, 7].item() as i64, self.view_key[1, 7].item() as i64)
 
     /// Draw the sky-view table `t` for an eye at `eye` (world units) and the sun along `sun`.
     /// Nothing is drawn when the eye is outside the atmosphere (the table is not used there).
-    fn view_table(self, t: any, pipe: any, buf: any, eye: f64[], sun: f64[]) {
+    fn view_table(self, row: i64, t: any, pipe: any, buf: any, eye: f64[], sun: f64[]) {
         let c = self.center
         let k = self.km_per_unit
         let o = [(eye[0] - c[0]) * k, (eye[1] - c[1]) * k, (eye[2] - c[2]) * k]
         let h = length3(o)
         if h >= self.atmosphere_radius || h <= self.planet_radius { return }
         let mus = dot3(scale3(o, 1.0 / h), unit3(sun))
+        // (the same table as last time: nothing to draw; column 6 is 1 once drawn)
+        let key = [self.planet_radius, self.atmosphere_radius, h, mus, self.sun_radiance, if self.multiple { 1.0 } else { 0.0 }]
+        let memo = self.view_key
+        let last = memo[row].tolist()
+        if last[6] == 1.0 && last[0] == key[0] && last[1] == key[1] && last[2] == key[2] && last[3] == key[3] && last[4] == key[4] && last[5] == key[5] { return }
+        for i in 0..6 { memo[row, i] = key[i] }
+        memo[row, 6] = 1.0
+        memo[row, 7] = last[7] + 1.0
         buf.write([self.planet_radius, self.atmosphere_radius, h, mus, self.sun_radiance, if self.multiple { 1.0 } else { 0.0 }, self.view_width as f64, self.view_height as f64])
         let ms = self.ms
         let smp = self.ms_sampler
@@ -757,7 +775,7 @@ impl Sky {
     pub fn draw(self, f: any, view_proj: f64[], eye: f64[], sun: f64[]) {
         self.write(self.uniforms, view_proj, eye, sun, false)
         if self.tables {
-            self.view_table(self.view, self.view_pipe, self.view_u, eye, sun)
+            self.view_table(0, self.view, self.view_pipe, self.view_u, eye, sun)
             f.draw(self.back_tables, count: 3, bind: [self.uniforms, self.ms, self.ms_sampler, self.transmittance, self.view])
         } else {
             f.draw(self.back, count: 3, bind: [self.uniforms, self.ms, self.ms_sampler])
@@ -769,7 +787,7 @@ impl Sky {
     pub fn haze(self, f: any, view_proj: f64[], eye: f64[], sun: f64[]) {
         self.write(self.haze_uniforms, view_proj, eye, sun, true)
         if self.tables {
-            self.view_table(self.view_haze, self.view_haze_pipe, self.view_haze_u, eye, sun)
+            self.view_table(1, self.view_haze, self.view_haze_pipe, self.view_haze_u, eye, sun)
             f.draw(self.over_tables, count: 3, bind: [self.haze_uniforms, self.ms, self.ms_sampler, self.transmittance, self.view_haze])
         } else {
             f.draw(self.over, count: 3, bind: [self.haze_uniforms, self.ms, self.ms_sampler])

@@ -2,8 +2,10 @@ use zyth.net
 use zyth.process
 fn main() {
     let base = "ws://127.0.0.1:9002"
-    let compress = (process.env("ZT_COMPRESS") ?? "") == "1"
-    let agent = if compress { "zyth-client-deflate" } else { "zyth-client" }
+    let z = process.env("ZT_COMPRESS") ?? ""
+    // ZT_COMPRESS=1: permessage-deflate; =context: with context takeover (STATUS item 158)
+    let compress = if z == "context" { "context" } else { z == "1" }
+    let agent = if z == "context" { "zyth-client-context" } else if z == "1" { "zyth-client-deflate" } else { "zyth-client" }
     let cnt = net.websocket(base + "/getCaseCount")
     let n = int(cnt.recv() ?? "0")
     cnt.close()

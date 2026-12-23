@@ -1,0 +1,141 @@
+// Motion blur in scene3d.post (item 140's rest): `post.motion_blur` (the fraction of a frame the
+// shutter is open) blurs along each pixel's movement, McGuire et al. 2012's reconstruction.
+// The reference is the picture a real shutter gives: the same frame drawn at 64 times spread
+// over the shutter and averaged. A bright card slides over a striped wall (motion vectors), the
+// camera turns over a still scene (depth through both cameras, no motion vectors), and a still
+// scene must come out unchanged.
+use zyth.gfx
+use scene3d.{translate}
+use scene3d.pbr.{Renderer, Camera, Material, geometry}
+use scene3d.post.{Post}
+
+let W = 96
+let out = gfx.surface(width: W, height: W, format: "rgba8")
+fn card(w: f64, h: f64) -> any = geometry([-w, -h, 0.0, w, -h, 0.0, w, h, 0.0, -w, h, 0.0], [0, 1, 2, 0, 2, 3], normals: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], uvs: [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+fn stripes(n: i64, lo: f64, hi: f64) -> any {
+    var row: f64[][] = []
+    for i in 0..n {
+        let v = if i % 2 == 0 { hi } else { lo }
+        row.push([v, v, v, 1.0])
+    }
+    return gfx.texture(tensor.from([row]), linear: true)
+}
+let nearest = gfx.sampler(filter: "nearest", wrap: "clamp")
+let card_mat = Material { base_color: [1.0, 0.9, 0.6, 1.0], unlit: true }
+let wall_mat = Material { base_color: [1.0, 1.0, 1.0, 1.0], unlit: true, base_texture: stripes(15, 0.1, 0.4), sampler: nearest }
+let cam = Camera { eye: [0.0, 0.0, 3.0], target: [0.0, 0.0, 0.0], fov: 0.9, width: W as f64, height: W as f64 }
+// (0.2 units a frame at 2.5 units' distance: about 7.9 pixels a frame)
+let step = 0.2
+fn place(x: f64) -> f64[] = translate(x, 0.1, 0.5)
+
+fn build(s: any) -> Renderer {
+    var r = Renderer.new(s, cascades: 0)
+    r.add(card(2.5, 2.5), wall_mat)
+    r.add(card(0.25, 0.4), card_mat, model: place(0.0))
+    return r
+}
+
+fn picture(post: Post) -> any = out.read()[0..W, 0..W, 0..3].to(f64) / 255.0
+
+// a frame drawn with `post` after the card was at x0, then x1 (and the camera turned by yaw0
+// then yaw1), with or without motion vectors
+fn shot(blur: f64, x0: f64, x1: f64, yaw0: f64, yaw1: f64, with_motion: bool) -> any {
+    var post = Post.new(out)
+    post.tonemap = "none"
+    post.motion_blur = blur
+    var r = build(post.hdr)
+    for (x, yaw) in [(x0, yaw0), (x1, yaw1)] {
+        r.place(1, place(x))
+        var c = cam
+        c.target = [3.0 * sin(yaw), 0.0, 3.0 - 3.0 * cos(yaw)]
+        r.prepare(c)
+        post.hdr.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+        let d = r.depth()
+        let m = r.motion()
+        if with_motion {
+            out.frame { f -> post.apply(f, c, depth: d, motion: m) }
+        } else {
+            out.frame { f -> post.apply(f, c, depth: d) }
+        }
+    }
+    return picture(post)
+}
+
+// what a shutter open for `blur` of a frame records at x1 (and yaw1): 64 times between the
+// movement's middle minus and plus half the shutter, averaged
+fn accumulated(blur: f64, x0: f64, x1: f64, yaw0: f64, yaw1: f64) -> any {
+    var post = Post.new(out)
+    post.tonemap = "none"
+    var r = build(post.hdr)
+    var acc = tensor.zeros(W, W, 3).to(f64)
+    let n = 64
+    for k in 0..n {
+        let t = 1.0 - blur * 0.5 + blur * ((k as f64) + 0.5) / (n as f64)
+        let x = x0 + (x1 - x0) * t
+        let yaw = yaw0 + (yaw1 - yaw0) * t
+        r.place(1, place(x))
+        var c = cam
+        c.target = [3.0 * sin(yaw), 0.0, 3.0 - 3.0 * cos(yaw)]
+        r.prepare(c)
+        post.hdr.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+        out.frame { f -> post.apply(f, c) }
+        acc = acc + picture(post)
+    }
+    return acc / (n as f64)
+}
+
+fn err(a: any, b: any) -> f64 = (a - b).abs().sum().item() as f64
+
+// 1. the card sliding (still camera, motion vectors)
+let x0 = -0.2
+let x1 = x0 + step
+let want = accumulated(1.0, x0, x1, 0.0, 0.0)
+let plain = shot(0.0, x0, x1, 0.0, 0.0, true)
+let blurred = shot(1.0, x0, x1, 0.0, 0.0, true)
+let e_plain = err(plain, want)
+let e_blur = err(blurred, want)
+print("~a card sliding, shutter 1: error {round(e_blur / e_plain, 3)} of the sharp picture's")
+print("a card sliding 7.9 px a frame, shutter 1: error against 64 times averaged below a fifth of the sharp picture's: {e_blur < 0.2 * e_plain}")
+// the card's middle row: the blurred streak is as wide as the accumulated one
+fn lit(img: any, y: i64) -> i64 {
+    var n = 0
+    for x in 0..W {
+        if (img[y, x, 0].item() as f64) > 0.55 { n += 1 }
+    }
+    return n
+}
+let row = W / 2 - 4
+fn partly(img: any, y: i64) -> i64 {
+    var n = 0
+    for x in 0..W {
+        let v = img[y, x, 2].item() as f64
+        let g = img[y, x, 0].item() as f64
+        // (card colour mixed in: red above blue by more than the wall's grey has)
+        if g - v > 0.05 { n += 1 }
+    }
+    return n
+}
+print("  pixels with some card in the middle row: sharp {partly(plain, row)}, blurred {partly(blurred, row)}, accumulated {partly(want, row)} (blurred within 2 of accumulated: {abs(partly(blurred, row) - partly(want, row)) <= 2})")
+// a half-open shutter blurs half as far
+let want_half = accumulated(0.5, x0, x1, 0.0, 0.0)
+let half = shot(0.5, x0, x1, 0.0, 0.0, true)
+let e_plain_half = err(plain, want_half)
+let e_half = err(half, want_half)
+print("~shutter 0.5: error {round(e_half / e_plain_half, 3)} of the sharp picture's")
+print("shutter 0.5: error below a fifth of the sharp picture's: {e_half < 0.2 * e_plain_half}; card in the middle row: blurred {partly(half, row)}, accumulated {partly(want_half, row)}")
+
+// 2. the camera turning over a still scene: no motion vectors, depth through both cameras
+let y0 = 0.0
+let y1 = 0.05
+let want_cam = accumulated(1.0, 0.0, 0.0, y0, y1)
+let plain_cam = shot(0.0, 0.0, 0.0, y0, y1, false)
+let blur_cam = shot(1.0, 0.0, 0.0, y0, y1, false)
+let ec_plain = err(plain_cam, want_cam)
+let ec_blur = err(blur_cam, want_cam)
+print("~the camera turning: error {round(ec_blur / ec_plain, 3)} of the sharp picture's")
+print("the camera turning 0.05 rad a frame (about 6 px): error below a half of the sharp picture's: {ec_blur < 0.5 * ec_plain}")
+
+// 3. nothing moves: the picture is the sharp one, exactly
+let still = shot(1.0, x0, x0, 0.0, 0.0, true)
+let still_plain = shot(0.0, x0, x0, 0.0, 0.0, true)
+print("nothing moving: blurred equals sharp: {err(still, still_plain) == 0.0}")

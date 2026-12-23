@@ -1,0 +1,82 @@
+// Decoding in less memory (STATUS item 229): `dtype: f32` gives each value as the f64 value
+// rounded to f32, and `rows: [a, b]` gives exactly rows a to b - 1 of the whole field, for every
+// test file of every packing (simple, complex, IEEE, JPEG 2000, PNG, CCSDS) and the real
+// HRRR, NAM and ECMWF files. (Peak memory on a real 7000 x 3500 MRMS file is measured by
+// crates/zyth-cli/tests/hr_rest.rs.)
+use zyth.fs
+use grib.{read, Message}
+
+fn files() -> str[] {
+    var out: str[] = []
+    for d in ["tests/data", "tests/real"] {
+        for f in fs.list(d)? {
+            if f.ends_with(".grib2") { out.push("{d}/{f}") }
+        }
+    }
+    return out
+}
+
+/// Whether two tensors of one shape hold the same numbers (NaN matching NaN).
+fn same(a: any, b: any) -> bool {
+    if a.shape != b.shape { return false }
+    let an = a != a
+    let bn = b != b
+    if !(an == bn).all() { return false }
+    return (where(an, 0.0, a) == where(bn, 0.0, b)).all()
+}
+
+@test
+fn f32_values_are_the_f64_values_rounded() {
+    var n = 0
+    for f in files() {
+        let full = read(f)?
+        let small = read(f, dtype: f32)?
+        assert(full.len() == small.len(), "{f}: {full.len()} fields, {small.len()} with f32")
+        for k in 0..full.len() {
+            assert(small[k].values.dtype == f32, "{f}: field {k} is {small[k].values.dtype}")
+            assert(same(full[k].values.to(f32), small[k].values), "{f}: field {k} differs in f32")
+            n += 1
+        }
+    }
+    assert(n >= 20, "only {n} fields read")
+}
+
+@test
+fn row_bands_are_the_rows_of_the_whole_field() {
+    var bands = 0
+    var refused = 0
+    for f in files() {
+        let full = read(f)?
+        let m = full[0]
+        let nj = m.values.shape[0]
+        if nj < 3 { continue }
+        let lo = nj / 3
+        let hi = nj - 1
+        match read(f, dtype: f32, rows: [lo, hi]) {
+            Ok(part) => {
+                let p = part[0]
+                assert(p.first_row == lo, "{f}: first_row {p.first_row}")
+                assert(same(m.values[lo..hi].to(f32), p.values), "{f}: rows {lo} to {hi} differ")
+                bands += 1
+            }
+            Err(e) => {
+                // only fields with a bitmap, reduced grids and grids scanned by columns
+                assert(e.contains("bitmap") || e.contains("row by row"), "{f}: {e}")
+                refused += 1
+            }
+        }
+    }
+    assert(bands >= 15, "{bands} files read in bands, {refused} refused")
+}
+
+@test
+fn bad_options_are_refused() {
+    match read("tests/data/png.grib2", dtype: i64) {
+        Ok(_) => assert(false, "dtype i64 was taken"),
+        Err(e) => assert(e.contains("f64 or f32"), e),
+    }
+    match read("tests/data/png.grib2", rows: [5, 2]) {
+        Ok(_) => assert(false, "rows [5, 2] was taken"),
+        Err(e) => assert(e.contains("first <= end"), e),
+    }
+}

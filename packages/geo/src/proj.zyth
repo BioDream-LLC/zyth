@@ -44,6 +44,11 @@ fn tfn(phi: f64, e: f64) -> f64 {
     return tan(PI / 4.0 - phi / 2.0) / ((1.0 - s) / (1.0 + s)) ** (e / 2.0)
 }
 
+fn tfn_many(phi: any, e: f64) -> any {
+    let s = phi.sin() * e
+    return (-(phi * 0.5) + PI / 4.0).tan() / (((-s + 1.0) / (s + 1.0)) ** (e / 2.0))
+}
+
 fn mfn(phi: f64, e: f64) -> f64 = cos(phi) / sqrt(1.0 - e * e * sin(phi) * sin(phi))
 
 /// The latitude (radians) whose `tfn` is `t` (iterated to 1e-15).
@@ -126,6 +131,36 @@ impl Projection {
         }
         let rho = self.k * tfn(radians(-lat), self.e)
         return [rho * sin(dl), rho * cos(dl)]
+    }
+
+    /// `forward` for many points at once: `lat` and `lon` are f64 tensors of one shape (degrees),
+    /// the answer `[x, y]` two tensors of that shape (metres), the same formulas in tensor
+    /// operations (used to regrid model output, `grib.regrid`).
+    pub fn forward_many(self, lat: any, lon: any) -> any[] {
+        let r = PI / 180.0
+        let w = lon - self.lon0 + 180.0
+        let dl = (w - (w / 360.0).floor() * 360.0 - 180.0) * r
+        if self.kind == "web_mercator" {
+            let phi = lat.clamp(-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT) * r
+            return [dl * self.a, (phi * 0.5 + PI / 4.0).tan().log() * self.a]
+        }
+        if self.kind == "plate_carree" {
+            return [dl * (self.a * cos(radians(self.lat_ts))), lat * (r * self.a)]
+        }
+        if self.kind == "mercator" {
+            return [dl * (self.a * self.k), tfn_many(lat.clamp(-89.999999, 89.999999) * r, self.e).log() * (-self.a * self.k)]
+        }
+        if self.kind == "lambert_conformal" {
+            let rho = (tfn_many(lat.clamp(-89.999999, 89.999999) * r, self.e) ** self.n) * (self.a * self.big_f)
+            let th = dl * self.n
+            return [rho * th.sin(), -(rho * th.cos()) + self.rho0]
+        }
+        if self.north {
+            let rho = tfn_many(lat * r, self.e) * self.k
+            return [rho * dl.sin(), -(rho * dl.cos())]
+        }
+        let rho = tfn_many(-lat * r, self.e) * self.k
+        return [rho * dl.sin(), rho * dl.cos()]
     }
 
     /// `[x, y]` metres back to `[lat, lon]` degrees.

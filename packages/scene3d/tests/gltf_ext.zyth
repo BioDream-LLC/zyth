@@ -159,9 +159,9 @@ for k in 0..40 { bad[28 + jl + k] = 255 - bad[28 + jl + k] }
 let refused = gltf.parse_glb(bad)
 let why = match refused { Ok(_) => "", Err(e) => "{e}" }
 print("damaged meshopt data refused: {refused.is_err()}, naming the extension: {why.contains("EXT_meshopt_compression")}")
-let unknown = gltf.parse(r"""{"asset": {"version": "2.0"}, "extensionsRequired": ["KHR_meshopt_compression"]}""")
+let unknown = gltf.parse(r"""{"asset": {"version": "2.0"}, "extensionsRequired": ["EXT_mesh_gpu_instancing"]}""")
 let why2 = match unknown { Ok(_) => "", Err(e) => "{e}" }
-print("a file requiring an extension not read is refused by name: {why2.contains("KHR_meshopt_compression")}")
+print("a file requiring an extension not read is refused by name: {why2.contains("EXT_mesh_gpu_instancing")}")
 
 // 2. animations of meshopt files (quaternion, exponential and octahedral filters), against three.js
 var anim_worst = 0.0

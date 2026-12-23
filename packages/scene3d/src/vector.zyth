@@ -151,6 +151,16 @@ pub struct VectorLayer {
     /// heights they were made from (coarse tiles far away are flatter than the data; see
     /// `Globe.rise_per_metre`)
     follow_tiles: bool = true,
+    /// over terrain with `drape`, what was added is kept, so `refresh` can drape it again on
+    /// elevation tiles that arrive later
+    kept: any[] = [],
+    heights_seen: i64 = -1,
+    /// `refresh` drapes again at most this often (seconds), and at once when no elevation tile
+    /// is loading any more
+    refresh_seconds: f64 = 1.0,
+    refreshed_at: f64 = 0.0,
+    /// how many times `refresh` has draped the layer again
+    redraped: i64 = 0,
     // being collected for `finish`
     items: any[] = [],
     features: i64 = 0,
@@ -227,8 +237,7 @@ impl VectorLayer {
 
     /// Turn what was added into GPU buffers (chunks of at most 30,000 vertices or segments, each
     /// relative to its own centre), with the globe's projection, flat-map frame and the
-    /// elevation tiles loaded now (add features after the terrain under them has loaded, or
-    /// add them again). On the globe a vertex is placed on its grid cell's surface (between
+    /// elevation tiles loaded now (`refresh` drapes them again on tiles that arrive later). On the globe a vertex is placed on its grid cell's surface (between
     /// the cell's four corners on the ellipsoid), then raised along the up direction.
     pub fn finish(mut self, globe: Globe) {
         if self.items.len() == 0 { return }
@@ -248,12 +257,35 @@ impl VectorLayer {
             "frame": { "o": globe.frame_o, "e": globe.frame_e, "n": globe.frame_n, "u": globe.frame_u, "xy": globe.frame_xy },
         }
         let r = gfx.vector_mesh(job)
+        if terrain != None && self.drape {
+            for it in self.items { self.kept.push(it) }
+            self.heights_seen = globe.heights_arrived
+            self.refreshed_at = clock()
+        }
         for c in r["chunks"] {
             self.chunks.push(Chunk { vertices: gfx.buffer(c["data"]), uniforms: gfx.buffer([0.0] * 32), kind: c["kind"], cg: c["cg"], cf: c["cf"], count: c["count"] })
         }
         self.triangles += r["triangles"]
         self.segments += r["segments"]
         self.items = []
+    }
+
+    /// Drape what was added again when elevation tiles have arrived since it was draped (call
+    /// it after `globe.update`, before drawing): at once when the globe has no elevation tile
+    /// loading any more, else at most every `refresh_seconds`. Gives whether it draped again.
+    /// Without terrain or `drape` nothing is kept and nothing is done.
+    pub fn refresh(mut self, globe: Globe) -> bool {
+        if self.kept.len() == 0 || globe.heights_arrived == self.heights_seen { return false }
+        if globe.hloading.len() > 0 && clock() - self.refreshed_at < self.refresh_seconds { return false }
+        let again = self.kept
+        self.kept = []
+        self.chunks = []
+        self.triangles = 0
+        self.segments = 0
+        self.items = again
+        self.finish(globe)
+        self.redraped += 1
+        return true
     }
 
     /// Draw over the globe in frame `f` (after `globe.update` and `globe.draw` with `cam`).

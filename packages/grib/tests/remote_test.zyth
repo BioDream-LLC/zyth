@@ -61,3 +61,38 @@ fn a_server_without_ranges_is_refused() {
     assert(r.is_err() && r.unwrap_err().contains("HTTP 200"), "{r}")
     assert(fake.count() == 2)
 }
+
+// ECMWF open data's JSON `.index` (lines as data.ecmwf.int writes them; the offsets here are the
+// local file's, and the order v before u as in ECMWF's files)
+const ECIDX: str = "{\"domain\": \"g\", \"date\": \"20261222\", \"time\": \"0000\", \"step\": \"0\", \"levelist\": \"850\", \"levtype\": \"pl\", \"param\": \"t\", \"_offset\": 0, \"_length\": 4333}\n{\"domain\": \"g\", \"step\": \"0\", \"levelist\": \"850\", \"levtype\": \"pl\", \"param\": \"u\", \"_offset\": 4333, \"_length\": 3055}\n{\"domain\": \"g\", \"step\": \"0\", \"levelist\": \"850\", \"levtype\": \"pl\", \"param\": \"v\", \"_offset\": 7388, \"_length\": 3055}\n{\"domain\": \"g\", \"step\": \"0\", \"levtype\": \"sfc\", \"param\": \"msl\", \"_offset\": 14456, \"_length\": 100}\n"
+
+@test
+fn ecmwf_json_index() {
+    let es = parse_idx(ECIDX).unwrap()
+    assert(es.len() == 4 && es[1].param == "u" && es[1].level == "850" && es[1].offset == 4333 && es[1].end == 7388, "{es}")
+    assert(es[3].param == "msl" && es[3].level == "sfc" && es[3].end == 14556 && es[0].forecast == "0")
+    assert(ranges(es, ["v:850", "u:850"]).unwrap() == [[4333, 10443]])
+    assert(ranges(es, ["msl:sfc", "t:850"]).unwrap() == [[0, 4333], [14456, 14556]])
+    assert(parse_idx("{\"param\": \"u\"}").is_err())
+}
+
+@test
+fn ecmwf_index_beside_a_grib2_file() {
+    let whole = fs.read_bytes(FILE)
+    let all = read(FILE).unwrap()
+    let fake = net.fake([
+        { host: "data.example", path: "/fc.grib2.idx", reply: |req| { return { status: 404, body: "not here" } } },
+        { host: "data.example", path: "/fc.index", body: ECIDX },
+        { host: "data.example", path: "/fc.grib2", reply: |req| {
+            let r = req["headers"]["range"].replace("bytes=", "").split("-")
+            let a = r[0].parse_int() ?? 0
+            let b = r[1].parse_int() ?? 0
+            return { status: 206, body: whole[a:b + 1] }
+        } },
+    ])
+    let ms = fetch("https://data.example/fc.grib2", ["u:850", "v:850"]).unwrap()
+    assert(ms.len() == 2 && ms[0].data().tolist() == all[1].data().tolist() && ms[1].data().tolist() == all[2].data().tolist())
+    let c = fake.calls()
+    // the .idx asked first (404), then the .index, then one range
+    assert(c.len() == 3 && c[1]["path"] == "/fc.index" && c[2]["headers"]["range"] == "bytes=4333-10442", "{c}")
+}

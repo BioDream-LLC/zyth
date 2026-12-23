@@ -2,8 +2,10 @@ use zyth.net.{server}
 use zyth.process
 fn main() {
     let port = int(process.env("ZT_PORT") ?? "9001")
+    // ZT_COMPRESS=context: permessage-deflate with context takeover (STATUS item 158)
+    let compress = if (process.env("ZT_COMPRESS") ?? "") == "context" { "context" } else { true }
     server(port: port, host: "0.0.0.0") { app ->
-        app.ws("/", compress: true, max_buffer: 1 << 26) { ws ->
+        app.ws("/", compress: compress, max_buffer: 1 << 26) { ws ->
             while let Some(m) = ws.recv() {
                 ws.send(m)
             }

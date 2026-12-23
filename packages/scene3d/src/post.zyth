@@ -28,6 +28,14 @@
 //!   neither (then the history is reprojected as if at the far plane).
 //! - Outlines: where the mask (`Renderer.mask()`: white where selected objects are seen) ends,
 //!   `outline_width` pixels wide in `outline_color`.
+//! - Motion blur (`motion_blur`, the fraction of a frame the shutter is open; 0 is off):
+//!   McGuire et al. 2012's reconstruction filter. Each pixel's movement during the shutter
+//!   comes from the motion vectors where an object is seen (`motion:`) and elsewhere from the
+//!   depth surface through this frame's and the last frame's camera; the largest movement of
+//!   each `motion_blur_max`-pixel tile and of the tiles around it is what each pixel gathers
+//!   along (`motion_blur_samples`), weighted so a nearer moving surface blurs over a farther
+//!   one, a farther one shows behind a moving edge and a still one stays sharp. After TAA,
+//!   before bloom.
 //! - FXAA: the compact form of Lottes's FXAA (one pass, luma edges, a blend along the edge),
 //!   on the tone-mapped picture.
 
@@ -134,6 +142,121 @@ struct U { inv_vp: mat4x4f, prev_vp: mat4x4f, k: vec4f }
 }
 """
 
+// motion blur (McGuire, Hennessy, Bukowski and Osman 2012, "A reconstruction filter for
+// plausible motion blur"): each pixel's movement during the shutter in pixels (by the motion
+// vectors where an object is seen, else by depth through both cameras), the largest of each
+// tile, the largest around each tile, then a gather along that one with weights that let a
+// nearer moving surface blur over a farther one and a still one stay sharp (the weights
+// changed from the paper's: each sample is a time in the shutter, see the gather)
+const BLUR_COMMON_WGSL: str = r"""
+struct U { inv_vp: mat4x4f, prev_vp: mat4x4f, k: vec4f, k2: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var motion: texture_2d<f32>;
+@group(0) @binding(2) var depth: texture_2d<f32>;
+fn depth_at(p: vec2i) -> f32 {
+    return select(1.0, textureLoad(depth, clamp(p, vec2i(0), vec2i(textureDimensions(depth)) - 1), 0).r, u.k.w > 0.5);
+}
+// u.k: shutter (fraction of a frame), the longest blur in pixels, motion vectors given, depth given
+fn vel(p: vec2i, sz: vec2f) -> vec2f {
+    let mv = textureLoad(motion, clamp(p, vec2i(0), vec2i(textureDimensions(motion)) - 1), 0);
+    var d = vec2f(0.0);
+    if (u.k.z > 0.5 && mv.a > 0.5) {
+        d = mv.xy * sz;
+    } else {
+        let uv = (vec2f(p) + 0.5) / sz;
+        let ndc = vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth_at(p), 1.0);
+        let w = u.inv_vp * ndc;
+        let q = u.prev_vp * vec4f(w.xyz / w.w, 1.0);
+        let puv = vec2f(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5);
+        d = (uv - puv) * sz;
+    }
+    d = d * u.k.x;
+    let l = length(d);
+    if (l > u.k.y) { d = d * (u.k.y / l); }
+    return d;
+}
+"""
+
+const BLUR_TILE_WGSL: str = r"""
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let t = i32(u.k2.y);
+    let sz = vec2f(textureDimensions(motion));
+    let szd = vec2f(f32(u.k2.z), f32(u.k2.w));
+    let o = vec2i(v.pos.xy) * t;
+    var best = vec2f(0.0);
+    for (var y = 0; y < t; y++) {
+        for (var x = 0; x < t; x++) {
+            let p = o + vec2i(x, y);
+            if (f32(p.x) >= szd.x || f32(p.y) >= szd.y) { continue; }
+            let d = vel(p, szd);
+            if (dot(d, d) > dot(best, best)) { best = d; }
+        }
+    }
+    return vec4f(best, 0.0, 1.0);
+}
+"""
+
+const BLUR_NEIGHBOUR_WGSL: str = r"""
+@group(0) @binding(0) var tiles: texture_2d<f32>;
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let n = vec2i(textureDimensions(tiles));
+    let p = vec2i(v.pos.xy);
+    var best = vec2f(0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let d = textureLoad(tiles, clamp(p + vec2i(x, y), vec2i(0), n - 1), 0).xy;
+            if (dot(d, d) > dot(best, best)) { best = d; }
+        }
+    }
+    return vec4f(best, 0.0, 1.0);
+}
+"""
+
+const BLUR_GATHER_WGSL: str = r"""
+@group(0) @binding(3) var src: texture_2d<f32>;
+@group(0) @binding(4) var nmax: texture_2d<f32>;
+// 1 within r (a half movement) of a surface, falling off over a pixel
+fn reach(dist: f32, r: f32) -> f32 { return 1.0 - smoothstep(r - 0.5, r + 0.5, dist); }
+// 1 where a is in front of b or level with it (depth from the depth surface: smaller is nearer)
+fn nearer(a: f32, b: f32) -> f32 { return clamp(1.0 - (a - b) / 0.0005, 0.0, 1.0); }
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let szi = vec2i(textureDimensions(src));
+    let sz = vec2f(szi);
+    let p = vec2i(v.pos.xy);
+    let c = textureLoad(src, p, 0);
+    let t = i32(u.k2.y);
+    let vn = textureLoad(nmax, clamp(p / t, vec2i(0), vec2i(textureDimensions(nmax)) - 1), 0).xy;
+    if (length(vn) < 0.5) { return c; }
+    let rx = length(vel(p, sz)) * 0.5;
+    let zx = depth_at(p);
+    // how still this pixel's own surface is: a still one is what shows here whenever no moving
+    // surface passes over it
+    let still = 1.0 - smoothstep(0.25, 0.75, rx);
+    let n = i32(u.k2.x);
+    // (a per-pixel offset of the times, so their steps do not show as bands)
+    let j = fract(sin(dot(vec2f(p), vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;
+    var sum = vec3f(0.0);
+    var w = 0.0;
+    for (var i = 0; i < n; i++) {
+        // the time in the shutter, -1/2 to 1/2: what is here then is now at p - vn * time
+        let tt = (f32(i) + 0.5 + j * 0.95) / f32(n) - 0.5;
+        let q = vec2i(floor(vec2f(p) + 0.5 - vn * tt));
+        if (q.x < 0 || q.y < 0 || q.x >= szi.x || q.y >= szi.y) { continue; }
+        let cy = textureLoad(src, q, 0).rgb;
+        // the surface at q gets here during the shutter if its own movement reaches this far,
+        // and shows if it is not behind this pixel's surface
+        let ry = length(vel(q, sz)) * 0.5;
+        let a = reach(length(vn * tt), ry) * nearer(depth_at(q), zx);
+        // else what is behind: this pixel's still surface, or (where this pixel's surface moves
+        // away) the still one next to it
+        sum += a * cy + (1.0 - a) * mix(cy, c.rgb, still);
+        w += 1.0;
+    }
+    if (w <= 0.0) { return c; }
+    return vec4f(sum / w, c.a);
+}
+"""
+
 // the last pass: exposure, bloom, tone map, outlines; sRGB-encoded out when FXAA follows
 const FINAL_WGSL: str = r"""
 struct U { k: vec4f, outline: vec4f, look: vec4f }
@@ -235,6 +358,17 @@ pub struct Post {
     taa: bool = false,
     /// how much of each new frame goes into the TAA history once it has settled
     taa_blend: f64 = 0.1,
+    /// motion blur: the fraction of a frame the shutter is open (0: off; 0.5 is a film
+    /// camera's 180 degree shutter), the longest blur in pixels and the samples along it
+    motion_blur: f64 = 0.0,
+    motion_blur_max: f64 = 32.0,
+    motion_blur_samples: i64 = 15,
+    blur_tiles: any = None,
+    blur_near: any = None,
+    blur_out: any = None,
+    blur_pipes: any[] = [],
+    blur_u: any = None,
+    blur_prev_vp: f64[] = [],
     outline_color: f64[] = [1.0, 0.6, 0.1],
     outline_width: f64 = 2.0,
     /// frames since TAA started (or the camera jumped: `reset()`)
@@ -324,9 +458,38 @@ impl Post {
         return [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
     }
 
-    /// Forget the TAA history (after a cut to another view).
+    /// Forget the TAA history (after a cut to another view) and the camera motion blur follows.
     pub fn reset(mut self) {
         self.frames = 0
+        self.blur_prev_vp = []
+    }
+
+    fn blur_pass(mut self, src: any, vp: f64[], depth: any, motion: any) -> any {
+        let tile = max(self.motion_blur_max as i64, 1)
+        if self.blur_out == None || self.blur_u == None {
+            let tw = (self.width + tile - 1) / tile
+            let th = (self.height + tile - 1) / tile
+            self.blur_tiles = gfx.surface(width: tw, height: th, format: "rgba16f")
+            self.blur_near = gfx.surface(width: tw, height: th, format: "rgba16f")
+            self.blur_out = gfx.surface(width: self.width, height: self.height, format: "rgba16f")
+            self.blur_pipes = [pipe(self.blur_tiles, BLUR_COMMON_WGSL + BLUR_TILE_WGSL), pipe(self.blur_near, BLUR_NEIGHBOUR_WGSL), pipe(self.blur_out, BLUR_COMMON_WGSL + BLUR_GATHER_WGSL)]
+            self.blur_u = gfx.buffer([0.0; 40])
+        }
+        let prev = if self.blur_prev_vp.len() == 0 { vp } else { self.blur_prev_vp }
+        self.blur_prev_vp = vp
+        self.blur_u.write(invert(vp) + prev + [self.motion_blur, tile as f64, if motion == None { 0.0 } else { 1.0 }, if depth == None { 0.0 } else { 1.0 }, max(self.motion_blur_samples, 3) as f64, tile as f64, self.width as f64, self.height as f64])
+        let u = self.blur_u
+        let mo = motion ?? self.black
+        let d = depth ?? self.no_depth
+        let p0 = self.blur_pipes[0]
+        let p1 = self.blur_pipes[1]
+        let p2 = self.blur_pipes[2]
+        let tiles = self.blur_tiles
+        let near = self.blur_near
+        self.blur_tiles.frame { g -> g.draw(p0, count: 3, bind: [u, mo, d]) }
+        self.blur_near.frame { g -> g.draw(p1, count: 3, bind: [tiles]) }
+        self.blur_out.frame { g -> g.draw(p2, count: 3, bind: [u, mo, d, src, near]) }
+        return self.blur_out
     }
 
     fn bloom_pass(mut self, src: any) -> any {
@@ -386,6 +549,9 @@ impl Post {
             self.prev_vp = vp
             self.frames += 1
             src = self.history[out]
+        }
+        if self.motion_blur > 0.0 {
+            src = self.blur_pass(src, camera.steady().view_proj(), depth, motion)
         }
         var bl = self.black
         if self.bloom > 0.0 { bl = self.bloom_pass(src) }
