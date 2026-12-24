@@ -57,3 +57,27 @@ for kind in ["point", "spot"] {
         print("101 objects, 4 {kind} lights{if shadows { ", shadows of {size}{if moving { ", moving" } else { ", still" }}" } else { ", no shadows" }}: {ms} ms a frame")
     }
 }
+// a directional light casting over the same scene (its 300-unit plane and the boxes and balls):
+// its map fitted to the view or to every caster, the camera still or turning a little every frame
+for (fit, moving) in [("view", false), ("view", true), ("scene", false), ("scene", true)] {
+    var r = scene("point", false, 1024)
+    r.lights = []
+    r.light(PunctualLight { kind: "directional", direction: [-0.3, -1.0, -0.2], intensity: 3.0, shadow: true })
+    r.directional_fit = fit
+    r.shadow_distance = 60.0
+    for _ in 0..3 {
+        r.prepare(cam)
+        hdr.frame { g -> r.draw(g) }
+    }
+    hdr.read()
+    t0 = time.now()
+    for i in 0..30 {
+        var c = cam
+        if moving { c.target = [0.05 * (i as f64), 0.0, 0.0] }
+        r.prepare(c)
+        hdr.frame { g -> r.draw(g) }
+    }
+    hdr.read()
+    let ms = round(max((time.now() - t0) * 1000.0 / 30.0 - read_ms / 30.0, 0.0), 2)
+    print("101 objects, a directional light casting (map of 1024), fitted to the {fit}, the camera {if moving { "turning" } else { "still" }}: {ms} ms a frame, map {round(2.0 * r.light_map_halves[0], 1)} units wide")
+}

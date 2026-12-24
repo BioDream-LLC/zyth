@@ -11,20 +11,90 @@
 //! Terrarium: height = R * 256 + G + B / 256 - 32768 (1/256 m steps). Terrain-RGB:
 //! height = (R * 65536 + G * 256 + B) * 0.1 - 10000 (0.1 m steps). Checked against the same
 //! pictures decoded by Pillow and NumPy, and against surveyed summit heights.
+//!
+//! The bucket's two other sets: `geotiff` (512 px GeoTIFF tiles of int16 metres in EPSG:3857,
+//! zooms 0 to 14, read by `geo.geotiff`; `encoding: "geotiff"`) and `normal` (256 px PNG,
+//! zooms 0 to 15: RGB the surface normal, 128 * (n + 1) for each of east, north and up, and
+//! alpha an index into Tilezen's table of 255 heights, for hypsometric tints: `normals` and
+//! `normal_band`; `encoding: "normal"` gives the middle of each pixel's band).
 use zyth.fs
 use zyth.net
 use zyth.media
 use geo.tiles.{Tile, tile_url, tile_frac}
 use geo.pmtiles.{PMTiles}
+use geo.geotiff
 
 /// The Terrarium tiles of the AWS open data bucket `elevation-tiles-prod` (zooms 0 to 15,
 /// 256 px PNG; no account or key). Sources and licences: https://github.com/tilezen/joerd/blob/master/docs/attribution.md
 pub const TERRARIUM_URL: str = r"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+/// The bucket's GeoTIFF tiles (512 px, int16 metres, EPSG:3857, zooms 0 to 14).
+pub const GEOTIFF_URL: str = r"https://s3.amazonaws.com/elevation-tiles-prod/geotiff/{z}/{x}/{y}.tif"
+/// The bucket's normal tiles (256 px RGBA PNG, zooms 0 to 15).
+pub const NORMAL_URL: str = r"https://s3.amazonaws.com/elevation-tiles-prod/normal/{z}/{x}/{y}.png"
+
+/// Tilezen's (joerd's) heights for the normal tiles' alpha: -11,000 to -1,000 m every 1,000,
+/// -100, -50, -20, -10, -1, 0 to 2,980 every 20, 3,000 to 5,950 every 50, 6,000 to 8,800
+/// every 100 (255 heights). A pixel of alpha `a` has a height above `table[254 - a]` and at
+/// most `table[255 - a]`.
+pub fn normal_table() -> f64[] {
+    var t: f64[] = []
+    for i in 0..11 { t.push((-11000 + i * 1000) as f64) }
+    for h in [-100.0, -50.0, -20.0, -10.0, -1.0] { t.push(h) }
+    for i in 0..150 { t.push((20 * i) as f64) }
+    for i in 0..60 { t.push((3000 + 50 * i) as f64) }
+    for i in 0..29 { t.push((6000 + 100 * i) as f64) }
+    return t
+}
+
+fn rgba_of(picture: any) -> Result<any, str> {
+    let tn = type_of(picture)
+    if tn.starts_with("tensor") {
+        if picture.shape.len() != 3 || picture.shape[2] != 4 { return Err("elevation: a normal tile is [H, W, 4], found {picture.shape}") }
+        return Ok(picture.to(f64))
+    }
+    let img = if tn.starts_with("list") { media.image(picture) } else { picture }
+    if img.channels != 4 { return Err("elevation: a normal tile has 4 channels, found {img.channels}") }
+    return Ok((img.tensor().to(f64) * 255.0).round())
+}
+
+/// The unit surface normals of a normal tile (PNG bytes, an image or a 0..255 tensor
+/// `[H, W, 4]`): f64 `[H, W, 3]`, east, north and up.
+pub fn normals(picture: any) -> Result<any, str> {
+    let px = rgba_of(picture)?
+    let n = px.narrow(2, 0, 3) / 128.0 - 1.0
+    let len = (n * n).sum(axis: 2).sqrt().reshape([n.shape[0], n.shape[1], 1])
+    return Ok(n / len)
+}
+
+/// The band of heights each pixel of a normal tile lies in, from its alpha: `[low, high]`,
+/// two f64 tensors `[H, W]` (low < height <= high; -inf and inf past the table's ends).
+pub fn normal_band(picture: any) -> Result<any[], str> {
+    let px = rgba_of(picture)?
+    let i = (px.narrow(2, 3, 1).reshape([px.shape[0], px.shape[1]]) * -1.0 + 255.0).to(i64)
+    var t = normal_table()
+    let hi = tensor.from(t + [1.0 / 0.0]).to(f64)
+    let lo = tensor.from([-1.0 / 0.0] + t).to(f64)
+    let flat = i.reshape(-1)
+    return Ok([lo.index_select(flat).reshape(i.shape), hi.index_select(flat).reshape(i.shape)])
+}
 
 /// Heights (metres, f64 tensor `[H, W]`) of an elevation picture: PNG or JPEG bytes (a
 /// list or u8 tensor), a `media.image`, or a tensor `[H, W, 3|4]` of 0..255 colours.
 /// `encoding` "terrarium" or "terrain-rgb".
 pub fn heights(picture: any, encoding: str = "terrarium") -> Result<any, str> {
+    if encoding == "geotiff" {
+        // (int16 metres; the missing value, -32768 in the AWS tiles, as NaN)
+        let g = geotiff.read(picture)?
+        var v = g.values
+        if let Some(nd) = g.nodata { v = v.where(v != nd, 0.0 / 0.0) }
+        return Ok(v)
+    }
+    if encoding == "normal" {
+        let b = normal_band(picture)?
+        let lo = b[0].where(b[0] > -1.0e9, b[1] - 1000.0)
+        let hi = b[1].where(b[1] < 1.0e9, b[0] + 100.0)
+        return Ok((lo + hi) / 2.0)
+    }
     let tn = type_of(picture)
     var px = picture
     if tn.starts_with("tensor") {
@@ -137,6 +207,14 @@ pub fn url_elevation(template: str, encoding: str = "terrarium", max_zoom: i64 =
 /// The AWS open data Terrarium tiles (anonymous HTTPS, zooms 0 to 15).
 pub fn aws_terrarium(cache: str = "") -> ElevationTiles = url_elevation(TERRARIUM_URL, encoding: "terrarium", max_zoom: 15, cache: cache)
 
+/// The AWS open data GeoTIFF tiles (anonymous HTTPS, 512 px, zooms 0 to 14).
+pub fn aws_geotiff(cache: str = "") -> ElevationTiles = url_elevation(GEOTIFF_URL, encoding: "geotiff", max_zoom: 14, cache: cache)
+
+/// The AWS open data normal tiles (anonymous HTTPS, zooms 0 to 15): heights are the middle
+/// of each pixel's band (20 m wide below 3,000 m); `dem.picture(z, x, y)` and `normals` give
+/// the normals.
+pub fn aws_normal(cache: str = "") -> ElevationTiles = url_elevation(NORMAL_URL, encoding: "normal", max_zoom: 15, cache: cache)
+
 /// Tiles from files named by a template (`dem/{z}/{x}/{y}.png`).
 pub fn file_elevation(template: str, encoding: str = "terrarium", max_zoom: i64 = 15) -> ElevationTiles {
     let get = |z: i64, x: i64, y: i64| -> Result<i64[], str> {
@@ -161,6 +239,12 @@ pub fn pmtiles_elevation(pm: PMTiles, encoding: str = "terrarium") -> ElevationT
 }
 
 impl ElevationTiles {
+    /// Tile z/x/y's bytes as stored (a PNG or a GeoTIFF), not decoded or kept.
+    pub fn picture(self, z: i64, x: i64, y: i64) -> Result<i64[], str> {
+        let g = self.get
+        return g(z, x, y)
+    }
+
     /// Tile z/x/y's heights.
     pub fn tile(mut self, z: i64, x: i64, y: i64) -> Result<HeightTile, str> {
         let key = "{z}/{x}/{y}"

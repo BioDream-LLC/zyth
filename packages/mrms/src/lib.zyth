@@ -1,0 +1,204 @@
+//! mrms: NOAA's Multi-Radar Multi-Sensor 3D reflectivity mosaic (STATUS items 202 and 214,
+//! Hyper Radar HR4 and HR16) from the open-data bucket `noaa-mrms-pds` on AWS, anonymously
+//! over HTTPS (no account, no keys).
+//!
+//!     use mrms.{times, mosaic}
+//!     let ts = times("20240521", hour: "20")?                // scans of that hour, UTC
+//!     let m = mosaic(ts[15], cache: "target/mrms", rows: [1250, 1550], cols: [3500, 3800])?
+//!     print(m.heights.len(), m.values.shape)                   // 33 heights, [33, 300, 300]
+//!
+//! The product is `MergedReflectivityQC`: reflectivity (dBZ) at 33 heights above sea level
+//! (0.5 to 3 km every 0.25 km, to 9 km every 0.5 km, to 19 km every km) on a 0.01 degree
+//! latitude/longitude grid of 7000 x 3500 points over the US (rows north to south from
+//! 54.995 N, columns west to east from 129.995 W), one GRIB2 file (gzipped) a height every
+//! 2 minutes, under `CONUS/MergedReflectivityQC_HH.HH/YYYYMMDD/` in the bucket. Values below
+//! -90 (-99: no radar coverage, -999: missing) are NaN here. `rows:`/`cols:` decode only a
+//! band of rows (the grib package reads PNG-packed fields a band at a time) and keep a window.
+
+use zyth.s3
+use zyth.fs
+use zyth.gzip
+use grib.{parse}
+
+pub const BUCKET: str = "noaa-mrms-pds"
+
+/// The 33 heights of the mosaic, km above sea level.
+pub const HEIGHTS: f64[] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0]
+
+fn bucket() -> any = s3.bucket(BUCKET, region: "us-east-1", anonymous: true)
+
+/// The name of a height in the product's keys: 0.5 km is "00.50".
+pub fn level_name(h: f64) -> str {
+    let c = round(h * 100.0) as i64
+    let whole = c / 100
+    let frac = c % 100
+    return "{if whole < 10 { "0" } else { "" }}{whole}.{if frac < 10 { "0" } else { "" }}{frac}"
+}
+
+/// The key of height `h`'s file of the scan at `time` ("YYYYMMDD-HHMMSS", UTC).
+pub fn key(time: str, h: f64) -> str {
+    let l = level_name(h)
+    return "CONUS/MergedReflectivityQC_{l}/{time[0..8]}/MRMS_MergedReflectivityQC_{l}_{time}.grib2.gz"
+}
+
+/// The scans ("YYYYMMDD-HHMMSS") of a day (and an hour, "HH"), oldest first: those whose
+/// file of 5 km is there.
+pub fn times(day: str, hour: str = "") -> Result<str[], str> {
+    var out: str[] = []
+    let pre = "CONUS/MergedReflectivityQC_05.00/{day}/MRMS_MergedReflectivityQC_05.00_{day}-{hour}"
+    for o in bucket().list(prefix: pre)? {
+        let k: str = o.key
+        let name = k.split("/")[3]
+        out.push(name[32..47])
+    }
+    return Ok(out.sorted())
+}
+
+/// Height `h`'s file of the scan at `time`, downloaded into `cache` unless it is there: its
+/// path.
+pub fn fetch_level(time: str, h: f64, cache: str) -> Result<str, str> {
+    let k = key(time, h)
+    let path = "{cache}/{k.split("/")[3]}"
+    if fs.exists(path) { return Ok(path) }
+    let _ = fs.mkdir(cache)
+    bucket().get_file(k, "{path}.part")?
+    fs.rename("{path}.part", path)?
+    return Ok(path)
+}
+
+/// One height of a scan: dBZ f32 [rows, columns] (NaN: missing or no coverage) of the window
+/// whose first row and column are `row0`, `col0` in the whole mosaic.
+pub struct Level {
+    height: f64,
+    values: tensor,
+    row0: i64,
+    col0: i64,
+}
+
+/// A decoded height file (`.grib2.gz` or `.grib2`), rows `rows: [a, b]` and columns `cols:
+/// [a, b]` of the mosaic (all when not given).
+pub fn read_level(path: str, height: f64, rows: i64[] = [], cols: i64[] = []) -> Result<Level, str> {
+    var b = tensor.from_file(path, dtype: u8)
+    if b.shape[0] >= 2 && b[0].item() == 31 && b[1].item() == 139 { b = gzip.decompress(b)? }
+    let ms = parse(b, dtype: f32, rows: rows)?
+    if ms.len() == 0 { return Err("{path}: no GRIB field") }
+    let m = ms[0]
+    var v: tensor = m.values
+    if cols.len() == 2 { v = v[:, cols[0]..cols[1]] }
+    v = v.where(v > -90.0, 0.0 / 0.0).to(f32)
+    return Ok(Level { height: height, values: v, row0: if rows.len() == 2 { rows[0] } else { 0 }, col0: if cols.len() == 2 { cols[0] } else { 0 } })
+}
+
+/// A scan's mosaic (or a window of it): dBZ f32 [heights, rows, columns], NaN where missing.
+pub struct Mosaic {
+    time: str,
+    heights: f64[],
+    values: tensor,
+    /// the window's first row and column in the whole 7000 x 3500 mosaic
+    row0: i64,
+    col0: i64,
+}
+
+impl Mosaic {
+    /// Latitude of row `j` of the window (row centres; rows go south).
+    pub fn lat(self, j: f64) -> f64 = 54.995 - ((self.row0 as f64) + j) * 0.01
+    /// Longitude of column `i`.
+    pub fn lon(self, i: f64) -> f64 = -129.995 + ((self.col0 as f64) + i) * 0.01
+}
+
+/// The scan at `time`: `heights` (all 33 by default) fetched into `cache` and decoded, rows
+/// and columns as `read_level` takes them. The heights are fetched and decoded at the same
+/// time (`parallel for`).
+pub fn mosaic(time: str, cache: str, heights: f64[] = HEIGHTS, rows: i64[] = [], cols: i64[] = []) -> Result<Mosaic, str> {
+    let got = parallel for h in heights {
+        match fetch_level(time, h, cache) {
+            Ok(p) => read_level(p, h, rows: rows, cols: cols),
+            Err(e) => Err(e),
+        }
+    }
+    var vs: tensor[] = []
+    for (i, r) in got.enumerate() {
+        match r {
+            Ok(l) => vs.push(l.values.reshape([1, l.values.shape[0], l.values.shape[1]])),
+            Err(e) => return Err("height {heights[i]} km of {time}: {e}"),
+        }
+    }
+    return Ok(Mosaic { time: time, heights: heights, values: tensor.concat(vs), row0: if rows.len() == 2 { rows[0] } else { 0 }, col0: if cols.len() == 2 { cols[0] } else { 0 } })
+}
+
+/// A storm grid of the window (`storm.grid`'s fields: centre, cells, spacing in metres), for
+/// `on_grid`'s values: the 0.01 degree cells taken as a flat grid around the window's centre
+/// (x east, y north; 1.11 km north-south, 1.11 km times the cosine of the latitude east-west),
+/// heights every `dz` km from `z0` km.
+pub struct Box {
+    lat: f64,
+    lon: f64,
+    nx: i64,
+    ny: i64,
+    nz: i64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    z0: f64,
+}
+
+/// The window on a storm grid: the heights `z0`, `z0 + dz`, ... up to `top` (km; each must be
+/// one of the mosaic's), rows turned to go north: (box, f32 [nz, ny, nx] dBZ, -inf where
+/// missing so no core starts there).
+pub fn on_grid(m: Mosaic, z0: f64 = 1.0, dz: f64 = 1.0, top: f64 = 19.0) -> Result<any[], str> {
+    var ks: i64[] = []
+    var h = z0
+    while h <= top + 1.0e-9 {
+        var k = -1
+        for (i, x) in m.heights.enumerate() { if abs(x - h) < 1.0e-6 { k = i } }
+        if k < 0 { return Err("height {h} km is not one of the mosaic's") }
+        ks.push(k)
+        h += dz
+    }
+    let ny = m.values.shape[1]
+    let nx = m.values.shape[2]
+    let v = m.values.index_select(tensor.from(ks).to(i64))
+    let nz = ks.len()
+    let rows = ((tensor.arange(nz).to(i64) * ny).reshape([nz, 1]) + (tensor.arange(ny).to(i64) * -1 + (ny - 1)).reshape([1, ny])).reshape([nz * ny])
+    let north_up = v.reshape([nz * ny, nx]).index_select(rows).reshape([nz, ny, nx])
+    let lat = m.lat(((ny - 1) as f64) / 2.0)
+    let lon = m.lon(((nx - 1) as f64) / 2.0)
+    let dy = 0.01 * PI / 180.0 * 6371008.8
+    let b = Box { lat: lat, lon: lon, nx: nx, ny: ny, nz: ks.len(), dx: dy * cos(lat * PI / 180.0), dy: dy, dz: dz * 1000.0, z0: z0 * 1000.0 }
+    return Ok([b, north_up.where(north_up == north_up, -1.0 / 0.0).to(f32)])
+}
+
+/// Adds a scan to a bricked field (`gfx.bricks(7000, 3500, 33, ...)` for the whole mosaic,
+/// or the window's size): height `heights[k]` goes to slice `z: k`, rows north to south as
+/// `y`. The heights are fetched into `cache` and decoded `at_once` at a time (a whole height
+/// is 98 MB of f32, so all 33 at once would need 3.2 GB); each replaces the slice's old
+/// values, so after a new scan `b.update()` rebuilds only the bricks that changed. Gives the
+/// seconds taken by fetching and decoding, and by adding.
+pub fn add_scan(b: any, time: str, cache: str, heights: f64[] = HEIGHTS, rows: i64[] = [], cols: i64[] = [], at_once: i64 = 6) -> Result<f64[], str> {
+    var decode = 0.0
+    var adding = 0.0
+    var k = 0
+    while k < heights.len() {
+        let part = heights[k..(k + at_once).min(heights.len())]
+        let t0 = clock()
+        let got = parallel for h in part {
+            match fetch_level(time, h, cache) {
+                Ok(p) => read_level(p, h, rows: rows, cols: cols),
+                Err(e) => Err(e),
+            }
+        }
+        decode += clock() - t0
+        for (i, r) in got.enumerate() {
+            match r {
+                Ok(l) => {
+                    let t1 = clock()
+                    b.add(l.values, z: k + i)
+                    adding += clock() - t1
+                },
+                Err(e) => return Err("height {part[i]} km of {time}: {e}"),
+            }
+        }
+        k += at_once
+    }
+    return Ok([decode, adding])
+}

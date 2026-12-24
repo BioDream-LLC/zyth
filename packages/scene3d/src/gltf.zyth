@@ -66,8 +66,8 @@ pub struct Mesh {
     name: str = "",
     primitives: Primitive[] = [],
     /// the primitives drawn as points (glTF mode 0, plain or a Draco point cloud): positions and
-    /// colours (and whatever else they have), `indices` the points in order; `Model` does not
-    /// draw them (draw them with `scene3d.lines`' points or sprites)
+    /// colours (and whatever else they have), `indices` the points in order; `Model` draws them
+    /// one pixel each (unlit when they have no normals); bigger dots: `scene3d.lines`' points
     points: Primitive[] = [],
     /// the default weight of each morph target
     weights: f64[] = [],

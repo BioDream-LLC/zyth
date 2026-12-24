@@ -8,9 +8,12 @@
 // of the chunks bucket.
 
 use zyth.fs
+use zyth.bzip2
+use zyth.gzip
 use zyth.process
 use nexrad.{read, parse, realtime, records, chunk_kind, chunk_number, Volume, Sweep}
 use nexrad.live.{fetch_volume, fetch_chunks, newest_chunk_volume}
+use nexrad.adaptation.{describe}
 
 pub fn close(a: f64, b: f64, tol: f64) -> bool = abs(a - b) <= tol * max(abs(b), 1.0)
 
@@ -261,4 +264,105 @@ fn clutter_maps_match_metpy() {
     var rt = realtime()
     rt.push(tensor.from_file("tests/data/katx_chunk_001_S", dtype: u8)).unwrap()
     assert(rt.volume().clutter_map != None)
+}
+
+@test
+fn adaptation_data_matches_metpy() {
+    // message 18 (MetPy's table, nexrad.adaptation) against MetPy's `rda` field by field
+    let all = json.parse(fs.read("tests/adaptation_reference.json").unwrap()).unwrap()
+    for name in ["katx_chunk_001_S", "katx_part.ar2v", "klgx_part.ar2v", "ktlx_2025.ar2v", "ktlx_1999.gz"] {
+        let r = all[name]
+        let v = read("tests/data/{name}").unwrap()
+        if r == None {
+            assert(v.adaptation == None, "{name}: MetPy reads no message 18 in this layout")
+            continue
+        }
+        let a = v.adaptation.unwrap()
+        let want = r["values"]
+        assert(a.values.len() == want.len() && a.texts.len() == r["texts"].len() && a.vcps.len() == r["vcps"].len(), "{name}: {a.values.len()} values, {a.texts.len()} texts, {a.vcps.len()} VCPs")
+        for (k, x) in want.items() {
+            let got = a.get(k).unwrap()
+            let w = num(x)
+            assert(got == w || (got != got && w != w), "{name}: {k} = {got}, MetPy {w}")
+        }
+        for (k, x) in r["texts"].items() {
+            assert(a.text(k) == Some(x as str), "{name}: {k} = {a.text(k)}, MetPy {x}")
+        }
+        for (k, x) in r["vcps"].items() {
+            let c = a.vcps[k]
+            assert(c.number == x["number"] && c.cuts.len() == x["cuts"], "{name}: {k}")
+        }
+    }
+    assert(describe("K1") == Some("AZIMUTH POSITION GAIN FACTOR (K1)") && describe("nothing") == None)
+    // a real-time start chunk carries it too
+    var rt = realtime()
+    rt.push(tensor.from_file("tests/data/katx_chunk_001_S", dtype: u8)).unwrap()
+    assert(rt.volume().adaptation.unwrap().text("SITE_NAME") == Some("KATX"))
+}
+
+/// A big-endian 4-byte size (negative: the last record).
+fn size_bytes(n: i64) -> tensor {
+    let u = if n < 0 { n + 4294967296 } else { n }
+    return tensor.from([u / 16777216, (u / 65536) % 256, (u / 256) % 256, u % 256]).to(u8)
+}
+
+@test
+fn compressed_radials_read_as_uncompressed_ones() {
+    // Compressed message 31 (ICD 2620002 Table XVII-A: indicator 1 bzip2, 2 zlib) has not been
+    // seen in a real file: katx_part.ar2v with every radial's blocks after its data header
+    // compressed, bzip2 and zlib in turn, the message size and indicator set, must read the same
+    let src = tensor.from_file("tests/data/katx_part.ar2v", dtype: u8)
+    let recs = records(src, 24).unwrap()
+    var out: tensor[] = [src[0..24]]
+    var k = 0
+    for (ri, r) in recs.enumerate() {
+        var pieces: tensor[] = []
+        var at = 0
+        let n = r.shape[0]
+        while at + 28 <= n {
+            let h = r[at + 12..at + 28].tolist()
+            let hw = h[0] * 256 + h[1]
+            let ty = h[3]
+            var size = 2432
+            if hw == 65535 { size = (h[12] * 256 + h[13]) * 65536 + h[14] * 256 + h[15] + 12 } else if hw != 0 && (ty == 29 || ty == 31) { size = 12 + 2 * hw }
+            var m = r[at..min(at + size, n)]
+            if hw != 0 && ty == 31 {
+                let hl = 28 + 32 + 4 * (m[58].item() * 256 + m[59].item())
+                let rest = m[hl..m.shape[0]]
+                let how = if k % 2 == 0 { 1 } else { 2 }
+                var body = if how == 1 { bzip2.compress(rest) } else { gzip.compress(rest, format: "zlib") }
+                if (hl + body.shape[0]) % 2 == 1 { body = tensor.concat([body, tensor.zeros(1).to(u8)]) }
+                var head = m[0..hl].tolist()
+                head[44] = how
+                let hw2 = (hl + body.shape[0] - 12) / 2
+                head[12] = hw2 / 256
+                head[13] = hw2 % 256
+                m = tensor.concat([tensor.from(head).to(u8), body])
+                k += 1
+            }
+            pieces.push(m)
+            at += size
+        }
+        let c = bzip2.compress(tensor.concat(pieces))
+        out.push(size_bytes(if ri == recs.len() - 1 { -c.shape[0] } else { c.shape[0] }))
+        out.push(c)
+    }
+    let packed = tensor.concat(out)
+    let a = parse(src).unwrap()
+    let b = parse(packed).unwrap()
+    assert(k == 360 && b.messages["31"] == 360 && b.sweeps.len() == a.sweeps.len(), "{k} radials compressed, {b.messages}, {b.sweeps.len()} sweeps")
+    for (i, s) in a.sweeps.enumerate() {
+        let t = b.sweeps[i]
+        assert(t.radials == s.radials && (t.azimuths - s.azimuths).abs().max().item() == 0.0 && (t.times - s.times).abs().max().item() == 0, "sweep {i}")
+        for name in ["REF", "VEL", "SW", "ZDR", "PHI", "RHO", "CFP"] {
+            match s.moment(name) {
+                Ok(x) => {
+                    let y = t.moment(name).unwrap()
+                    assert(y.gates == x.gates && y.first == x.first && y.scale == x.scale && (y.codes.to(i64) - x.codes.to(i64)).abs().sum().item() == 0, "sweep {i} {name}: gates {y.gates} {x.gates} first {y.first} {x.first} scale {y.scale} {x.scale} diff {(y.codes.to(i64) - x.codes.to(i64)).abs().sum().item()} shapes {y.codes.shape} {x.codes.shape}")
+                }
+                Err(_e) => assert(t.moment(name).is_err(), "sweep {i}: {name} only in the compressed volume"),
+            }
+        }
+    }
+    assert(a.lat == b.lat && a.lon == b.lon && a.vcp_number == b.vcp_number)
 }

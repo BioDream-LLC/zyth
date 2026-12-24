@@ -1,0 +1,53 @@
+// Real MRMS scans bricked (STATUS item 202), run by crates/zyth-cli/tests/hr_rest.rs only with
+// ZYTH_TEST_NOAA=1: two whole scans (all 33 heights) of 2024-05-21 two minutes apart, a
+// window of 300 x 300 cells over south-west Iowa (the Greenfield supercell), fetched
+// anonymously from the noaa-mrms-pds bucket into MRMS_CACHE, bricked; the second scan added
+// over the first and `update()`d must hold exactly what a field built from it alone holds.
+use zyth.gfx
+use zyth.process
+use mrms.{add_scan}
+
+let cache = process.env("MRMS_CACHE") ?? "target/mrms"
+let rows = [1220, 1520]
+let cols = [3400, 3700]
+fn field() -> any = gfx.bricks(300, 300, 33, brick: 8, format: "r8", empty: 5.0, levels: 3)
+
+fn differ(a: any, b: any) -> i64 {
+    var bad = 0
+    for (li, la) in a["levels"].enumerate() {
+        let lb = b["levels"][li]
+        let ia = la["index"].read()
+        let ib = lb["index"].read()
+        let xa = la["atlas"].read().to(f32)
+        let xb = lb["atlas"].read().to(f32)
+        let n = la["bricks"]
+        let A = a["brick"] + 2
+        let cut = |t: tensor, slots: i64[], sl: i64| -> tensor {
+            let k = sl - 1
+            t.narrow(0, (k / (slots[0] * slots[1])) * A, A).narrow(1, ((k / slots[0]) % slots[1]) * A, A).narrow(2, (k % slots[0]) * A, A)
+        }
+        for z in 0..n[2] { for y in 0..n[1] { for x in 0..n[0] {
+            let sa = ia[z][y][x][0].item() as i64
+            let sb = ib[z][y][x][0].item() as i64
+            if (sa > 0) != (sb > 0) { bad += 1; continue }
+            if sa == 0 { continue }
+            if ia[z][y][x][1].item() != ib[z][y][x][1].item() { bad += 1; continue }
+            if (cut(xa, la["slots"], sa) - cut(xb, lb["slots"], sb)).abs().sum().item() != 0.0 { bad += 1 }
+        } } }
+    }
+    return bad
+}
+
+var b = field()
+let _ = add_scan(b, "20240521-202039", cache, rows: rows, cols: cols).unwrap()
+let f1 = b.finish(spare: 0.25)
+let _ = add_scan(b, "20240521-202241", cache, rows: rows, cols: cols).unwrap()
+let changed = b.changed()
+let u = b.update()
+var c = field()
+let _ = add_scan(c, "20240521-202241", cache, rows: rows, cols: cols).unwrap()
+let f2 = c.finish()
+let total = u["levels"][0]["bricks"][0] * u["levels"][0]["bricks"][1] * u["levels"][0]["bricks"][2]
+print("~ scan 1 kept {f1["levels"].map(|l| l["count"])}; scan 2 changed {changed} bricks, rebuilt {u["rebuilt"]} in {u["seconds"]:.3f} s (whole build {f2["seconds"]:.3f} s), levels given again {u["whole"]}")
+print("storm bricks kept: {f1["levels"][0]["count"] > 500}, some changed: {changed > 0 && changed <= total}")
+print("update equals a fresh build: {differ(u, f2)} bricks differ, kept {u["levels"].map(|l| l["count"]) == f2["levels"].map(|l| l["count"])}")

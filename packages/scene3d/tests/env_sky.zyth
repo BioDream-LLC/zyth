@@ -1,0 +1,61 @@
+// Environment.from_sky from the sky's lookup tables (item 138's rest): the 512 x 256
+// equirectangular sky it filters (`Environment.sky_picture`) drawn from a transmittance and a
+// sky-view table, against every texel marched as before (`tables: false`) and against a fine
+// march (160 steps along each view, 256 towards the sun at each, where the march takes 40 and
+// 8), for the sun high, at sunset, in twilight, seen from 10 km up and from space (400 km up,
+// where the tables do not hold and each texel is marched with the sun's transmittance from the
+// transmittance table, as scene3d.sky does from space). As in sky_tables.zyth:
+// the largest and mean difference relative to each texel of the fine march (texels darker than
+// a thousandth of the picture's brightest compared against that thousandth).
+use zyth.gfx
+use zyth.time
+use scene3d.sky.{ATMOSPHERE_WGSL}
+use scene3d.pbr.{Environment}
+
+let fine_code = ATMOSPHERE_WGSL.replace("let n = 8;", "let n = 256;").replace("let n = 40;", "let n = 160;")
+fn lum(px: any) -> any = px[0..256, 0..512, 0] * 0.2126 + px[0..256, 0..512, 1] * 0.7152 + px[0..256, 0..512, 2] * 0.0722
+fn compare(a: any, b: any) -> (f64, f64) {
+    let floor = (lum(b).max().item() as f64) * 0.001
+    var worst = 0.0
+    var sum = 0.0
+    for c in 0..3 {
+        let d = (a[0..256, 0..512, c] - b[0..256, 0..512, c]).abs() / (b[0..256, 0..512, c].abs() + floor)
+        worst = max(worst, d.max().item() as f64)
+        sum += d.sum().item() as f64
+    }
+    return (worst * 100.0, sum / ((3 * 256 * 512) as f64) * 100.0)
+}
+fn sun_at(el: f64) -> f64[] {
+    let e = el * 0.017453292519943295
+    return [cos(e) * 0.8, sin(e), cos(e) * 0.6]
+}
+var worst_tables = 0.0
+var worst_mean = 0.0
+var march_worse = true
+for (name, el, h) in [("the sun 50 degrees up", 50.0, 0.01), ("sunset, 2 degrees up", 2.0, 0.01), ("twilight, 4 degrees down", -4.0, 0.01), ("10 km up, 20 degrees", 20.0, 10.0), ("400 km up, from space", 30.0, 400.0)] {
+    let sun = sun_at(el)
+    let tab = Environment.sky_picture(sun, height_km: h).read()
+    let mar = Environment.sky_picture(sun, height_km: h, tables: false).read()
+    let fine = Environment.sky_picture(sun, height_km: h, tables: false, atmosphere: fine_code).read()
+    let (tw, tm) = compare(tab, fine)
+    let (mw, mm) = compare(mar, fine)
+    print("~{name}: tables against the fine march largest {round(tw, 2)}%, mean {round(tm, 3)}%; the march {round(mw, 2)}%, {round(mm, 3)}%")
+    worst_tables = max(worst_tables, tw)
+    worst_mean = max(worst_mean, tm)
+    if mm < tm { march_worse = false }
+}
+print("from_sky's picture from the tables against a fine march, 5 skies: largest difference under 8% ({worst_tables < 8.0}), mean under 0.5% ({worst_mean < 0.5}); the march before was further off on average in each ({march_worse})")
+
+// (once each; the table path includes making its two tables)
+let sun = sun_at(30.0)
+let _ = Environment.from_sky(sun)
+let _ = Environment.from_sky(sun, tables: false)
+var t0 = time.now()
+let e1 = Environment.from_sky(sun)
+let _ = e1.irradiance.read()
+let t_tables = (time.now() - t0) * 1000.0
+t0 = time.now()
+let e2 = Environment.from_sky(sun, tables: false)
+let _ = e2.irradiance.read()
+let t_march = (time.now() - t0) * 1000.0
+print("~an environment from the sky: {round(t_tables, 1)} ms from the tables, {round(t_march, 1)} ms marched")

@@ -1,0 +1,155 @@
+//! GOES-R ABI files (GOES-16, -18, -19) from NOAA's open-data buckets `noaa-goes16`,
+//! `noaa-goes18`, `noaa-goes19`, anonymously over HTTPS (no account, no keys), read into
+//! tensors with their fixed-grid geometry (STATUS item 211, Hyper Radar HR13).
+//!
+//!     use hdf5.goes.{keys, fetch, read, lat_lon}
+//!     let ks = keys(18, "ABI-L2-CMIPC", "2026-12-22", 18, band: 13)?   // the CONUS scans of that hour
+//!     let img = read(fetch(18, ks[0], "target/goes")?)?                 // CMI (L2) or Rad (L1b)
+//!     print(img.name, img.units, img.values.shape)                     // CMI K [1500, 2500]
+//!     let ll = lat_lon(img)                                            // [lat, lon] f64 tensors, NaN off the Earth
+//!
+//! Products are named as in the buckets: `ABI-L1b-RadF`/`RadC`/`RadM` (radiances), `ABI-L2-CMIPF`/
+//! `CMIPC`/`CMIPM` (cloud and moisture imagery: reflectance factor for bands 1 to 6,
+//! brightness temperature in K for 7 to 16), and the other L2 products; keys are
+//! `PRODUCT/YYYY/DDD/HH/OR_PRODUCT-M6C13_G18_sYYYYDDDHHMMSSs_e..._c....nc`.
+use zyth.s3
+use zyth.fs
+use hdf5.{open, File}
+use hdf5.netcdf.{variable}
+
+fn bucket(sat: i64) -> any = s3.bucket("noaa-goes{sat}", region: "us-east-1", anonymous: true)
+
+fn day_of_year(date: str) -> Result<str[], str> {
+    // "YYYY-MM-DD" -> ["YYYY", "DDD"]
+    let p = date.split("-")
+    if p.len() != 3 { return Err("goes: a date is YYYY-MM-DD, found {date}") }
+    let y = p[0].parse_int()?
+    let m = p[1].parse_int()?
+    let d = p[2].parse_int()?
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+    let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    var n = d
+    for i in 0..m - 1 { n += days[i] }
+    let s = "{n}"
+    return Ok([p[0], if n < 10 { "00{s}" } else if n < 100 { "0{s}" } else { s }])
+}
+
+/// The keys of `product` for an hour (0-23, UTC) of a day ("YYYY-MM-DD"), band `band` (0:
+/// every file), oldest first.
+pub fn keys(sat: i64, product: str, date: str, hour: i64, band: i64 = 0) -> Result<str[], str> {
+    let yd = day_of_year(date)?
+    let pre = "{product}/{yd[0]}/{yd[1]}/{if hour < 10 { "0" } else { "" }}{hour}/"
+    var out: str[] = []
+    let tag = if band > 0 { "C{if band < 10 { "0" } else { "" }}{band}_G{sat}_" } else { "_G{sat}_" }
+    for o in bucket(sat).list(prefix: pre)? {
+        let k: str = o.key
+        if k.contains(tag) { out.push(k) }
+    }
+    return Ok(out.sorted())
+}
+
+/// A file of the bucket downloaded into `cache` unless it is there: its path.
+pub fn fetch(sat: i64, key: str, cache: str) -> Result<str, str> {
+    let name = key.split("/").last().unwrap()
+    let path = "{cache}/{name}"
+    if fs.exists(path) { return Ok(path) }
+    let _ = fs.mkdir(cache)
+    bucket(sat).get_file(key, "{path}.part")?
+    fs.rename("{path}.part", path)?
+    return Ok(path)
+}
+
+/// An ABI image: its values unpacked (netCDF conventions) and the fixed grid's geometry.
+pub struct Image {
+    /// "CMI" or "Rad" (or the variable asked for)
+    name: str,
+    units: str,
+    /// f32 [rows, columns], NaN where missing
+    values: any,
+    /// scan angles of the columns (east-west) and rows (north-south), radians, f64
+    x: any,
+    y: any,
+    /// the projection: longitude of the sub-satellite point (degrees), the satellite's
+    /// distance from the Earth's centre, the Earth's equatorial and polar radii (metres)
+    lon0: f64,
+    h: f64,
+    req: f64,
+    rpol: f64,
+    band: i64,
+    start: str,
+    end: str,
+    platform: str,
+}
+
+/// Reads an ABI file (a path or an open `File`): `CMI` from L2 imagery, `Rad` from L1b, or
+/// the variable `name`.
+pub fn read(src: any, name: str = "") -> Result<Image, str> {
+    let f: File = if type_of(src) == "str" { open(src)? } else { src }
+    let names = f.names()?
+    let v = if name != "" { name } else if names.contains("CMI") { "CMI" } else if names.contains("Rad") { "Rad" } else { return Err("goes: no CMI or Rad in the file (name the variable)") }
+    let vals = variable(f, v)?
+    let d = f.dataset(v)?
+    let x = variable(f, "x")?.to(f64)
+    let y = variable(f, "y")?.to(f64)
+    let p = f.dataset("goes_imager_projection")?.attrs
+    let one = |k: str| -> f64 {
+        let a: any = p[k]
+        if type_of(a).starts_with("list") { return a[0] as f64 }
+        return a as f64
+    }
+    let ga = f.attrs()?
+    var band = 0
+    if names.contains("band_id") { band = f.read("band_id")?.reshape(-1)[0].item() as i64 }
+    return Ok(Image {
+        name: v,
+        units: (d.attrs.get("units") ?? "") as str,
+        values: vals,
+        x: x,
+        y: y,
+        lon0: one("longitude_of_projection_origin"),
+        h: one("perspective_point_height") + one("semi_major_axis"),
+        req: one("semi_major_axis"),
+        rpol: one("semi_minor_axis"),
+        band: band,
+        start: (ga.get("time_coverage_start") ?? "") as str,
+        end: (ga.get("time_coverage_end") ?? "") as str,
+        platform: (ga.get("platform_ID") ?? "") as str,
+    })
+}
+
+/// Latitude and longitude (degrees, f64 [rows, columns], longitudes -180 to 180; NaN where the line of sight misses
+/// the Earth) of every pixel, by the GOES-R Product User Guide's fixed-grid formulas
+/// (volume 3, section 5.1.2.8.1); every `step`-th row and column.
+pub fn lat_lon(img: Image, step: i64 = 1) -> any[] {
+    let xs = img.x.narrow(0, 0, img.x.shape[0])
+    var x = xs
+    var y = img.y
+    if step > 1 {
+        x = x.index_select(tensor.arange(0, x.shape[0], step).to(i64))
+        y = y.index_select(tensor.arange(0, y.shape[0], step).to(i64))
+    }
+    let nx = x.shape[0]
+    let ny = y.shape[0]
+    let X = x.reshape([1, nx]) + y.reshape([ny, 1]) * 0.0
+    let Y = y.reshape([ny, 1]) + x.reshape([1, nx]) * 0.0
+    let H = img.h
+    let r2 = img.req * img.req / (img.rpol * img.rpol)
+    let sx_ = X.sin()
+    let cx = X.cos()
+    let sy_ = Y.sin()
+    let cy = Y.cos()
+    let a = sx_ * sx_ + cx * cx * (cy * cy + sy_ * sy_ * r2)
+    let b = cx * cy * (-2.0 * H)
+    let c = H * H - img.req * img.req
+    let disc = b * b - a * (4.0 * c)
+    let rs = (b * -1.0 - disc.where(disc >= 0.0, 0.0).sqrt()) / (a * 2.0)
+    let sx = rs * cx * cy
+    let sy = rs * sx_ * -1.0
+    let sz = rs * cx * sy_
+    let lat = ((sz * r2) / ((sx * -1.0 + H) * (sx * -1.0 + H) + sy * sy).sqrt()).atan() * (180.0 / PI)
+    let lon0 = (sy / (sx * -1.0 + H)).atan() * (-180.0 / PI) + img.lon0
+    // (into -180 to 180)
+    let lon = lon0 - ((lon0 + 180.0) / 360.0).floor() * 360.0
+    let nan = 0.0 / 0.0
+    return [lat.where(disc >= 0.0, nan), lon.where(disc >= 0.0, nan)]
+}

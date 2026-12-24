@@ -444,9 +444,53 @@ impl GlobeWind {
                 }
             }
             if x1 < 0.0 || y1 < 0.0 || x0 > fw || y0 > fh { continue }
-            spans.push([b[0], b[2]])
-            south = min(south, if t.y == last { -90.0 } else { b[1] })
-            north = max(north, if t.y == 0 { 90.0 } else { b[3] })
+            // a tile wholly in the frame counts whole; one across the frame's edge (or the
+            // horizon) only by the squares of a 4 x 4 grid over it that meet the frame
+            let whole = pts.iter().all(|q: f64[]| q.len() > 0 && q[0] >= 0.0 && q[0] <= fw && q[1] >= 0.0 && q[1] <= fh)
+            if whole {
+                spans.push([b[0], b[2]])
+                south = min(south, if t.y == last { -90.0 } else { b[1] })
+                north = max(north, if t.y == 0 { 90.0 } else { b[3] })
+            } else {
+                let m = 4
+                var sq: f64[][] = []
+                for j in 0..(m + 1) {
+                    for i in 0..(m + 1) {
+                        let lat = b[1] + (b[3] - b[1]) * (j as f64) / (m as f64)
+                        let lon = b[0] + (b[2] - b[0]) * (i as f64) / (m as f64)
+                        let g = globe.place(lat, lon, 0.0)
+                        let up = globe.up_at(lat, lon)
+                        let facing = (cam.eye[0] - g[0]) * up[0] + (cam.eye[1] - g[1]) * up[1] + (cam.eye[2] - g[2]) * up[2] > 0.0
+                        let q = screen_point(globe, cam, g, width, height)
+                        sq.push(if facing && q[2] >= 0.0 && q[2] <= 1.0 { q } else { [] })
+                    }
+                }
+                for j in 0..m {
+                    for i in 0..m {
+                        var sx0 = 1.0e30
+                        var sy0 = 1.0e30
+                        var sx1 = -1.0e30
+                        var sy1 = -1.0e30
+                        for (di, dj) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                            let q = sq[(j + dj) * (m + 1) + i + di]
+                            if q.len() > 0 {
+                                sx0 = min(sx0, q[0])
+                                sy0 = min(sy0, q[1])
+                                sx1 = max(sx1, q[0])
+                                sy1 = max(sy1, q[1])
+                            }
+                        }
+                        if sx1 < 0.0 || sy1 < 0.0 || sx0 > fw || sy0 > fh { continue }
+                        let w0 = b[0] + (b[2] - b[0]) * (i as f64) / (m as f64)
+                        let w1 = b[0] + (b[2] - b[0]) * ((i + 1) as f64) / (m as f64)
+                        let s0 = b[1] + (b[3] - b[1]) * (j as f64) / (m as f64)
+                        let s1 = b[1] + (b[3] - b[1]) * ((j + 1) as f64) / (m as f64)
+                        spans.push([w0, w1])
+                        south = min(south, if t.y == last && j == 0 { -90.0 } else { s0 })
+                        north = max(north, if t.y == 0 && j == m - 1 { 90.0 } else { s1 })
+                    }
+                }
+            }
             // pixels along each grid line east-west and north-south (lines with a point out of
             // view left out)
             for r in 0..(n + 1) {

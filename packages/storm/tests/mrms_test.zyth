@@ -1,0 +1,50 @@
+// Storm tracks on real MRMS mosaics (STATUS item 214), with ZYTH_TEST_NOAA=1: NOAA's 3D
+// MergedReflectivityQC of 2024-05-21 over south-west Iowa, 20:20 to 20:30 UTC (six scans two
+// minutes apart, the Greenfield tornado's supercell and the storms around it), fetched
+// anonymously from the noaa-mrms-pds bucket by the mrms package (19 heights, 1 to 19 km, a
+// window of 300 x 300 cells of 0.01 degree), cores above 45 dBZ split by watershed from the
+// parts above 52 dBZ, and tracked with the optimal assignment. The files are kept in
+// .zyth/mrms (ZYTH_MRMS_CACHE names another folder) and removed afterwards.
+use zyth.process
+use zyth.fs
+use mrms.{times, mosaic, on_grid}
+use storm.{grid_of, cores, tracker}
+
+fn seconds(t: str) -> f64 = (t[9..11].parse_int().unwrap() * 3600 + t[11..13].parse_int().unwrap() * 60 + t[13..15].parse_int().unwrap()) as f64
+
+@test
+fn storms_are_tracked_on_mrms_mosaics() {
+    if process.env("ZYTH_TEST_NOAA") != Some("1") { return }
+    let own = process.env("ZYTH_MRMS_CACHE") == None
+    let cache = process.env("ZYTH_MRMS_CACHE") ?? ".zyth/mrms-{process.pid()}"
+    let heights = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0]
+    let ts = times("20240521", hour: "20").unwrap()
+    assert(ts.len() >= 28 && ts[10] == "20240521-202039", "scans of the hour: {ts.len()}, the 11th {ts[10]}")
+    var tr: ?any = None
+    var split_more = 0
+    for t in ts[10..16] {
+        let m = mosaic(t, cache: cache, heights: heights, rows: [1220, 1520], cols: [3400, 3700]).unwrap()
+        let gb = on_grid(m).unwrap()
+        let g = grid_of(gb[0])
+        if tr == None { tr = Some(tracker(g)) }
+        var k = tr.unwrap()
+        let whole = cores(gb[1], g, threshold: 45.0, min_cells: 30)
+        let c = cores(gb[1], g, threshold: 45.0, min_cells: 30, split: Some(52.0), min_seed: 10)
+        if c.cores.len() > whole.cores.len() { split_more += 1 }
+        k.update(c, seconds(t))
+        tr = Some(k)
+    }
+    let k = tr.unwrap()
+    assert(split_more == 6, "the watershed split touching cores in {split_more} of 6 scans")
+    // the supercell: the strongest and tallest core, near Greenfield (41.30 N, 94.46 W)
+    let sc = k.tracks.max_by(|t| t.cells)
+    assert(sc.scans == 6 && sc.max >= 60.0 && sc.top >= 12000.0 && abs(sc.lat - 41.25) < 0.25 && abs(sc.lon + 94.55) < 0.3, "the supercell: {sc.scans} scans, {sc.max} dBZ, top {sc.top}, at {sc.lat} {sc.lon}")
+    assert(sc.speed > 5.0 && sc.speed < 35.0 && sc.heading > 20.0 && sc.heading < 110.0, "the supercell moves {sc.speed} m/s toward {sc.heading}")
+    // the storms around it move north-east at 15 to 35 m/s, none faster than storms move
+    let long = k.tracks.filter(|t| t.scans == 6)
+    assert(long.len() >= 6 && long.all(|t| t.speed < 40.0), "{long.len()} tracks through all six scans: {long.map(|t| t.speed)}")
+    let ne = long.filter(|t| t.heading > 15.0 && t.heading < 75.0 && t.speed > 12.0)
+    assert(ne.len() >= 3, "tracks moving north-east: {ne.len()} of {long.len()}")
+    for t in long.sorted_by(|a, b| b.cells - a.cells) { print("~ track {t.id}: {t.speed:.1f} m/s toward {t.heading:.0f}, {t.max} dBZ, top {t.top}, {t.cells} cells at {t.lat:.2f} {t.lon:.2f}") }
+    if own { let _ = fs.remove(cache, all: true) }
+}

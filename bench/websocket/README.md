@@ -263,3 +263,23 @@ programs; the fuzzingserver run with `-p 127.0.0.1:9002:9002` instead of `--netw
 port 8080 is taken here): the server 517 cases and the client 517 cases, each 512 OK, 3
 informational, 2 non-strict. The Windows build's loop server (2026-12-21, run from WSL against
 the Windows side) gives the same: 512 OK, 3 informational, 2 non-strict.
+
+## Context takeover with small windows (STATUS item 158, 2026-12-23)
+
+tests/app/sockets/py_window.py (Python's zlib, one decompressor per connection, so a
+back-reference past the window fails) against tests/app/sockets/window.zyth (`compress:
+"context"` echo): 300 messages of about 1.1 kB, much like each other, one connection per row,
+the server's compressed answers counted on the wire. Before this, a window under 15 bits got no
+context takeover from Zyth, and messages longer than the window went uncompressed.
+
+| server window | context takeover | bytes for 300 answers | time for 300 round trips |
+|---:|---|---:|---:|
+| 9 bits | yes (zlib-rs) | 26,575 | 0.035 s |
+| 10 bits | yes (zlib-rs) | 12,568 | 0.035 s |
+| 12 bits | yes (zlib-rs) | 8,490 | 0.033 s |
+| 15 bits | yes (miniz) | 9,768 | 0.038 s |
+| 10 bits | no | 333,100 (messages longer than the window go plain) | 0.036 s |
+| 15 bits | no | 15,767 | 0.042 s |
+
+The echo and fan-out benchmarks above use no compression, and the live fan-out sends one frame
+to every subscriber (no context), so they were not rerun for this.

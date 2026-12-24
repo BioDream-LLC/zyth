@@ -36,8 +36,8 @@ for (w, h) in [(1280, 720), (1920, 1080)] {
     for on in [false, true] {
         local.tables = on
         sky.tables = on
-        let lk = local
-        let sk = sky
+        var lk = local
+        var sk = sky
         for k in 0..2 {
             for _ in 0..3 {
                 if k == 0 { s.frame { f -> lk.draw(f, vp, [0.0, 20.0, 0.0], [0.3, 0.2, -1.0]) } } else { s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> sk.draw(f, svp, far, [0.3, 1.0, 0.2])
@@ -54,6 +54,43 @@ for (w, h) in [(1280, 720), (1920, 1080)] {
             s.read()
             let ms = round(max((time.now() - t) * 1000.0 / (frames as f64) - read_ms / (frames as f64), 0.0), 2)
             print("{w} x {h}, {if k == 0 { "from the ground" } else { "from space (sky, globe and haze)" }}, {if on { "tables" } else { "marched per pixel" }}: {ms} ms a frame")
+        }
+    }
+}
+
+// aerial perspective (`sky.aerial`) over a depth surface that has something in every pixel (a
+// wall 5 km away), from the ground: the camera volume (32 slices of 32 x 32 froxels, drawn every
+// frame) and every pixel marched to its distance (40 steps); the figure is the aerial pass alone
+// (the same frames without it taken off)
+use scene3d.pbr.{Renderer, Camera, Material, geometry_of}
+use scene3d.{cube, translate}
+for (w, h) in [(1280, 720), (1920, 1080)] {
+    let s = gfx.surface(width: w, height: h, format: "rgba16f")
+    var r = Renderer.new(s, cascades: 0)
+    r.add(geometry_of(cube()), Material { base_color: [0.3, 0.3, 0.3, 1.0], unlit: true }, model: mul(translate(0.0, 0.0, -5000.0), [40000.0, 0.0, 0.0, 0.0, 0.0, 40000.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
+    let cam = Camera { eye: [0.0, 20.0, 0.0], target: [0.0, 20.0, -1.0], fov: 0.9, aspect: (w as f64) / (h as f64), near: 1.0, far: 100000.0 }
+    r.prepare(cam)
+    let d = r.depth()
+    let vp = cam.view_proj()
+    var t = time.now()
+    s.read()
+    let read_ms = (time.now() - t) * 1000.0
+    var base = 0.0
+    for mode in [0, 1, 2] {
+        var k = Sky.local(s)
+        k.aerial_volume = mode != 2
+        var kk = k
+        var rr = r
+        for _ in 0..3 { s.frame { f -> rr.draw(f)
+            if mode > 0 { kk.aerial(f, vp, cam.eye, [0.3, 0.2, -1.0], d) } } }
+        s.read()
+        t = time.now()
+        for _ in 0..frames { s.frame { f -> rr.draw(f)
+            if mode > 0 { kk.aerial(f, vp, cam.eye, [0.3, 0.2, -1.0], d) } } }
+        s.read()
+        let ms = max((time.now() - t) * 1000.0 / (frames as f64) - read_ms / (frames as f64), 0.0)
+        if mode == 0 { base = ms } else {
+            print("{w} x {h}, aerial perspective over every pixel, {if mode == 1 { "camera volume" } else { "marched per pixel" }}: {round(max(ms - base, 0.0), 2)} ms a frame")
         }
     }
 }

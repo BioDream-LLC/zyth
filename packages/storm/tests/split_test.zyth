@@ -1,0 +1,72 @@
+// t.watershed and t.linear_sum_assignment (the stdlib's, STATUS item 214) against
+// scikit-image 0.26 and SciPy 1.18 (tests/make_split_reference.py wrote
+// tests/split_reference.json): the watershed of the made-up fields of tests/data from the
+// components at or above 50 through the cells at or above 40 (faces and full connectivity),
+// and the cheapest assignments of seeded random cost matrices.
+use zyth.fs
+
+fn reference() -> any = json.parse(fs.read("tests/split_reference.json").unwrap()).unwrap()
+
+fn load(name: str, shape: i64[]) -> tensor = tensor.from_file("tests/data/{name}.u8", dtype: u8, shape: shape).to(f64)
+
+fn checksums(lab: tensor) -> i64[] {
+    let n = lab.numel()
+    let idx = tensor.arange(n).to(i64) % 9973
+    let flat = lab.reshape([n])
+    return [flat.sum().item() as i64, (flat * idx).sum().item() as i64]
+}
+
+fn per_label(lab: tensor, n: i64) -> i64[] {
+    var out: i64[] = []
+    for l in 1..(n + 1) { out.push((lab == l).to(i64).sum().item() as i64) }
+    return out
+}
+
+@test
+fn watershed_matches_scikit_image() {
+    let r = reference()["watershed"]
+    for (name, shape) in [("cube", [24, 40, 48]), ("flat", [8, 64, 96]), ("rough", [16, 32, 32]), ("plane", [120, 160])] {
+        let v = load(name, shape)
+        let rank = shape.len()
+        let ramp = v + tensor.arange(v.numel()).to(f64).reshape(shape) * 1.0e-7
+        for (conn, c) in [("faces", if rank == 3 { 6 } else { 4 }), ("full", if rank == 3 { 26 } else { 8 })] {
+            let want = r[name][conn]
+            let markers = v.label(threshold: 50.0, connectivity: c)
+            let n = markers.max().item() as i64
+            assert(n == want["markers"], "{name} {conn}: {n} markers")
+            // values without ties: the same labels everywhere
+            let lab2 = (ramp * -1.0).watershed(markers, mask: v >= 40.0, connectivity: c)
+            assert(checksums(lab2) == want["ramp_check"].map(|x| x as i64) && per_label(lab2, n) == want["ramp_per_label"].map(|x| x as i64), "{name} {conn}: smooth values {checksums(lab2)} vs {want["ramp_check"]}")
+            // whole numbers (many ties): the same cells flooded, and per label nearly the same
+            let lab = (v * -1.0).watershed(markers, mask: v >= 40.0, connectivity: c)
+            assert((lab > 0).to(i64).sum().item() == want["cells"], "{name} {conn}: {(lab > 0).to(i64).sum().item()} cells flooded")
+            let got = per_label(lab, n)
+            let w: i64[] = want["per_label"].map(|x| x as i64)
+            var off = 0
+            for i in 0..n { off += abs(got[i] - w[i]) }
+            print("~ {name} {conn}: {n} markers, tied values: {off} of {want["cells"]} cells on another label than scikit-image's ({checksums(lab) == want["check"].map(|x| x as i64)} equal)")
+            assert(off * 50 <= (want["cells"] as i64), "{name} {conn}: {off} cells differ")
+        }
+    }
+}
+
+@test
+fn assignments_match_scipy() {
+    let r = reference()["assignment"]
+    for (k, a) in r.enumerate() {
+        let rows: f64[][] = a["cost"].map(|row| row.map(|x| if x == None { 1.0 / 0.0 } else { x as f64 }))
+        let c = tensor.from(rows, f64)
+        let got = c.linear_sum_assignment(maximize: a["maximize"])
+        let ri: i64[] = got[0].tolist()
+        let ci: i64[] = got[1].tolist()
+        var total = 0.0
+        for i in 0..ri.len() { total += rows[ri[i]][ci[i]] }
+        assert(abs(total - (a["total"] as f64)) < 1.0e-9, "matrix {k}: total {total}, SciPy {a["total"]}")
+        assert(ri == a["rows"].map(|x| x as i64), "matrix {k}: rows")
+        // the same pairs (float costs: the optimum is unique; whole-number ones: SciPy's too)
+        assert(ci == a["cols"].map(|x| x as i64), "matrix {k}: {ci} vs {a["cols"]}")
+    }
+    let bad = tensor.from([[1.0, 1.0 / 0.0], [1.0, 1.0 / 0.0]], f64)
+    let e = match try { bad.linear_sum_assignment() } { Ok(_) => "", Err(m) => "{m}" }
+    assert(e.contains("infeasible"), "an infeasible matrix: {e}")
+}

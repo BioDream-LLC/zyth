@@ -1,7 +1,8 @@
 // The team notes app's server (examples/webapp): sessions, CSRF tokens, accounts, the API and
 // the built page. Run it after building the page:
 //   zyth build --target page app.zyth -o dist && zyth run server.zyth
-// PORT (default 8080), DIST (default dist), NOTES_DB (default in memory).
+// PORT (default 8080), DIST (default dist), NOTES_DB (default in memory), CSP (the pages'
+// Content-Security-Policy, default Zyth's own).
 use zyth.net.{server}
 use zyth.net
 use zyth.net.auth
@@ -14,6 +15,11 @@ accounts.add("ann@example.com", "ann-password", name: "Ann")
 
 let port = (process.env("PORT") ?? "8080").parse_int().unwrap()
 let s = server(port: port, background: true) { app ->
+    // (CSP: a policy of its own; the Next.js and SvelteKit versions start with inline scripts,
+    // which the default policy refuses as they carry no nonce)
+    if let Some(csp) = process.env("CSP") {
+        app.use(net.security(csp: csp))
+    }
     app.use(net.sessions(secret: process.env("SESSION_SECRET") ?? "a demo secret, change it: thirty-two characters or more"))
     app.use(net.csrf())
     app.use(accounts)

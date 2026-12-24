@@ -1,0 +1,4 @@
+[project]
+name = "hdf5"
+version = "0.1.0"
+description = "A reader for HDF5 and netCDF-4 files in plain Zyth (superblocks 0-3, object headers 1 and 2, compact/dense groups and attributes, chunked datasets with deflate, shuffle and Fletcher-32), with netCDF's scale/offset/fill conventions and NOAA's GOES-R ABI L1b/L2 files from the open-data buckets"

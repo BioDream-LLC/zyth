@@ -7,3 +7,6 @@ description = "Storm cores in 3D radar grids (connected components above a thres
 geo = { path = "../geo" }
 # only the tests on real radar scans read volumes with it
 nexrad = { path = "../nexrad" }
+# and the tests on MRMS mosaics
+mrms = { path = "../mrms" }
+grib = { path = "../grib" }

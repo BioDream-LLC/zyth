@@ -33,7 +33,7 @@ use zyth.gfx
 use scene3d.{mul, perspective, look_at, identity, Mesh}
 use scene3d.mat.{invert, normal_matrix, mirrored, unit3, sub3, add3, scale3, length3, transform_point, mul_vec, ortho, dot3}
 use scene3d.shadows.{fit, Cascade}
-use scene3d.sky.{ATMOSPHERE_WGSL, multiple_scattering}
+use scene3d.sky.{ATMOSPHERE_WGSL, LUT_WGSL, multiple_scattering, transmittance_table, sky_view_table}
 
 // ------------------------------------------------------------------ the camera
 
@@ -90,6 +90,9 @@ pub struct Geometry {
     skinned: bool = false,
     min: f64[] = [0.0, 0.0, 0.0],
     max: f64[] = [0.0, 0.0, 0.0],
+    /// drawn as points (glTF mode 0: one pixel each), `indices` the points in order; points
+    /// cast no shadows and are left out of the depth, mask and motion passes
+    points: bool = false,
 }
 
 /// Geometry from flat lists (as a glTF primitive holds them); only `positions` and `indices`
@@ -242,8 +245,46 @@ struct O {
     uvm: array<vec4f, 10>,
     // the model matrix of the frame before (motion vectors)
     prev_model: mat4x4f,
+    // morph targets applied here (`Renderer.morph_targets`): how many (0: none), vertices,
+    // 1 when they move normals, 1 when they move tangents; their weights now and at the frame
+    // before (motion vectors), 4 a vec4
+    morph: vec4f,
+    mw: array<vec4f, 8>,
+    mw_prev: array<vec4f, 8>,
 }
 struct J { m: array<mat4x4f, 64> }
+// the morph targets' displacements, one texel each (xyz), 2048 texels a row: for each target its
+// positions, then its normals and its tangents when it moves them (a vertex each)
+@group(1) @binding(0) var morph_tex: texture_2d<f32>;
+fn morph_delta(t: u32, k: u32, v: u32) -> vec3f {
+    let kinds = 1u + u32(o.morph.z) + u32(o.morph.w);
+    let idx = (t * kinds + k) * u32(o.morph.y) + v;
+    return textureLoad(morph_tex, vec2i(i32(idx % 2048u), i32(idx / 2048u)), 0).xyz;
+}
+fn morph_weight(t: u32, prev: bool) -> f32 {
+    let a = select(o.mw[t / 4u], o.mw_prev[t / 4u], prev);
+    return a[t % 4u];
+}
+// a vertex's position, normal or tangent (kind 0, 1, 2) with the targets added by their weights
+// now (or at the frame before: `prev`), as glTF 3.7.2.2
+fn morphed(v: u32, kind: u32, x: vec3f, prev: bool) -> vec3f {
+    let n = u32(o.morph.x);
+    if (n == 0u) { return x; }
+    var k = 0u;
+    if (kind == 1u) {
+        if (o.morph.z < 0.5) { return x; }
+        k = 1u;
+    } else if (kind == 2u) {
+        if (o.morph.w < 0.5) { return x; }
+        k = 1u + u32(o.morph.z);
+    }
+    var q = x;
+    for (var t = 0u; t < n; t++) {
+        let w = morph_weight(t, prev);
+        if (w != 0.0) { q += w * morph_delta(t, k, v); }
+    }
+    return q;
+}
 struct VIn {
     @location(0) p: vec3f,
     @location(1) n: vec3f,
@@ -253,6 +294,7 @@ struct VIn {
     @location(5) c: vec4f,
     @location(6) j: vec4f,
     @location(7) w: vec4f,
+    @builtin(vertex_index) vi: u32,
 }
 fn skin_matrix(skinned: f32, j: vec4f, w: vec4f) -> mat4x4f {
     if (skinned < 0.5) { return mat4x4f(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0); }
@@ -301,12 +343,12 @@ struct V {
 }
 @vertex fn vs(i: VIn) -> V {
     let s = skin_matrix(o.alpha.z, i.j, i.w);
-    let wp = o.model * s * vec4f(i.p, 1.0);
+    let wp = o.model * s * vec4f(morphed(i.vi, 0u, i.p, false), 1.0);
     var v: V;
     v.pos = f.vp * wp;
     v.wp = wp.xyz;
-    v.n = (o.normal * s * vec4f(i.n, 0.0)).xyz;
-    v.t = vec4f((o.model * s * vec4f(i.t.xyz, 0.0)).xyz, i.t.w);
+    v.n = (o.normal * s * vec4f(morphed(i.vi, 1u, i.n, false), 0.0)).xyz;
+    v.t = vec4f((o.model * s * vec4f(morphed(i.vi, 2u, i.t.xyz, false), 0.0)).xyz, i.t.w);
     v.uv0 = i.uv0;
     v.uv1 = i.uv1;
     v.c = i.c;
@@ -594,7 +636,7 @@ struct S { vp: mat4x4f }
 @group(0) @binding(1) var<uniform> o: O;
 @group(0) @binding(2) var<uniform> joints: J;
 @vertex fn vs(i: VIn) -> @builtin(position) vec4f {
-    return s.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
+    return s.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(morphed(i.vi, 0u, i.p, false), 1.0);
 }
 """
 
@@ -610,7 +652,7 @@ struct S { vp: mat4x4f }
 struct DV { @builtin(position) pos: vec4f, @location(0) uv0: vec2f, @location(1) uv1: vec2f, @location(2) c: vec4f }
 @vertex fn vs_mask(i: VIn) -> DV {
     var v: DV;
-    v.pos = s.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
+    v.pos = s.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(morphed(i.vi, 0u, i.p, false), 1.0);
     v.uv0 = i.uv0;
     v.uv1 = i.uv1;
     v.c = i.c;
@@ -637,7 +679,7 @@ struct S { vp: mat4x4f, tile: vec4f }
 struct TV { @builtin(position) pos: vec4f, @location(0) face: vec4f, @location(1) uv0: vec2f, @location(2) uv1: vec2f, @location(3) c: vec4f }
 @vertex fn vs_tile(i: VIn) -> TV {
     var v: TV;
-    let c = s.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
+    let c = s.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(morphed(i.vi, 0u, i.p, false), 1.0);
     v.face = c;
     v.pos = vec4f(c.x * s.tile.x + s.tile.z * c.w, c.y * s.tile.y + s.tile.w * c.w, c.z, c.w);
     v.uv0 = i.uv0;
@@ -684,8 +726,8 @@ fn prev_skin(skinned: f32, j: vec4f, w: vec4f) -> mat4x4f {
 }
 @vertex fn vs(i: VIn) -> MV {
     var v: MV;
-    v.now = m.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
-    v.then = m.prev_vp * o.prev_model * prev_skin(o.alpha.z, i.j, i.w) * vec4f(i.p, 1.0);
+    v.now = m.vp * o.model * skin_matrix(o.alpha.z, i.j, i.w) * vec4f(morphed(i.vi, 0u, i.p, false), 1.0);
+    v.then = m.prev_vp * o.prev_model * prev_skin(o.alpha.z, i.j, i.w) * vec4f(morphed(i.vi, 0u, i.p, true), 1.0);
     v.pos = v.now;
     return v;
 }
@@ -791,6 +833,56 @@ struct U { eye: vec4f, sun: vec4f, planet: vec4f }
         let n = normalize(s.hit);
         let ts = sun_transmittance(s.hit + n * 0.01, sun, u.planet.x, u.planet.y);
         c += s.trans * u.eye.w / PI * u.planet.w * ts * max(dot(n, sun), 0.0);
+    }
+    return vec4f(c, 1.0);
+}
+"""
+
+// the same from the sky-view table (scene3d.sky's LUT_WGSL), the ground through the
+// transmittance table, as scene3d.sky draws its sky from the tables
+const ENV_SKY_TABLES_WGSL: str = r"""
+struct U { eye: vec4f, sun: vec4f, planet: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(4) var sv_lut: texture_2d<f32>;
+@fragment fn fs(v: VO) -> @location(0) vec4f {
+    let d = dir_of(v.uv);
+    let sun = normalize(u.sun.xyz);
+    let rg = u.planet.x;
+    let ra = u.planet.y;
+    let o = u.eye.xyz;
+    let h = length(o);
+    let up = o / h;
+    let cz = dot(d, up);
+    var c = vec3f(0.0);
+    var ground = false;
+    var hit = vec3f(0.0);
+    var trans = vec3f(1.0);
+    if (h < ra) {
+        let dh = d - up * cz;
+        let sh = sun - up * dot(sun, up);
+        var cphi = 1.0;
+        if (dot(dh, dh) > 1e-12 && dot(sh, sh) > 1e-12) { cphi = dot(normalize(dh), normalize(sh)); }
+        c = sv_read(sv_lut, sv_uv(h, cz, cphi, rg)).rgb;
+        let g = sphere_hit(o, d, rg);
+        if (g.x <= g.y && g.x > 0.0) {
+            ground = true;
+            hit = o + d * g.x;
+            let od = tr_depth(rg, dot(normalize(hit), -d), rg, ra) - tr_depth(h, -cz, rg, ra);
+            trans = exp(-max(od, vec3f(0.0)));
+        }
+    } else {
+        // (from above the atmosphere the sky-view table does not hold: marched, the sun's
+        // transmittance from the table, as scene3d.sky does from space)
+        let s = scatter_lut(o, d, sun, rg, ra, u.planet.w, u.sun.w);
+        c = s.light;
+        ground = s.ground > 0.5;
+        hit = s.hit;
+        trans = s.trans;
+    }
+    if (ground) {
+        let n = normalize(hit);
+        let ts = sun_transmittance_lut(hit + n * 0.01, sun, rg, ra);
+        c += trans * u.eye.w / PI * u.planet.w * ts * max(dot(n, sun), 0.0);
     }
     return vec4f(c, 1.0);
 }
@@ -985,15 +1077,31 @@ impl Environment {
     /// sun in direction `sun` (y up); the sun's disc itself is left out (the sun is the
     /// renderer's own light). `scale` converts the sky's radiance to the scene's units
     /// (the sky's sun has radiance 20).
-    pub fn from_sky(sun: f64[], height_km: f64 = 0.01, scale: f64 = 1.0, ground_albedo: f64 = 0.3, intensity: f64 = 1.0, multiple: bool = true) -> Environment {
+    /// `tables` (the default): drawn from scene3d.sky's lookup tables (a transmittance table
+    /// and a sky-view table for this eye and sun) as `Sky` draws its sky; false: every texel
+    /// marched (40 steps, 8 towards the sun at each).
+    pub fn from_sky(sun: f64[], height_km: f64 = 0.01, scale: f64 = 1.0, ground_albedo: f64 = 0.3, intensity: f64 = 1.0, multiple: bool = true, tables: bool = true) -> Environment =
+        build_env(Environment.sky_picture(sun, height_km: height_km, scale: scale, ground_albedo: ground_albedo, multiple: multiple, tables: tables), intensity: intensity)
+
+    /// The 512 x 256 equirectangular picture of the sky `from_sky` filters (`rgba16f`, y up).
+    /// `atmosphere` is the scattering code the march uses (`tables: false`; scene3d.sky's
+    /// ATMOSPHERE_WGSL, or a finer one to compare with).
+    pub fn sky_picture(sun: f64[], height_km: f64 = 0.01, scale: f64 = 1.0, ground_albedo: f64 = 0.3, multiple: bool = true, tables: bool = true, atmosphere: str = ATMOSPHERE_WGSL) -> any {
         let s = gfx.surface(width: 512, height: 256, format: "rgba16f")
-        let p = fill_pipe(s, ATMOSPHERE_WGSL + ENV_SKY_WGSL)
         let l = unit3(sun)
         let u = gfx.buffer([0.0, 6360.0 + height_km, 0.0, ground_albedo, l[0], l[1], l[2], if multiple { 1.0 } else { 0.0 }, 6360.0, 6460.0, 1.0, 20.0 * scale])
         let ms = multiple_scattering(ground_albedo: ground_albedo)
         let smp = gfx.sampler(filter: "linear", wrap: "clamp")
-        s.frame { fr -> fr.draw(p, count: 3, bind: [u, ms, smp]) }
-        return build_env(s, intensity: intensity)
+        if tables {
+            let tr = transmittance_table()
+            let sv = sky_view_table(tr, ms, 6360.0 + height_km, l[1], sun_radiance: 20.0 * scale, multiple: multiple)
+            let p = fill_pipe(s, atmosphere + LUT_WGSL + ENV_SKY_TABLES_WGSL)
+            s.frame { fr -> fr.draw(p, count: 3, bind: [u, ms, smp, tr, sv]) }
+        } else {
+            let p = fill_pipe(s, atmosphere + ENV_SKY_WGSL)
+            s.frame { fr -> fr.draw(p, count: 3, bind: [u, ms, smp]) }
+        }
+        return s
     }
 }
 
@@ -1027,7 +1135,28 @@ pub struct Object {
     morph_shown_version: i64 = 0,
     prev_still: bool = false,
     prev_pos: any = None,
+    /// morph targets applied on the GPU (`Renderer.morph_targets`): their texture (None:
+    /// none), [targets, vertices, normals moved, tangents moved], how far each moves a vertex
+    /// at most (bounds), and the weights now, at the last `prepare` and at the one before
+    morph_tex: any = None,
+    morph_info: f64[] = [0.0, 0.0, 0.0, 0.0],
+    morph_reach: f64[] = [],
+    weights: f64[] = [],
+    weights_shown: f64[] = [],
+    prev_weights: f64[] = [],
+    /// its bounding sphere (centre, radius) as `Renderer.bounds` gives it, kept until it moves
+    /// (`place`, `pose_joints`, `morph`, `morph_targets`, `morph_weights`); empty: to find
+    bound: f64[] = [],
 }
+
+/// A cube shadow map's faces: the axis each looks along and its up (the order of the atlas's
+/// columns: +x, -x, +y, -y, +z, -z).
+const CUBE_AXES: (f64[], f64[])[] = [([1.0, 0.0, 0.0], [0.0, -1.0, 0.0]), ([-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), ([0.0, -1.0, 0.0], [0.0, 0.0, -1.0]), ([0.0, 0.0, 1.0], [0.0, -1.0, 0.0]), ([0.0, 0.0, -1.0], [0.0, -1.0, 0.0])]
+
+/// The most morph targets `Renderer.morph_targets` takes (glTF files with more are morphed on
+/// the CPU by scene3d.model), and the texels a row of their texture holds.
+pub const MAX_MORPH_TARGETS: i64 = 32
+const MORPH_ROW: i64 = 2048
 
 /// A punctual light in a renderer (KHR_lights_punctual's kinds and units): "point" and "spot"
 /// in candela at `position`, "directional" in lux; spots and directional lights shine along
@@ -1056,11 +1185,19 @@ pub struct Renderer {
     /// single-sided objects with a mirrored model matrix (their front faces wind clockwise)
     opaque_mirror: any,
     blend: any,
+    /// geometry drawn as points (`Geometry.points`), opaque and blended
+    points_pipe: any = None,
+    points_blend: any = None,
     frame_u: any,
     objects: Object[] = [],
     white: any,
     flat_normal: any,
     no_joints: any,
+    /// (the morph targets of objects without any: one texel never read)
+    no_morph: any,
+    /// scene3d.model applies morph targets here on the GPU (`morph_targets`); false: on the
+    /// CPU, writing the vertex buffer again at each change (`morph`)
+    gpu_morph: bool = true,
     sampler: any,
     env_sampler: any,
     clamp_sampler: any,
@@ -1134,6 +1271,20 @@ pub struct Renderer {
     /// punctual lights' maps are drawn again only when it or a casting light changed
     changes: i64 = 0,
     light_key: f64[] = [],
+    /// a cube map's six faces seen from the origin (projection times view), for each far plane
+    /// in use, made again when the map size or the near plane changes
+    cube_faces: map<str, f64[][]> = {},
+    cube_faces_key: f64[] = [],
+    /// what a directional punctual light's map covers: "view", the objects whose shadows can
+    /// fall in the camera's view up to `shadow_distance` (the receivers seen there and the
+    /// casters between them and the light), or "scene", every object that can cast
+    directional_fit: str = "view",
+    /// for each casting slot (after `prepare`): the half width of its map in world units for a
+    /// directional light, the tan of half its field of view for the others
+    light_map_halves: f64[] = [],
+    /// the directional lights' maps at the last pass and what they were found from
+    dmap_key: f64[] = [],
+    dmap_last: (f64[], f64, f64[], f64[], f64[])[] = [],
 }
 
 fn white_texture(linear: bool = false) -> any = gfx.texture(tensor.from([[[1.0, 1.0, 1.0, 1.0]]]), linear: linear)
@@ -1147,16 +1298,19 @@ impl Renderer {
         let op2 = surface.pipeline(sh, buffers: bufs, depth: true, cull: "none")
         let opm = surface.pipeline(sh, buffers: bufs, depth: true, cull: "front")
         let bl = surface.pipeline(sh, buffers: bufs, depth: true, cull: "none", blend: "alpha")
+        let pts = surface.pipeline(sh, buffers: bufs, depth: true, cull: "none", topology: "points")
+        let pts_bl = surface.pipeline(sh, buffers: bufs, depth: true, cull: "none", topology: "points", blend: "alpha")
         // the BRDF table (once per renderer)
         let lut = gfx.surface(width: 64, height: 64, format: "rgba16f")
         let lp = fill_pipe(lut, BRDF_LUT_WGSL)
         lut.frame { fr -> fr.draw(lp, count: 3) }
         var r = Renderer {
-            surface: surface, opaque: op, opaque_two: op2, opaque_mirror: opm, blend: bl,
+            surface: surface, opaque: op, opaque_two: op2, opaque_mirror: opm, blend: bl, points_pipe: pts, points_blend: pts_bl,
             frame_u: gfx.buffer([0.0; 248]),
             white: white_texture(),
             flat_normal: gfx.texture(tensor.from([[[0.5, 0.5, 1.0, 1.0]]]), linear: true),
             no_joints: gfx.buffer([0.0; 1024]),
+            no_morph: gfx.texture(tensor.zeros(1, 1, 4), format: "rgba32f"),
             sampler: gfx.sampler(filter: "linear", wrap: "repeat"),
             env_sampler: gfx.sampler(filter: "linear", wrap: "repeat"),
             clamp_sampler: gfx.sampler(filter: "linear", wrap: "clamp"),
@@ -1230,7 +1384,7 @@ impl Renderer {
     pub fn add(mut self, geo: Geometry, mat: Material, model: f64[] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]) -> i64 {
         let j = if geo.skinned { gfx.buffer([0.0; 1024]) } else { self.no_joints }
         let pj = if geo.skinned { gfx.buffer([0.0; 1024]) } else { self.no_joints }
-        self.objects.push(Object { geo: geo, mat: mat, model: model, uniforms: gfx.buffer([0.0; 116]), joints: j, prev_joints: pj })
+        self.objects.push(Object { geo: geo, mat: mat, model: model, uniforms: gfx.buffer([0.0; 184]), joints: j, prev_joints: pj })
         self.changes += 1
         return self.objects.len() - 1
     }
@@ -1239,6 +1393,7 @@ impl Renderer {
     pub fn place(mut self, i: i64, model: f64[]) {
         self.objects[i].model = model
         self.objects[i].dirty = true
+        self.objects[i].bound = []
         self.changes += 1
     }
 
@@ -1254,6 +1409,7 @@ impl Renderer {
         let before = if self.objects[i].joint_data.len() == 1024 { self.objects[i].joint_data } else { d }
         self.objects[i].prev_joints.write(before)
         self.objects[i].joints.write(d)
+        self.objects[i].bound = []
         self.changes += 1
         self.objects[i].joint_data = d
     }
@@ -1275,6 +1431,80 @@ impl Renderer {
             self.objects[i].morph_version += 1
         }
         self.objects[i].morph_pos = positions
+        self.objects[i].bound = []
+        self.changes += 1
+    }
+
+    /// Morph targets of object `i` applied on the GPU, in its vertex shaders (every pass: the
+    /// picture, shadow maps, depth, mask and motion): for each target what it adds to each
+    /// vertex's position (3 numbers a vertex), and to its normal and tangent (empty lists when
+    /// no target moves them; glTF 3.7.2.2). At most `MAX_MORPH_TARGETS`, and targets times kinds
+    /// (positions, normals, tangents) times vertices at most 2048 x 2048. Then
+    /// `morph_weights(i, w)` sets their weights (all 0 until then); the vertex buffer is never
+    /// written again.
+    pub fn morph_targets(mut self, i: i64, positions: f64[][], normals: f64[][] = [], tangents: f64[][] = []) {
+        let nt = positions.len()
+        if nt == 0 {
+            self.objects[i].morph_tex = None
+            self.objects[i].morph_info = [0.0, 0.0, 0.0, 0.0]
+            self.objects[i].weights = []
+            self.objects[i].binding = None
+            self.objects[i].dirty = true
+            self.objects[i].bound = []
+            self.changes += 1
+            return
+        }
+        if nt > MAX_MORPH_TARGETS { panic("morph_targets: {nt} targets, at most {MAX_MORPH_TARGETS} (morph more on the CPU with `morph`)") }
+        // (a target may leave positions alone and move only normals: the vertex count is the
+        // longest list's)
+        var n = 0
+        for l in positions + normals + tangents { n = max(n, l.len() / 3) }
+        let hn = normals.any(|x| x.len() > 0)
+        let ht = tangents.any(|x| x.len() > 0)
+        let kinds = 1 + (if hn { 1 } else { 0 }) + (if ht { 1 } else { 0 })
+        let total = nt * kinds * n
+        let rows = max(1, (total + MORPH_ROW - 1) / MORPH_ROW)
+        if rows > MORPH_ROW { panic("morph_targets: {total} displacements, at most {MORPH_ROW * MORPH_ROW}") }
+        var parts: any[] = []
+        var reach: f64[] = []
+        for t in 0..nt {
+            let none: f64[] = []
+            let nl = if t < normals.len() { normals[t] } else { none }
+            let tl = if t < tangents.len() { tangents[t] } else { none }
+            let ds = [positions[t]] + (if hn { [nl] } else { [] }) + (if ht { [tl] } else { [] })
+            for d in ds { parts.push(gfx.interleave([[d, 3, [0.0, 0.0, 0.0]], [[], 1, [0.0]]], n)) }
+            // (how far the target moves a vertex at most: the object's bound grows by it)
+            let p = positions[t]
+            var most = 0.0
+            var k = 0
+            while k + 2 < p.len() {
+                most = max(most, p[k] * p[k] + p[k + 1] * p[k + 1] + p[k + 2] * p[k + 2])
+                k += 3
+            }
+            reach.push(sqrt(most))
+        }
+        if rows * MORPH_ROW > total { parts.push(tensor.zeros([rows * MORPH_ROW - total, 4])) }
+        let data = tensor.concat(parts, dim: 0).reshape(rows, MORPH_ROW, 4)
+        self.objects[i].morph_tex = gfx.texture(data, format: "rgba32f")
+        self.objects[i].morph_info = [nt as f64, n as f64, if hn { 1.0 } else { 0.0 }, if ht { 1.0 } else { 0.0 }]
+        self.objects[i].morph_reach = reach
+        self.objects[i].weights = [0.0; nt]
+        self.objects[i].binding = None
+        self.objects[i].dirty = true
+        self.objects[i].bound = []
+        self.changes += 1
+    }
+
+    /// The weights of object `i`'s morph targets (`morph_targets`); missing ones are 0. The
+    /// weights at the `prepare` before are kept for motion vectors.
+    pub fn morph_weights(mut self, i: i64, weights: f64[]) {
+        let nt = self.objects[i].morph_info[0] as i64
+        var w = [0.0; nt]
+        for k in 0..min(nt, weights.len()) { w[k] = weights[k] }
+        if w == self.objects[i].weights { return }
+        self.objects[i].weights = w
+        self.objects[i].dirty = true
+        self.objects[i].bound = []
         self.changes += 1
     }
 
@@ -1299,6 +1529,13 @@ impl Renderer {
             uvm = uvm + [t[0], t[1], t[2], 0.0, t[3], t[4], t[5], 0.0]
         }
         let prev = if ob.prev_model.len() == 16 { ob.prev_model } else { ob.model }
+        var mw = [0.0; 32]
+        var mwp = [0.0; 32]
+        let pw = if ob.prev_weights.len() == ob.weights.len() { ob.prev_weights } else { ob.weights }
+        for k in 0..ob.weights.len() {
+            mw[k] = ob.weights[k]
+            mwp[k] = pw[k]
+        }
         return (ob.model + normal_matrix(ob.model) + base
             + [m.emissive[0], m.emissive[1], m.emissive[2], if m.unlit { 1.0 } else { 0.0 }]
             + [m.metallic, m.roughness, m.normal_scale, m.occlusion_strength]
@@ -1306,7 +1543,7 @@ impl Renderer {
             + [if m.normal_texture == None { 0.0 } else { 1.0 }, if ob.geo.has_tangents { 1.0 } else { 0.0 }, if ob.geo.has_colors { 1.0 } else { 0.0 }, if ob.selected { 1.0 } else { 0.0 }]
             + [uv[0] as f64, uv[1] as f64, uv[2] as f64, uv[3] as f64]
             + [uv[4] as f64, if mirrored(ob.model) { -1.0 } else { 1.0 }, 0.0, 0.0]
-            + uvm + prev)
+            + uvm + prev + ob.morph_info + mw + mwp)
     }
 
     /// Get ready to draw through `camera`: uniforms written and the shadow maps drawn. Call it
@@ -1355,6 +1592,15 @@ impl Renderer {
                 self.objects[i].shown = ob.model
                 self.objects[i].dirty = true
             }
+            // (morph weights on the GPU: those at the last prepare become the frame before's)
+            if ob.morph_tex != None {
+                let wb = if ob.weights_shown.len() == ob.weights.len() { ob.weights_shown } else { ob.weights }
+                if wb != ob.prev_weights || ob.weights != ob.weights_shown {
+                    self.objects[i].prev_weights = wb
+                    self.objects[i].weights_shown = ob.weights
+                    self.objects[i].dirty = true
+                }
+            }
             // (morphed positions: those shown at the last prepare become the frame before's)
             if ob.prev_pos != None {
                 if ob.morph_version != ob.morph_shown_version {
@@ -1383,12 +1629,12 @@ impl Renderer {
             let u = self.shadow_u[i]
             self.shadow_maps[i].frame { fr ->
                 for ob in me.objects {
-                    if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
+                    if !ob.visible || ob.mat.alpha_mode == "BLEND" || ob.geo.points { continue }
                     if ob.mat.alpha_mode == "MASK" {
                         // (alpha-masked casters cut holes in their shadows)
-                        fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)])
+                        fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, groups: [[u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)], [ob.morph_tex ?? me.no_morph]])
                     } else {
-                        fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints])
+                        fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, groups: [[u, ob.uniforms, ob.joints], [ob.morph_tex ?? me.no_morph]])
                     }
                 }
             }
@@ -1400,13 +1646,16 @@ impl Renderer {
     /// its model matrix; for a skinned object (after `pose_joints`) the sphere around the box's
     /// sphere carried by each joint matrix, which holds every skinned vertex (each is a blend
     /// of its joints' matrices with weights that add up to 1, so it lies in the hull of those
-    /// spheres); a skinned object not posed yet has no bound (radius 1e30).
+    /// spheres); a skinned object not posed yet has no bound (radius 1e30). Morph targets on
+    /// the GPU (`morph_targets`) widen the box's sphere by how far their weights can move a vertex.
     pub fn bounds(self, i: i64) -> (f64[], f64) {
         let ob = self.objects[i]
         let m = ob.model
         let sc = max(length3([m[0], m[1], m[2]]), max(length3([m[4], m[5], m[6]]), length3([m[8], m[9], m[10]])))
         let c0 = scale3(add3(ob.geo.min, ob.geo.max), 0.5)
-        let r0 = length3(sub3(ob.geo.max, ob.geo.min)) * 0.5
+        var r0 = length3(sub3(ob.geo.max, ob.geo.min)) * 0.5
+        // (morph targets on the GPU move each vertex by at most the sum of weight times reach)
+        for (k, w) in ob.weights.enumerate() { r0 += abs(w) * ob.morph_reach[k] }
         if !ob.geo.skinned { return (transform_point(m, c0), r0 * sc) }
         let d = ob.joint_data
         if d.len() != 1024 { return (transform_point(m, c0), 1e30) }
@@ -1428,25 +1677,22 @@ impl Renderer {
         return (transform_point(m, mid), rad * sc)
     }
 
-    /// The sphere around every object that can cast a shadow (shown, not blended, with a
-    /// bound): where a directional punctual light's map goes.
-    fn casters_sphere(self) -> (f64[], f64) {
-        var lo = [1e300, 1e300, 1e300]
-        var hi = [-1e300, -1e300, -1e300]
-        var any = false
+    /// Every object's bounding sphere, 4 numbers each (centre, radius), from the ones kept on
+    /// the objects (found again for those that moved).
+    fn spheres(mut self) -> f64[] {
+        var out: f64[] = []
         for i in 0..self.objects.len() {
-            let ob = self.objects[i]
-            if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
-            let (c, rad) = self.bounds(i)
-            if rad >= 1e29 { continue }
-            any = true
-            for k in 0..3 {
-                lo[k] = min(lo[k], c[k] - rad)
-                hi[k] = max(hi[k], c[k] + rad)
+            if self.objects[i].bound.len() != 4 {
+                let (c, rad) = self.bounds(i)
+                self.objects[i].bound = [c[0], c[1], c[2], rad]
             }
+            let q = self.objects[i].bound
+            out.push(q[0])
+            out.push(q[1])
+            out.push(q[2])
+            out.push(q[3])
         }
-        if !any { return ([0.0, 0.0, 0.0], 1.0) }
-        return (scale3(add3(lo, hi), 0.5), max(length3(sub3(hi, lo)) * 0.5, 1e-3))
+        return out
     }
 
     /// Which lights cast shadows this frame: those with `shadow: true` (points and spots), the
@@ -1484,28 +1730,144 @@ impl Renderer {
         for i in 0..self.objects.len() { self.objects[i].binding = None }
     }
 
+    /// A directional light's orthographic map: (view-projection, half width, the map's eye, the
+    /// map's rectangle [cx, cy, half width] across the light, its axes s and u, and what it must
+    /// cover [lo x, lo y, hi x, hi y, nearest, farthest along the light], what the map depends on). With `directional_fit` "view" it covers what the camera sees up to
+    /// `shadow_distance` (the frustum's corners and the spheres of the objects seen in it, across
+    /// the light) and, along the light, every caster over that rectangle; its size goes up in
+    /// steps of a quarter octave and its middle in whole texels, so a camera moving a little
+    /// does not change it. "scene" (or nothing seen) covers every caster. `sp` is `spheres()`.
+    fn directional_map(self, k: i64, sp: f64[]) -> (f64[], f64, f64[], f64[], f64[]) {
+        let l = self.lights[k]
+        let size = self.light_shadow_size as f64
+        let f = unit3(l.direction)
+        let up = if abs(f[1]) > 0.99 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }
+        // (the map's axes across the light, as look_at makes them)
+        let sx = unit3([f[1] * up[2] - f[2] * up[1], f[2] * up[0] - f[0] * up[2], f[0] * up[1] - f[1] * up[0]])
+        let uy = [sx[1] * f[2] - sx[2] * f[1], sx[2] * f[0] - sx[0] * f[2], sx[0] * f[1] - sx[1] * f[0]]
+        var lo = [1e300, 1e300]
+        var hi = [-1e300, -1e300]
+        var amax = -1e300
+        var seen = false
+        if self.directional_fit == "view" && self.camera != None {
+            var c2 = self.camera.steady()
+            c2.far = min(c2.far, self.shadow_distance)
+            let vp = c2.view_proj()
+            // (the frustum's corners, across and along the light)
+            let inv = invert(vp)
+            var flo = [1e300, 1e300]
+            var fhi = [-1e300, -1e300]
+            var fa = -1e300
+            for cz in [0.0, 1.0] {
+                for cy in [-1.0, 1.0] {
+                    for cx in [-1.0, 1.0] {
+                        let q = mul_vec(inv, [cx, cy, cz, 1.0])
+                        let w = [q[0] / q[3], q[1] / q[3], q[2] / q[3]]
+                        let x = dot3(w, sx)
+                        let y = dot3(w, uy)
+                        flo = [min(flo[0], x), min(flo[1], y)]
+                        fhi = [max(fhi[0], x), max(fhi[1], y)]
+                        fa = max(fa, dot3(w, f))
+                    }
+                }
+            }
+            // (its planes, Gribb and Hartmann's, depth 0 to 1)
+            var planes: f64[][] = []
+            for (a, sg) in [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (2, 0.0), (2, -1.0)] {
+                var pl = [0.0, 0.0, 0.0, 0.0]
+                for c in 0..4 { pl[c] = vp[c * 4 + 3] * (if sg == 0.0 { 0.0 } else { 1.0 }) + vp[c * 4 + a] * (if sg == 0.0 { 1.0 } else { sg }) }
+                let n = length3([pl[0], pl[1], pl[2]])
+                planes.push([pl[0] / n, pl[1] / n, pl[2] / n, pl[3] / n])
+            }
+            // (the receivers seen: every shown object whose sphere is in the frustum)
+            for i in 0..self.objects.len() {
+                if !self.objects[i].visible { continue }
+                let c = [sp[i * 4], sp[i * 4 + 1], sp[i * 4 + 2]]
+                let rad = sp[i * 4 + 3]
+                if rad >= 1e29 { continue }
+                var inside = true
+                for pl in planes {
+                    if pl[0] * c[0] + pl[1] * c[1] + pl[2] * c[2] + pl[3] < -rad {
+                        inside = false
+                        break
+                    }
+                }
+                if !inside { continue }
+                seen = true
+                let x = dot3(c, sx)
+                let y = dot3(c, uy)
+                lo = [min(lo[0], x - rad), min(lo[1], y - rad)]
+                hi = [max(hi[0], x + rad), max(hi[1], y + rad)]
+                amax = max(amax, dot3(c, f) + rad)
+            }
+            // (no further than the frustum reaches)
+            lo = [max(lo[0], flo[0]), max(lo[1], flo[1])]
+            hi = [min(hi[0], fhi[0]), min(hi[1], fhi[1])]
+            amax = min(amax, fa)
+            if lo[0] >= hi[0] || lo[1] >= hi[1] { seen = false }
+        }
+        var amin = 1e300
+        if !seen {
+            // (every caster)
+            lo = [1e300, 1e300]
+            hi = [-1e300, -1e300]
+            amax = -1e300
+            for i in 0..self.objects.len() {
+                let ob = self.objects[i]
+                let rad = sp[i * 4 + 3]
+                if !ob.visible || ob.mat.alpha_mode == "BLEND" || ob.geo.points || rad >= 1e29 { continue }
+                let c = [sp[i * 4], sp[i * 4 + 1], sp[i * 4 + 2]]
+                let x = dot3(c, sx)
+                let y = dot3(c, uy)
+                lo = [min(lo[0], x - rad), min(lo[1], y - rad)]
+                hi = [max(hi[0], x + rad), max(hi[1], y + rad)]
+                amax = max(amax, dot3(c, f) + rad)
+            }
+            if lo[0] > hi[0] {
+                lo = [-1.0, -1.0]
+                hi = [1.0, 1.0]
+                amax = 1.0
+            }
+        }
+        // (the casters over the rectangle, however far towards the light)
+        for i in 0..self.objects.len() {
+            let ob = self.objects[i]
+            let rad = sp[i * 4 + 3]
+            if !ob.visible || ob.mat.alpha_mode == "BLEND" || ob.geo.points || rad >= 1e29 { continue }
+            let c = [sp[i * 4], sp[i * 4 + 1], sp[i * 4 + 2]]
+            let x = dot3(c, sx)
+            let y = dot3(c, uy)
+            if x + rad < lo[0] || x - rad > hi[0] || y + rad < lo[1] || y - rad > hi[1] { continue }
+            amin = min(amin, dot3(c, f) - rad)
+        }
+        if amin > amax { amin = amax - 1.0 }
+        // (a quarter octave up from the half width with the guard band, the middle in whole
+        // texels, the depth range in eighths of the half width)
+        let t0 = max(max(hi[0] - lo[0], hi[1] - lo[1]) * 0.5, 1e-3) * size / (size - 8.0)
+        let t = pow(2.0, ceil(4.0 * log(t0) / log(2.0)) / 4.0)
+        let texel = 2.0 * t / size
+        let cx = round(((lo[0] + hi[0]) * 0.5) / texel) * texel
+        let cy = round(((lo[1] + hi[1]) * 0.5) / texel) * texel
+        let st = t / 8.0
+        let a0 = floor(amin / st) * st
+        let a1 = ceil(amax / st) * st
+        let eye = add3(add3(scale3(sx, cx), scale3(uy, cy)), scale3(f, a0 - 1.0))
+        let vp = mul(ortho(-t, t, -t, t, 0.5, a1 - a0 + 1.5), look_at(eye, add3(eye, f), up))
+        return (vp, t, eye, [cx, cy, t] + sx + uy + [lo[0], lo[1], hi[0], hi[1], amin, amax], [cx, cy, t, a0, a1] + f)
+    }
+
     /// The faces of light `k`'s map: (view-projection, the axis it looks along), and the tan
     /// of half its field of view. A point light (or a spot wider than 69 degrees) gets a
     /// cube's six faces (+x, -x, +y, -y, +z, -z), a spot one map around its cone; each 4
     /// texels wider on every side than it needs, so the 3 x 3 filter of a point moved by its
     /// offsets still reads the face's own texels.
-    fn light_faces(self, k: i64) -> ((f64[], f64[])[], f64) {
+    fn light_faces(mut self, k: i64) -> ((f64[], f64[])[], f64) {
         let l = self.lights[k]
         let size = self.light_shadow_size as f64
         let far = if l.range > 0.0 { l.range } else { self.light_far }
         let p = l.position
         var out: (f64[], f64[])[] = []
-        if l.kind == "directional" {
-            // one orthographic map over the sphere around every object that can cast (the
-            // guard band as for the others); the "tan" given back is the map's half width
-            let (c, rad) = self.casters_sphere()
-            let t = rad * size / (size - 8.0)
-            let dir = unit3(l.direction)
-            let up = if abs(dir[1]) > 0.99 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] }
-            let eye = sub3(c, scale3(dir, rad + 1.0))
-            out.push((mul(ortho(-t, t, -t, t, 0.5, 2.0 * rad + 1.5), look_at(eye, c, up)), dir))
-            return (out, t)
-        }
+        // (a directional light's one orthographic map is `directional_map`'s)
         if l.kind == "spot" && l.outer_cone <= 1.2 {
             let t = tan(l.outer_cone) * size / (size - 8.0)
             let dir = unit3(l.direction)
@@ -1514,96 +1876,176 @@ impl Renderer {
             return (out, t)
         }
         let t = size / (size - 8.0)
-        let proj = perspective(2.0 * atan(t), 1.0, self.light_near, far)
-        for (ax, up) in [([1.0, 0.0, 0.0], [0.0, -1.0, 0.0]), ([-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), ([0.0, -1.0, 0.0], [0.0, 0.0, -1.0]), ([0.0, 0.0, 1.0], [0.0, -1.0, 0.0]), ([0.0, 0.0, -1.0], [0.0, -1.0, 0.0])] {
-            out.push((mul(proj, look_at(p, add3(p, ax), up)), ax))
+        // (the six faces seen from the origin are made once for each far plane; a face seen
+        // from p is the same matrix with its last column moved: proj * view * translate(-p))
+        let fkey = [size, self.light_near]
+        if fkey != self.cube_faces_key {
+            self.cube_faces = {}
+            self.cube_faces_key = fkey
+        }
+        let name = "{far}"
+        if !(name in self.cube_faces) {
+            let proj = perspective(2.0 * atan(t), 1.0, self.light_near, far)
+            var made: f64[][] = []
+            for (ax, up) in CUBE_AXES { made.push(mul(proj, look_at([0.0, 0.0, 0.0], ax, up))) }
+            self.cube_faces[name] = made
+        }
+        let base = self.cube_faces[name]
+        for (fi, (ax, _)) in CUBE_AXES.enumerate() {
+            var m = base[fi]
+            for r in 0..4 { m[12 + r] = m[12 + r] - m[r] * p[0] - m[4 + r] * p[1] - m[8 + r] * p[2] }
+            out.push((m, ax))
         }
         return (out, t)
     }
 
     /// Draw the punctual lights' shadow maps (the lights in `casting`) and write where they are;
-    /// nothing when no object or casting light changed since the last time.
+    /// nothing when no object or casting light changed since the last time. What it costs when a
+    /// light moves is mostly this choosing, in Zyth: objects' spheres are kept on the objects,
+    /// a cube's faces come from matrices made once, and each light's objects are tested
+    /// against its reach and its six faces in one pass of plain numbers.
     fn light_shadow_pass(mut self) {
+        // (each object's bounding sphere, to leave out the lights and faces it cannot be seen in)
+        let sp = self.spheres()
         var key = [self.changes as f64, self.light_shadow_size as f64, self.light_normal_offset, self.light_depth_bias, self.light_near, self.light_far, self.atlas_rows as f64]
-        for k in self.casting {
+        // (a directional light's map follows the view: what it covers is in the key; found
+        // again only when the camera, an object or a light changed)
+        var dkey = key + [if self.directional_fit == "view" { 1.0 } else { 0.0 }, self.shadow_distance]
+        if self.camera != None {
+            let c = self.camera
+            dkey = dkey + c.eye + c.target + c.up + [c.fov, c.aspect, c.near, c.far] + c.ortho
+        }
+        for k in self.casting { dkey = dkey + [k as f64] + self.lights[k].direction }
+        let again = dkey != self.dmap_key
+        var dmaps: (f64[], f64, f64[], f64[], f64[])[] = []
+        for (sl, k) in self.casting.enumerate() {
             let l = self.lights[k]
             key = key + [k as f64, if l.kind == "spot" { 2.0 } else if l.kind == "directional" { 3.0 } else { 1.0 }, l.range, l.outer_cone] + l.position + l.direction
+            if l.kind == "directional" {
+                var dm = if !again && sl < self.dmap_last.len() { self.dmap_last[sl] } else { self.directional_map(k, sp) }
+                if again && sl < self.dmap_last.len() && self.dmap_last[sl].3.len() == 15 {
+                    // (the map before is kept while what must be covered stays inside it at the
+                    // same size: a turning camera does not draw it again at every texel)
+                    let old = self.dmap_last[sl]
+                    let o = old.3
+                    let n = dm.3
+                    let inner = o[2] * ((self.light_shadow_size - 8) as f64) / (self.light_shadow_size as f64)
+                    let same = old.1 == dm.1 && old.4[5] == dm.4[5] && old.4[6] == dm.4[6] && old.4[7] == dm.4[7]
+                    if same && n[9] >= o[0] - inner && n[11] <= o[0] + inner && n[10] >= o[1] - inner && n[12] <= o[1] + inner && n[13] >= old.4[3] && n[14] <= old.4[4] { dm = old }
+                }
+                key = key + dm.4
+                dmaps.push(dm)
+            } else {
+                dmaps.push(([], 0.0, [], [], []))
+            }
         }
+        self.dmap_key = dkey
+        self.dmap_last = dmaps
         if key == self.light_key { return }
         self.light_key = key
-        var pos: f64[] = []
+        var head: f64[] = []
         var prm: f64[] = []
         var slot_of = [-1.0; 8]
         var mats: f64[] = []
-        var jobs: (any, i64, f64[], f64, f64[], f64)[] = []
+        // (for each casting light: its slot, the faces' axes and whether it is a cube)
+        var jobs: (i64, i64, f64[][], bool, f64[], f64, f64[])[] = []
+        var halves: f64[] = []
         let size = self.light_shadow_size
         let rows = self.atlas_rows
         for sl in 0..8 {
             if sl >= self.casting.len() {
-                pos = pos + [0.0, 0.0, 0.0, 0.0]
-                prm = prm + [0.0, 0.0, 0.0, 0.0]
-                mats = mats + [0.0; 96]
+                for _ in 0..4 {
+                    head.push(0.0)
+                    prm.push(0.0)
+                }
+                for _ in 0..96 { mats.push(0.0) }
                 continue
             }
             let k = self.casting[sl]
             let l = self.lights[k]
             slot_of[k] = sl as f64
-            let (faces, t) = self.light_faces(k)
-            pos = pos + [l.position[0], l.position[1], l.position[2], if faces.len() == 6 { 1.0 } else { 2.0 }]
-            prm = prm + [t, size as f64, self.light_normal_offset, self.light_depth_bias]
+            let (faces, t) = if l.kind == "directional" { ([(dmaps[sl].0, unit3(l.direction))], dmaps[sl].1) } else { self.light_faces(k) }
+            for x in [l.position[0], l.position[1], l.position[2], if faces.len() == 6 { 1.0 } else { 2.0 }] { head.push(x) }
+            for x in [t, size as f64, self.light_normal_offset, self.light_depth_bias] { prm.push(x) }
+            halves.push(t)
             var reach = if l.range > 0.0 { l.range } else { self.light_far }
             var from = l.position
+            var rect: f64[] = []
             if l.kind == "directional" {
-                // (everything is within its reach; faces are culled from the map's eye)
-                let (c, rad) = self.casters_sphere()
+                // (everything along it is within its reach; objects are culled from the map's
+                // eye and against its rectangle)
                 reach = 1e30
-                from = sub3(c, scale3(unit3(l.direction), rad + 1.0))
+                from = dmaps[sl].2
+                rect = dmaps[sl].3
             }
+            var axes: f64[][] = []
             for fi in 0..6 {
                 if fi < faces.len() {
                     let (vp, ax) = faces[fi]
-                    mats = mats + vp
+                    for x in vp { mats.push(x) }
                     // (the face's clip space scaled into its tile: column fi, row sl)
-                    let u = self.atlas_u[sl * 6 + fi]
-                    u.write(vp + [1.0 / 6.0, 1.0 / (rows as f64), (2.0 * (fi as f64) + 1.0) / 6.0 - 1.0, 1.0 - (1.0 + 2.0 * (sl as f64)) / (rows as f64)])
-                    jobs.push((u, k, ax, if faces.len() == 6 { 1.0 } else { 0.0 }, from, reach))
+                    self.atlas_u[sl * 6 + fi].write(vp + [1.0 / 6.0, 1.0 / (rows as f64), (2.0 * (fi as f64) + 1.0) / 6.0 - 1.0, 1.0 - (1.0 + 2.0 * (sl as f64)) / (rows as f64)])
+                    axes.push(ax)
                 } else {
-                    mats = mats + [0.0; 16]
+                    for _ in 0..16 { mats.push(0.0) }
                 }
             }
+            jobs.push((sl, k, axes, faces.len() == 6, from, reach, rect))
         }
-        self.ls_u.write(pos + prm + slot_of + [6.0, max(rows, 1) as f64, 0.0, 0.0] + mats)
+        self.light_map_halves = halves
+        self.ls_u.write(head + prm + slot_of + [6.0, max(rows, 1) as f64, 0.0, 0.0] + mats)
         if jobs.len() == 0 { return }
-        // (each object's bounding sphere, to leave out the lights and faces it cannot be seen in)
-        var spheres: (f64[], f64)[] = []
-        for i in 0..self.objects.len() { spheres.push(self.bounds(i)) }
-        // (the objects within each light's reach, found once per light)
-        var near: map<i64, i64[]> = {}
-        for (u, k, ax, cube, lp, reach) in jobs {
-            if k in near { continue }
-            var ids: i64[] = []
-            for (oi, ob) in self.objects.enumerate() {
-                if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
-                let (c, rad) = spheres[oi]
-                if length3(sub3(c, lp)) - rad <= reach { ids.push(oi) }
-            }
-            near[k] = ids
-        }
-        // (what each face draws: the objects whose sphere is in the face's pyramid)
+        // (what each face draws: the objects within the light's reach whose sphere is in the
+        // face's pyramid, in the order of the faces, then of the objects)
+        var can: bool[] = []
+        for ob in self.objects { can.push(ob.visible && ob.mat.alpha_mode != "BLEND" && !ob.geo.points) }
         var draws: (any, i64)[] = []
-        for (u, k, ax, cube, lp, reach) in jobs {
-            for oi in near[k] {
-                let (c, rad) = spheres[oi]
-                let d = sub3(c, lp)
-                let along = dot3(d, ax)
-                if along + rad < 0.0 { continue }
-                if cube > 0.5 {
-                    // (outside the face's pyramid: across it farther than along it)
-                    let side = sub3(d, scale3(ax, along))
-                    let lim = along * 1.02 + rad * 1.4143
-                    if abs(side[0]) > lim || abs(side[1]) > lim || abs(side[2]) > lim { continue }
+        for (sl, k, axes, cube, lp, reach, rect) in jobs {
+            let nf = axes.len()
+            var per: i64[][] = []
+            for _ in 0..nf { per.push([]) }
+            for oi in 0..self.objects.len() {
+                if !can[oi] { continue }
+                let dx = sp[oi * 4] - lp[0]
+                let dy = sp[oi * 4 + 1] - lp[1]
+                let dz = sp[oi * 4 + 2] - lp[2]
+                let rad = sp[oi * 4 + 3]
+                if sqrt(dx * dx + dy * dy + dz * dz) - rad > reach { continue }
+                if cube {
+                    // (a cube's faces look along +x, -x, +y, -y, +z, -z: across a face is the
+                    // other two axes; outside its pyramid: across it farther than along it)
+                    let sr = rad * 1.4143
+                    let ax = abs(dx)
+                    let ay = abs(dy)
+                    let az = abs(dz)
+                    // (the faces' limits across: along * 1.02 + rad * 1.4143, along each way)
+                    let lxp = dx * 1.02 + sr
+                    let lxn = sr - dx * 1.02
+                    let lyp = dy * 1.02 + sr
+                    let lyn = sr - dy * 1.02
+                    let lzp = dz * 1.02 + sr
+                    let lzn = sr - dz * 1.02
+                    if dx + rad >= 0.0 && ay <= lxp && az <= lxp { per[0].push(oi) }
+                    if rad - dx >= 0.0 && ay <= lxn && az <= lxn { per[1].push(oi) }
+                    if dy + rad >= 0.0 && ax <= lyp && az <= lyp { per[2].push(oi) }
+                    if rad - dy >= 0.0 && ax <= lyn && az <= lyn { per[3].push(oi) }
+                    if dz + rad >= 0.0 && ax <= lzp && ay <= lzp { per[4].push(oi) }
+                    if rad - dz >= 0.0 && ax <= lzn && ay <= lzn { per[5].push(oi) }
+                } else {
+                    let a0 = axes[0]
+                    if dx * a0[0] + dy * a0[1] + dz * a0[2] + rad < 0.0 { continue }
+                    if rect.len() >= 9 {
+                        // (a directional light's map: the sphere across the light misses it)
+                        let x = sp[oi * 4] * rect[3] + sp[oi * 4 + 1] * rect[4] + sp[oi * 4 + 2] * rect[5]
+                        let y = sp[oi * 4] * rect[6] + sp[oi * 4 + 1] * rect[7] + sp[oi * 4 + 2] * rect[8]
+                        if abs(x - rect[0]) > rect[2] + rad || abs(y - rect[1]) > rect[2] + rad { continue }
+                    }
+                    per[0].push(oi)
                 }
-                draws.push((u, oi))
+            }
+            for fi in 0..nf {
+                let u = self.atlas_u[sl * 6 + fi]
+                for oi in per[fi] { draws.push((u, oi)) }
             }
         }
         self.light_shadow_draws = draws.len()
@@ -1614,9 +2056,9 @@ impl Renderer {
             for (u, oi) in draws {
                 let ob = me.objects[oi]
                 if ob.mat.alpha_mode == "MASK" {
-                    fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)])
+                    fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, groups: [[u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)], [ob.morph_tex ?? me.no_morph]])
                 } else {
-                    fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints])
+                    fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, groups: [[u, ob.uniforms, ob.joints], [ob.morph_tex ?? me.no_morph]])
                 }
             }
         }
@@ -1650,17 +2092,17 @@ impl Renderer {
         return fallback
     }
 
-    fn binds(self, ob: Object) -> any[] {
+    fn binds(self, ob: Object) -> any[][] {
         let m = ob.mat
         let sm = self.shadow_maps
         let k = sm.len()
-        return [self.frame_u, ob.uniforms, ob.joints,
+        return [[self.frame_u, ob.uniforms, ob.joints,
             m.base_texture ?? self.white, m.metal_rough_texture ?? self.white, m.normal_texture ?? self.flat_normal,
             m.occlusion_texture ?? self.white, m.emissive_texture ?? self.white, self.sampler_of(m, 0),
             sm[0], sm[min(1, k - 1)], sm[min(2, k - 1)], sm[min(3, k - 1)], self.cmp,
             self.env.irradiance, self.env.specular, self.lut, self.env_sampler, self.clamp_sampler,
             self.sampler_of(m, 1), self.sampler_of(m, 2), self.sampler_of(m, 3), self.sampler_of(m, 4),
-            self.atlas, self.ls_u]
+            self.atlas, self.ls_u], [ob.morph_tex ?? self.no_morph]]
     }
 
     /// Draw everything in frame `f` (of the renderer's surface): opaque things first, then
@@ -1675,12 +2117,12 @@ impl Renderer {
                 blended.push((length3(sub3(c, eye)), ob))
                 continue
             }
-            let p = if ob.mat.double_sided { self.opaque_two } else if mirrored(ob.model) { self.opaque_mirror } else { self.opaque }
-            f.draw(p, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: ob.binding ?? self.binds(ob))
+            let p = if ob.geo.points { self.points_pipe } else if ob.mat.double_sided { self.opaque_two } else if mirrored(ob.model) { self.opaque_mirror } else { self.opaque }
+            f.draw(p, vertices: [ob.geo.vertices], indices: ob.geo.indices, groups: ob.binding ?? self.binds(ob))
         }
         blended.sort_by_key(|x| -x.0)
         for (_, ob) in blended {
-            f.draw(self.blend, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: ob.binding ?? self.binds(ob))
+            f.draw(if ob.geo.points { self.points_blend } else { self.blend }, vertices: [ob.geo.vertices], indices: ob.geo.indices, groups: ob.binding ?? self.binds(ob))
         }
     }
 
@@ -1697,8 +2139,8 @@ impl Renderer {
         let me = self
         self.mask_surface.frame(clear: [0.0, 0.0, 0.0, 1.0]) { fr ->
             for ob in me.objects {
-                if !ob.visible { continue }
-                fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [me.frame_u, ob.uniforms, ob.joints])
+                if !ob.visible || ob.geo.points { continue }
+                fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, groups: [[me.frame_u, ob.uniforms, ob.joints], [ob.morph_tex ?? me.no_morph]])
             }
         }
         return self.mask_surface
@@ -1722,11 +2164,11 @@ impl Renderer {
         let me = self
         self.depth_surface.frame { fr ->
             for ob in me.objects {
-                if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
+                if !ob.visible || ob.mat.alpha_mode == "BLEND" || ob.geo.points { continue }
                 if ob.mat.alpha_mode == "MASK" {
-                    fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)])
+                    fr.draw(cut, vertices: [ob.geo.vertices], indices: ob.geo.indices, groups: [[u, ob.uniforms, ob.joints, ob.mat.base_texture ?? me.white, me.sampler_of(ob.mat, 0)], [ob.morph_tex ?? me.no_morph]])
                 } else {
-                    fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints])
+                    fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, groups: [[u, ob.uniforms, ob.joints], [ob.morph_tex ?? me.no_morph]])
                 }
             }
         }
@@ -1756,13 +2198,14 @@ impl Renderer {
         let mpipe = self.motion_morph_pipe
         let u = self.motion_u
         let obs = self.objects
+        let nm = self.no_morph
         self.motion_surface.frame(clear: [0.0, 0.0, 0.0, 0.0]) { fr ->
             for ob in obs {
-                if !ob.visible || ob.mat.alpha_mode == "BLEND" { continue }
+                if !ob.visible || ob.mat.alpha_mode == "BLEND" || ob.geo.points { continue }
                 if ob.prev_pos != None {
                     fr.draw(mpipe, vertices: [ob.geo.vertices, ob.prev_pos], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.prev_joints])
                 } else {
-                    fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, bind: [u, ob.uniforms, ob.joints, ob.prev_joints])
+                    fr.draw(pipe, vertices: [ob.geo.vertices], indices: ob.geo.indices, groups: [[u, ob.uniforms, ob.joints, ob.prev_joints], [ob.morph_tex ?? nm]])
                 }
             }
         }

@@ -176,8 +176,11 @@ fn pos(c: u32) -> vec3f {
 // is in, that cell's nearest core cell and that core's motion; then the same at the point moved
 // back by the motion over t (where the storm is then, seen from the storm's frame): the
 // distance from that point to the nearest core cell's box (0 inside it) and the core's label.
+// With a motions table (stride 7: vx vy west south east north known) the motion is blended
+// from every core with one by inverse distance to its box and the point followed back along
+// it (q = p - v(q) t, `iterations` times), as storm.route.motion_at / near_cpu.
 const QUERY: str = r"""
-// prm: nx ny nz points | geo: dx dy dz x0 y0 z0
+// prm: nx ny nz points stride iterations rows | geo: dx dy dz x0 y0 z0 floor power
 @group(0) @binding(0) var<storage, read> prm: array<u32>;
 @group(0) @binding(1) var<storage, read> geo: array<f32>;
 @group(0) @binding(2) var<storage, read> near: array<u32>;
@@ -200,6 +203,21 @@ fn centre(c: u32) -> vec3f {
     let ny = prm[1];
     return vec3f(geo[3] + f32(c % nx) * geo[0], geo[4] + f32((c / nx) % ny) * geo[1], geo[5] + f32(c / (nx * ny)) * geo[2]);
 }
+fn blended(q: vec2f) -> vec2f {
+    var sw = 0.0;
+    var sv = vec2f(0.0);
+    for (var l = 1u; l < prm[6]; l = l + 1u) {
+        let r = 7u * l;
+        if (vel[r + 6u] < 0.5) { continue; }
+        let d2 = max(vec2f(vel[r + 2u], vel[r + 3u]) - q, vec2f(0.0)) + max(q - vec2f(vel[r + 4u], vel[r + 5u]), vec2f(0.0));
+        let d = max(length(d2), geo[6]);
+        let w = pow(d, -geo[7]);
+        sw = sw + w;
+        sv = sv + w * vec2f(vel[r], vel[r + 1u]);
+    }
+    if (sw <= 0.0) { return vec2f(0.0); }
+    return sv / sw;
+}
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) nw: vec3u) {
     let q = id.x + id.y * nw.x * 64u;
     if (q >= prm[3]) { return; }
@@ -207,8 +225,16 @@ fn centre(c: u32) -> vec3f {
     let t = pts[4u * q + 3u];
     let s = near[cell_of(p)];
     if (s == NONE) { out[2u * q] = 3.0e38; out[2u * q + 1u] = 0.0; return; }
-    let l = lab[s];
-    let back = p - vec3f(vel[2u * l] * t, vel[2u * l + 1u] * t, 0.0);
+    var back = p;
+    if (prm[4] >= 7u) {
+        for (var n = 0u; n < prm[5]; n = n + 1u) {
+            let v = blended(back.xy);
+            back = vec3f(p.xy - v * t, p.z);
+        }
+    } else {
+        let l = lab[s];
+        back = p - vec3f(vel[2u * l] * t, vel[2u * l + 1u] * t, 0.0);
+    }
     let s2 = near[cell_of(back)];
     let half = vec3f(geo[0], geo[1], geo[2]) * 0.5;
     let d = max(abs(back - centre(s2)) - half, vec3f(0.0));
@@ -316,10 +342,13 @@ impl Field {
 
     /// For each point of `points` (f32 [P, 4]: x, y, z metres in the grid's frame, t seconds
     /// ahead) how far (metres) it is from the nearest core where that core will be after t
-    /// (moved by its label's motion in `velocities`, f32 [labels + 1, 2], m/s east and north; 0
-    /// inside a core cell), and that core's label: f32 [P, 2]. `labels` is i64 [nz, ny, nx]
-    /// (`label` or `t.label`) or a gfx u32 buffer of the same.
-    pub fn query(self, points: tensor, labels: any, velocities: tensor) -> tensor {
+    /// (0 inside a core cell), and that core's label: f32 [P, 2]. `velocities` is either
+    /// `Tracker.velocities()` (f32 [labels + 1, 2], m/s east and north: the point takes the
+    /// motion of the core nearest it now) or `Tracker.motions(cores)` ([labels + 1, 7]: the
+    /// motion is blended from the cores with one, each weighted 1 / max(d, `floor`)^`power` by
+    /// its box's distance d, and the point followed back along it `iterations` times).
+    /// `labels` is i64 [nz, ny, nx] (`label` or `t.label`) or a gfx u32 buffer of the same.
+    pub fn query(self, points: tensor, labels: any, velocities: tensor, iterations: i64 = 6, floor: f64 = 1000.0, power: f64 = 2.0) -> tensor {
         let p = points.shape[0]
         let o = self.g.origin()
         let lab = if type_of(labels).starts_with("tensor") { gfx.buffer(labels.reshape([self.cells]).to(i64), type: "u32") } else { labels }
@@ -327,9 +356,10 @@ impl Field {
         let groups = (p + 63) / 64
         let gx = min(groups, 32768)
         let gy = (groups + gx - 1) / gx
+        let stride = velocities.shape[1]
         gfx.dispatch(pipe(QUERY), groups: [gx, gy, 1], bind: [
-            u32s([self.g.nx, self.g.ny, self.g.nz, p]),
-            f32s([self.g.dx, self.g.dy, self.g.dz, o[0], o[1], o[2]]),
+            u32s([self.g.nx, self.g.ny, self.g.nz, p, stride, max(1, iterations), velocities.shape[0]]),
+            f32s([self.g.dx, self.g.dy, self.g.dz, o[0], o[1], o[2], floor, power]),
             self.near, lab,
             gfx.buffer(velocities.to(f32).reshape([velocities.numel()]), type: "f32"),
             gfx.buffer(points.to(f32).reshape([4 * p]), type: "f32"),

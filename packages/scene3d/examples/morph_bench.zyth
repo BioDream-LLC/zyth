@@ -1,0 +1,92 @@
+// The cost of morph targets whose weights change every frame (item 140), off screen at
+// 1280 x 720:
+//   zyth run examples/morph_bench.zyth
+// A grid of N vertices (a wavy sheet) with 8 targets, each moving positions and normals, its
+// weights changed every frame. On the CPU as scene3d.model did before (the targets added in
+// Zyth as `Gltf.morphed` does, the vertices interleaved and written through `Renderer.morph`)
+// and on the GPU (`morph_targets` once, then `morph_weights` each frame). Each figure is the time
+// of 30 frames (weights, prepare, draw, motion vectors) ended by reading the picture back,
+// divided by 30, minus one read-back alone.
+use zyth.gfx
+use zyth.time
+use scene3d.pbr.{Renderer, Camera, Environment, material, geometry}
+
+print("~adapter: {gfx.adapter()}")
+let W = 1280
+let H = 720
+let hdr = gfx.surface(width: W, height: H, format: "rgba16f")
+var t0 = time.now()
+hdr.read()
+let read_ms = (time.now() - t0) * 1000.0
+let T = 8
+let cam = Camera { eye: [0.0, 1.2, 2.2], target: [0.0, 0.0, 0.0], fov: 0.9, aspect: 1280.0 / 720.0, near: 0.05, far: 100.0 }
+for side in [32, 100, 224] {
+    let n = side * side
+    var pos: f64[] = []
+    var nor: f64[] = []
+    var idx: i64[] = []
+    for j in 0..side {
+        for i in 0..side {
+            for c in [(i as f64) / ((side - 1) as f64) - 0.5, 0.0, (j as f64) / ((side - 1) as f64) - 0.5] { pos.push(c) }
+            for c in [0.0, 1.0, 0.0] { nor.push(c) }
+        }
+    }
+    for j in 0..side - 1 {
+        for i in 0..side - 1 {
+            let k = j * side + i
+            for c in [k, k + side + 1, k + 1, k, k + side, k + side + 1] { idx.push(c) }
+        }
+    }
+    var tp: f64[][] = []
+    var tn: f64[][] = []
+    for t in 0..T {
+        var p: f64[] = []
+        var q: f64[] = []
+        for v in 0..n {
+            let x = pos[v * 3]
+            let z = pos[v * 3 + 2]
+            let a = (t as f64 + 1.0) * 3.0
+            for c in [0.0, 0.05 * sin(a * x + z), 0.0] { p.push(c) }
+            for c in [-0.05 * a * cos(a * x + z), 0.0, -0.05 * cos(a * x + z)] { q.push(c) }
+        }
+        tp.push(p)
+        tn.push(q)
+    }
+    for gpu in [false, true] {
+        var r = Renderer.new(hdr, cascades: 0)
+        r.sun([0.3, 1.0, 0.2], intensity: 3.0)
+        r.environment(Environment.uniform([0.2, 0.2, 0.2]))
+        let k = r.add(geometry(pos, idx, normals: nor), material(base_color: [0.8, 0.5, 0.3, 1.0], roughness: 0.5, double_sided: true))
+        if gpu { r.morph_targets(k, tp, normals: tn) }
+        for f in 0..33 {
+            if f == 3 {
+                hdr.read()
+                t0 = time.now()
+            }
+            var w: f64[] = []
+            for t in 0..T { w.push(0.5 + 0.5 * sin(0.3 * (f as f64) + (t as f64))) }
+            if gpu {
+                r.morph_weights(k, w)
+            } else {
+                // (as Gltf.morphed and scene3d.model's morph_vertices do)
+                var p = pos
+                var q = nor
+                for t in 0..T {
+                    if w[t] == 0.0 { continue }
+                    for i in 0..p.len() { p[i] += w[t] * tp[t][i] }
+                    for i in 0..q.len() { q[i] += w[t] * tn[t][i] }
+                }
+                let v = gfx.interleave([[p, 3, [0.0, 0.0, 0.0]], [q, 3, [0.0, 1.0, 0.0]], [[], 2, [0.0, 0.0]], [[], 2, [0.0, 0.0]],
+                    [[], 4, [1.0, 0.0, 0.0, 1.0]], [[], 4, [1.0, 1.0, 1.0, 1.0]], [[], 4, [0.0, 0.0, 0.0, 0.0]], [[], 4, [0.0, 0.0, 0.0, 0.0]]], n)
+                r.morph(k, v, p)
+            }
+            r.prepare(cam)
+            let me = r
+            hdr.frame { g -> me.draw(g) }
+            let _ = r.motion()
+        }
+        hdr.read()
+        let ms = round(max((time.now() - t0) * 1000.0 / 30.0 - read_ms / 30.0, 0.0), 2)
+        print("{n} vertices, {T} targets moving positions and normals, weights changed every frame, morphed on the {if gpu { "GPU" } else { "CPU" }}: {ms} ms a frame")
+    }
+}

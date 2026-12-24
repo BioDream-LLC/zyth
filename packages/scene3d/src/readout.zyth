@@ -69,7 +69,9 @@ impl Readout {
         var total = 0.0
         for p in t {
             let who = self.names.get(str(p["surface"])) ?? "surface {p["surface"]}"
-            let key = if p["kind"] == "compute" { "{who} compute" } else if p["index"] == 0 { who } else { "{who} pass {p["index"] + 1}" }
+            // (a pass named by its draws, `f.name("aircraft")`, is shown by that name)
+            let nm = p.get("name") ?? ""
+            let key = if p["kind"] == "compute" { "{who} compute" } else if nm != "" { "{who} {nm}" } else if p["index"] == 0 { who } else { "{who} pass {p["index"] + 1}" }
             let old = self.passes.get(key) ?? p["ms"]
             self.passes[key] = old + self.smooth * (p["ms"] - old)
             total += p["ms"]

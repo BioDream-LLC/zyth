@@ -1,0 +1,105 @@
+// The checks of nexrad.gpu against nexrad.grid (STATUS item 201), shared by tests/gpu_grid.zyth
+// (natively) and tests/gpu_grid_page.zyth (in a page, `zyth build --target web`): `checks(vols)`
+// prints the same lines on both. Lines starting with `~` are timings (not compared).
+use nexrad.{Volume, Sweep, Moment}
+use nexrad.grid.{box, to_grid_cpu}
+use nexrad.gpu.{to_grid, texture, to_bricks}
+
+/// How two grids differ: cells with a value in one only, the largest and the mean difference
+/// where both have one, and how many differ by more than `tol`.
+pub fn diff(a: tensor, b: tensor, tol: f64) -> map<str, f64> {
+    let x = a.to(f64)
+    let y = b.to(f64)
+    let ox = x == x
+    let oy = y == y
+    let both = ox & oy
+    let d = (x - y).abs().where(both, 0.0)
+    let nb = both.to(i64).sum().item()
+    return {
+        "cells": ox.to(i64).sum().item() as f64,
+        "one_only": (ox != oy).to(i64).sum().item() as f64,
+        "max": d.max().item(),
+        "mean": d.sum().item() / max(nb, 1) as f64,
+        "over": (d > tol).to(i64).sum().item() as f64,
+    }
+}
+
+// each gate at its own radial's elevation (radials of the first sweep at 0.8 degrees east
+// of north-south, 0.2 west): the GPU as the CPU
+fn wandering() -> Volume {
+    var sweeps: Sweep[] = []
+    let n = 360
+    let ng = 400
+    for (k, el) in [0.5, 1.5].enumerate() {
+        let az = tensor.arange(n).to(f64) + 0.5
+        let els = if k == 0 { (tensor.zeros(n).to(f64) + 0.8).where(az < 180.0, 0.2) } else { tensor.zeros(n).to(f64) + el }
+        let codes = (tensor.zeros(n, ng).to(i64) + (if k == 0 { 12 } else { 22 })).to(u16)
+        let ones = tensor.zeros(n).to(f64) + 1.0
+        var ms: map<str, Moment> = {}
+        ms["REF"] = Moment { name: "REF", gates: ng, first: 1000.0, spacing: 500.0, word: 16, scale: 1.0, offset: 2.0, radials: n, codes: codes, scales: ones, offsets: ones * 2.0 }
+        sweeps.push(Sweep { index: k, number: k + 1, message: 31, radials: n, elevation: el, fixed_angle: el, azimuths: az, elevations: els, times: tensor.zeros(n).to(i64), status: tensor.zeros(n).to(i64) + 1, az_spacing: 1.0, sector: 1, nyquist: 0.0, unambiguous_range: 466000.0, moments: ms })
+    }
+    return Volume { version: "AR2V0006.", volume: "001", site: "TEST", time: 0.0, lat: 47.0, lon: -123.0, height: 60.0, feedhorn: 40.0, vcp_number: 0, vcp: None, status: None, sweeps: sweeps, messages: {} }
+}
+/// Prints the checks' lines for two volumes (KATX and KLGX of tests/data).
+pub fn checks(vols: Volume[]) -> Result<(), str> {
+    let g = box(47.66, -123.30, nx: 150, ny: 150, nz: 3, dx: 2000.0, dz: 500.0, z0: 500.0)
+    for method in ["nearest", "linear"] {
+        for blend in ["distance", "nearest"] {
+            let t0 = time.now()
+            let gpu = to_grid(vols, "REF", g, method: method, blend: blend)?
+            let t1 = time.now()
+            let cpu = to_grid_cpu(vols, "REF", g, method: method, blend: blend)?
+            let t2 = time.now()
+            let d = diff(gpu, cpu, 0.1)
+            let n = d["cells"]
+            // f32 against f64: a cell on the edge of a gate or a beam may fall either way, and a
+            // real GPU's sin and atan2 are less exact than the CPU's (on the RTX through OpenGL a
+            // fifth of the cells differ by over 0.01 dBZ, the mean by 0.007)
+            print("{method}/{blend}: {n > 20000.0} cells, in one only under 0.5%: {d["one_only"] < 0.005 * n}, differing by more than 0.1 dBZ under 0.5%: {d["over"] < 0.005 * n}, mean difference under 0.01 dBZ: {d["mean"] < 0.01}")
+            print("~ {method}/{blend}: {n} cells, {d}, GPU {t1 - t0} s, CPU {t2 - t1} s")
+        }
+    }
+
+    // the texture scene3d's Volume takes
+    let t = texture(to_grid(vols, "REF", g)?)
+    print("texture {t.width} x {t.height} x {t.depth} {t.format}")
+
+    let gw = box(47.0, -123.0, nx: 41, ny: 41, nz: 12, dx: 1250.0, dz: 100.0, z0: 100.0)
+    let wg = to_grid([wandering()], "REF", gw)?
+    let wc = to_grid_cpu([wandering()], "REF", gw)?
+    let dw = diff(wg, wc, 0.01)
+    print("radials at their own elevations: GPU as CPU in over 99.5% of cells: {dw["over"] + dw["one_only"] < 0.005 * dw["cells"]}")
+    print("~ wandering radials: {dw}")
+
+    // straight into bricks, 8 levels at a time, on the GPU and on the CPU
+    let gb = box(47.66, -123.30, nx: 150, ny: 150, nz: 20, dx: 2000.0, dz: 500.0, z0: 500.0)
+    let tb0 = time.now()
+    let bg = to_bricks(vols, "REF", gb, slab: 8)?
+    let tb1 = time.now()
+    let bc = to_bricks(vols, "REF", gb, slab: 8, on: "cpu")?
+    let tb2 = time.now()
+    let dense = to_grid_cpu(vols, "REF", gb)?
+    var same = 0
+    var tried = 0
+    var kept = 0
+    for z in [0, 1, 2, 5, 9, 13] {
+        for y in [10, 40, 75, 100, 140] {
+            for x in [5, 30, 60, 75, 90, 120, 149] {
+                let d = dense[z, y, x].item()
+                let v = bc.value(x, y, z)
+                tried += 1
+                if d == d {
+                    // r8: dBZ in 0.5 dB steps
+                    if v != None && abs(v.unwrap() - d) <= 0.25 + 1.0e-6 { same += 1 }
+                } else if v == None { same += 1 }
+            }
+        }
+    }
+    let cg = bg.count()
+    let cc = bc.count()
+    print("bricks: GPU and CPU keep the same bricks: {cg["bricks"] == cc["bricks"]}, fewer than the dense box's: {cc["bricks"] < cc["of"]}, cells as the dense grid (to 0.25 dB): {same == tried}")
+    let fb = bg.finish()
+    print("~ bricks: {cc["bricks"]} of {cc["of"]} kept (GPU {cg["bricks"]}), {same} of {tried} cells checked equal, GPU {tb1 - tb0} s, CPU {tb2 - tb1} s, textures {fb["bytes"]} bytes against {fb["dense_bytes"]} dense")
+    return Ok(())
+}

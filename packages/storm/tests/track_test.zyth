@@ -3,7 +3,7 @@
 // C splits into two that drift apart, D and E come together and merge; F appears late.
 // Also storm.route's CPU query on the same storms (where a flight meets one as it moves).
 use storm.{grid, Grid, cores, tracker, Tracker}
-use storm.route.{points, nearest_cpu, near_cpu, hazards}
+use storm.route.{points, nearest_cpu, near_cpu, hazards, motion_at}
 use geo.routes.{ahead, distances, bearings, destinations}
 use geo.{destination, bearing, distance}
 
@@ -159,4 +159,101 @@ fn flights_meet_storms_where_they_will_be() {
     assert(h.len() == 1 && h[0].flight == 0 && h[0].label == a.label, "{h}")
     // the flight (from x = -50 km at 100 m/s) meets A's west edge (-22.5 km + 15 t) at t = 324 s
     assert(h[0].t >= 180.0 && h[0].t <= 420.0, "met at {h[0].t} s")
+}
+
+/// Two storms on the line y = 0: P from x = -40 km east at 30 m/s (radius 4 km), Q standing
+/// still at x = 12 km (radius 3 km).
+fn two(gg: Grid, n: i64) -> tensor {
+    let t = (n as f64) * 300.0
+    var f = tensor.zeros(gg.nz, gg.ny, gg.nx).to(f64) + 10.0
+    f = f.maximum(blob(gg, -40000.0 + 30.0 * t, 0.0, 4000.0, 4000.0))
+    f = f.maximum(blob(gg, 12000.0, 0.0, 4000.0, 3000.0))
+    return f.to(f32)
+}
+
+@test
+fn the_motion_between_cores_is_blended() {
+    let gg = g()
+    var tr = tracker(gg)
+    var c = cores(two(gg, 0), gg)
+    for n in 0..3 {
+        c = cores(two(gg, n), gg)
+        tr.update(c, (n as f64) * 300.0)
+    }
+    let m = tr.motions(c)
+    assert(m.shape == [c.labels.max().item() as i64 + 1, 7], "shape {m.shape}")
+    let p = tr.tracks.min_by(|t| t.x)
+    let q = tr.tracks.max_by(|t| t.x)
+    assert(abs(p.vx - 30.0) < 1.0 && abs(q.vx) < 0.5 && m[p.label, 6].item() == 1.0, "P {p.vx}, Q {q.vx}")
+    // P is at x = -22 km now (box -26 .. -18 km), Q's box -9 .. 15 km
+    let v = motion_at(m, tensor.from([-22000.0, 12000.0, -4000.0, 0.0, 60000.0], f64), tensor.from([0.0, 0.0, 0.0, 0.0, 0.0], f64))
+    let vx = v[0].tolist()
+    // inside P: P's motion (Q 27 km off weighs 1/729); inside Q: none; halfway between the
+    // boxes (5 km from each): the mean; nearer Q: mostly Q's; far off: weighted to the nearer
+    assert(vx[0] > 29.5 && abs(vx[1]) < 0.5 && abs(vx[2] - 15.0) < 1.5 && vx[3] < 15.0 && vx[3] > 3.0 && vx[4] < 15.0, "blended {vx}")
+    assert(v[1].abs().max().item() < 0.5, "north {v[1].tolist()}")
+    // a point at x = 0 is 9 km from Q and 18 km from P now; in 10 minutes P (18 km on) is on it.
+    // The nearest core's motion (Q's, none) says 9 km; the blended motion followed back says 0.
+    let near = nearest_cpu(two(gg, 2), gg, threshold: 50.0)
+    let pts = tensor.from([[0.0, 0.0, 4500.0, 600.0], [0.0, 0.0, 4500.0, 0.0], [-60000.0, 0.0, 4500.0, 600.0]], f64).to(f32)
+    let old = near_cpu(gg, near, pts, c.labels, tr.velocities())
+    let new = near_cpu(gg, near, pts, c.labels, m)
+    let o = old.select(1, 0).tolist()
+    let w = new.select(1, 0).tolist()
+    assert(o[0] > 7000.0 && w[0] < 1500.0 && (new[0, 1].item() as i64) == p.label, "nearest's motion {o[0]} m, blended {w[0]} m (core {new[0, 1].item()}, P is {p.label})")
+    // now (t = 0) both say the same; behind P (x = -60 km, 34 km off now) it has moved away (the
+    // blend there is mostly P's motion)
+    assert(abs(o[1] - w[1]) < 1.0 && w[2] > 40000.0, "now {o[1]} {w[1]}, behind {w[2]}")
+}
+
+/// Two storms A (x = 0.5 km) and B (x = -7.5 km) seen once, then two new cores X (x = -2.5 km)
+/// and Y (x = 6 km), none overlapping: linking the best pair first (A to X, 3 km) leaves B the
+/// 13.5 km jump to Y; the best total links A to Y (5.5 km) and B to X (5 km).
+fn pairs(gg: Grid, n: i64) -> tensor {
+    var f = tensor.zeros(gg.nz, gg.ny, gg.nx).to(f64) + 10.0
+    let xs = if n == 0 { [500.0, -7500.0] } else { [6000.0, -2500.0] }
+    for x in xs { f = f.maximum(blob(gg, x, 500.0, 4500.0, 1500.0)) }
+    return f.to(f32)
+}
+
+@test
+fn optimal_assignment_beats_greedy_links() {
+    let gg = g()
+    var best = tracker(gg)
+    var greedy = tracker(gg, assign: "greedy")
+    for n in 0..2 {
+        best.update(cores(pairs(gg, n), gg), (n as f64) * 300.0)
+        greedy.update(cores(pairs(gg, n), gg), (n as f64) * 300.0)
+    }
+    // (raster order: B, further west, is track 1, A track 2)
+    let a = best.get(2).unwrap()
+    let b = best.get(1).unwrap()
+    assert(abs(a.path[0][1] - 500.0) < 300.0 && abs(b.path[0][1] + 7500.0) < 300.0 && a.scans == 2 && b.scans == 2, "first positions {a.path[0]} {b.path[0]}")
+    assert(abs(a.x - 6000.0) < 300.0 && abs(b.x + 2500.0) < 300.0, "optimal: A to {a.x}, B to {b.x}")
+    let ga = greedy.get(2).unwrap()
+    let gb = greedy.get(1).unwrap()
+    assert(abs(ga.x + 2500.0) < 300.0 && abs(gb.x - 6000.0) < 300.0, "greedy: A to {ga.x}, B to {gb.x}")
+}
+
+/// Two touching storms (peaks 62 and 66 dBZ, 7 km apart): one core above 50 dBZ, two when
+/// split at 58 dBZ.
+@test
+fn touching_cores_are_split_by_watershed() {
+    let gg = g()
+    var f = tensor.zeros(gg.nz, gg.ny, gg.nx).to(f64) + 10.0
+    f = f.maximum(blob(gg, -3500.0, 0.0, 4000.0, 5000.0, peak: 62.0))
+    f = f.maximum(blob(gg, 3500.0, 0.0, 4000.0, 5000.0, peak: 66.0))
+    // and a lone weak one with no seed
+    f = f.maximum(blob(gg, 0.0, 30000.0, 4000.0, 2500.0, peak: 54.0))
+    let one = cores(f.to(f32), gg)
+    let two = cores(f.to(f32), gg, split: Some(58.0))
+    assert(one.cores.len() == 2 && two.cores.len() == 3, "{one.cores.len()} cores without splitting, {two.cores.len()} with")
+    let left = two.cores.min_by(|c| c.x)
+    let right = two.cores.filter(|c| c.y < 10000.0).max_by(|c| c.x)
+    assert(left.x < -1500.0 && right.x > 1500.0 && abs(left.max - 62.0) < 1.0 && abs(right.max - 66.0) < 1.0, "split cores at {left.x} and {right.x}, peaks {left.max} and {right.max}")
+    // every cell of the joined core went to one of the two
+    let joined = one.cores.filter(|c| c.y < 10000.0)[0]
+    assert(left.cells + right.cells == joined.cells, "{left.cells} + {right.cells} cells of {joined.cells}")
+    // the two seeds meet halfway (both storms are 5 km wide at 50 dBZ)
+    assert(left.cells == right.cells, "{left.cells} and {right.cells} cells")
 }

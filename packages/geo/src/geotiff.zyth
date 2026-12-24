@@ -1,0 +1,311 @@
+//! GeoTIFF rasters (STATUS item 210): baseline TIFF 6.0 as elevation and imagery files are
+//! written (the AWS open data `geotiff` elevation tiles, GDAL's and rasterio's output), read
+//! into a tensor with the georeferencing.
+//!
+//!     use geo.geotiff.{read}
+//!     let g = read(fs.read_bytes("10_163_395.tif")?)?
+//!     print(g.width, g.height, g.dtype, g.epsg, g.nodata)   // 512 512 int16 3857 Some(-32768.0)
+//!     let h = g.values                                       // f64 [512, 512] metres
+//!
+//! Read: little- and big-endian classic TIFF (not BigTIFF), the first image (IFD), strips or
+//! tiles, chunky samples (`PlanarConfiguration` 1), no compression (1), Deflate (8 and 32946,
+//! zlib streams) and PackBits (32773); predictors 1 (none), 2 (horizontal differences, on
+//! integers) and 3 (floating point: bytes split by significance and differenced, as GDAL
+//! writes them); unsigned and signed integers of 8, 16 and 32 bits and floats of 32 and 64
+//! bits. GeoTIFF keys: `ModelPixelScale` and `ModelTiepoint` give the transform (the outer
+//! corner of the first pixel and the pixel size; y grows downward, so `dy` is negative),
+//! `ProjectedCSTypeGeoKey` or `GeographicTypeGeoKey` the EPSG code, GDAL's `GDAL_NODATA`
+//! tag the missing value. Not read: LZW and JPEG compression, planar (separate) bands,
+//! `ModelTransformation` with rotation, other IFDs (overviews).
+use zyth.gzip
+
+/// A raster read from a GeoTIFF.
+pub struct GeoTiff {
+    width: i64,
+    height: i64,
+    /// samples per pixel (1 for elevation)
+    bands: i64,
+    /// "uint8", "int16", "float32", ...
+    dtype: str,
+    /// f64 [height, width] (or [height, width, bands])
+    values: any,
+    /// [x of the west edge, pixel width, y of the north edge, -pixel height], in the CRS's units
+    transform: f64[],
+    /// EPSG code of the CRS (0 when the file does not say)
+    epsg: i64,
+    nodata: ?f64,
+    /// TIFF tags read, by number: their values (numbers or text)
+    tags: map<i64, any>,
+}
+
+impl GeoTiff {
+    /// The CRS coordinates of the centre of pixel (`row`, `col`).
+    pub fn xy(self, row: f64, col: f64) -> f64[] = [self.transform[0] + (col + 0.5) * self.transform[1], self.transform[2] + (row + 0.5) * self.transform[3]]
+    /// The pixel (fractional row, column) at CRS coordinates `x`, `y`.
+    pub fn pixel(self, x: f64, y: f64) -> f64[] = [(y - self.transform[2]) / self.transform[3], (x - self.transform[0]) / self.transform[1]]
+}
+
+struct Reader {
+    b: any,
+    le: bool,
+}
+
+impl Reader {
+    fn uint(self, at: i64, n: i64) -> i64 {
+        let v = self.b[at..at + n].tolist()
+        var x = 0
+        if self.le {
+            var i = n - 1
+            while i >= 0 {
+                x = x * 256 + v[i]
+                i -= 1
+            }
+        } else {
+            for c in v { x = x * 256 + c }
+        }
+        return x
+    }
+}
+
+const TYPE_SIZE: i64[] = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8]
+
+/// Unsigned integers of `size` bytes (1, 2, 4 or 8) from a u8 tensor of whole values, in the
+/// file's byte order: an i64 tensor (values of 8 bytes must be below 2^63).
+fn ints_of(bytes: any, size: i64, le: bool) -> any {
+    let n = bytes.shape[0] / size
+    let m = bytes.narrow(0, 0, n * size).to(i64).reshape([n, size])
+    var x = tensor.zeros(n).to(i64)
+    for j in 0..size {
+        let k = if le { size - 1 - j } else { j }
+        x = x * 256 + m[:, k]
+    }
+    return x
+}
+
+/// IEEE 754 singles from their 32 bits (an i64 tensor): f64.
+fn floats_of(u: any) -> any {
+    let neg = u >= 2147483648
+    let mag = (u - neg.to(i64) * 2147483648).to(f64)
+    let e = (mag / 8388608.0).floor()
+    let f = (mag - e * 8388608.0) / 8388608.0
+    let normal = (f + 1.0) * (2.0 ** (e - 127.0))
+    let sub = f * pow(2.0, -126.0)
+    var v = normal.where(e > 0.0, sub)
+    v = v.where(e < 255.0, (f == 0.0).to(f64) * (1.0 / 0.0))
+    v = v.where((e < 255.0) | (f == 0.0), 0.0 / 0.0)
+    return v * (neg.to(f64) * -2.0 + 1.0)
+}
+
+/// 64-bit floats from 8-byte values (u8 tensor), in the file's byte order.
+fn doubles_of(bytes: any, le: bool) -> any {
+    let n = bytes.shape[0] / 8
+    let m = bytes.narrow(0, 0, n * 8).to(i64).reshape([n, 8])
+    // sign, then the other 63 bits as two halves (i64 holds them)
+    let first = if le { 7 } else { 0 }
+    let sign = (m[:, first] >= 128).to(f64) * -2.0 + 1.0
+    var hi = m[:, first] % 128
+    for j in 1..4 { hi = hi * 256 + m[:, if le { 7 - j } else { j }] }
+    var lo = tensor.zeros(n).to(i64)
+    for j in 4..8 { lo = lo * 256 + m[:, if le { 7 - j } else { j }] }
+    // hi: 31 bits (sign removed) = 11 exponent + 20 mantissa bits; lo: 32 mantissa bits
+    let e = (hi.to(f64) / 1048576.0).floor()
+    let mt = (hi.to(f64) - e * 1048576.0) * 4294967296.0 + lo.to(f64)
+    let f = mt / 4503599627370496.0
+    let normal = (f + 1.0) * (2.0 ** (e - 1023.0))
+    let sub = f * pow(2.0, -1022.0)
+    var v = normal.where(e > 0.0, sub)
+    v = v.where(e < 2047.0, (f == 0.0).to(f64) * (1.0 / 0.0))
+    v = v.where((e < 2047.0) | (f == 0.0), 0.0 / 0.0)
+    return v * sign
+}
+
+/// A tag's values: numbers (f64 for rationals and floats) or text.
+fn tag_values(r: Reader, typ: i64, count: i64, at: i64) -> any {
+    let size = if typ < TYPE_SIZE.len() { TYPE_SIZE[typ] } else { 1 }
+    let total = size * count
+    let off = if total <= 4 { at } else { r.uint(at, 4) }
+    if typ == 2 {
+        var s = ""
+        for c in r.b[off..off + count].tolist() {
+            if c != 0 { s = s + chr(c) }
+        }
+        return s
+    }
+    let raw = r.b.narrow(0, off, total)
+    if typ == 5 || typ == 10 {
+        let u = ints_of(raw, 4, r.le)
+        let n = u.reshape([count, 2]).to(f64)
+        var a = n[:, 0]
+        var d = n[:, 1]
+        if typ == 10 {
+            a = a.where(a < 2147483648.0, a - 4294967296.0)
+            d = d.where(d < 2147483648.0, d - 4294967296.0)
+        }
+        return (a / d).tolist()
+    }
+    if typ == 11 { return floats_of(ints_of(raw, 4, r.le)).tolist() }
+    if typ == 12 { return doubles_of(raw, r.le).tolist() }
+    var u = ints_of(raw, size, r.le)
+    if typ == 6 || typ == 8 || typ == 9 {
+        let top = pow(2.0, (8 * size - 1) as f64) as i64
+        u = u.where(u < top, u - top * 2)
+    }
+    return u.tolist()
+}
+
+/// Undoes PackBits run-length encoding.
+fn unpackbits(src: any) -> any {
+    let v = src.tolist()
+    var out: i64[] = []
+    var i = 0
+    while i < v.len() {
+        let n = v[i]
+        i += 1
+        if n < 128 {
+            for k in 0..n + 1 { out.push(v[i + k]) }
+            i += n + 1
+        } else if n > 128 {
+            for _ in 0..257 - n { out.push(v[i]) }
+            i += 1
+        }
+    }
+    return tensor.from(out).to(u8)
+}
+
+/// One strip's or tile's samples: f64 [rows, cols * bands] from its stored bytes.
+fn decode_block(r: Reader, raw: any, rows: i64, cols: i64, bands: i64, bits: i64, fmt: i64, comp: i64, pred: i64) -> Result<any, str> {
+    var data = raw
+    if comp == 8 || comp == 32946 {
+        data = gzip.decompress(raw, format: "zlib")?
+    } else if comp == 32773 {
+        data = unpackbits(raw)
+    } else if comp != 1 {
+        return Err("geotiff: compression {comp} is not read (1 none, 8 Deflate, 32773 PackBits)")
+    }
+    let size = bits / 8
+    let per_row = cols * bands
+    let need = rows * per_row * size
+    if data.shape[0] < need {
+        // (the last strip may be short)
+        data = tensor.concat([data.to(u8), tensor.zeros(need - data.shape[0]).to(u8)])
+    }
+    data = data.narrow(0, 0, need)
+    if pred == 3 {
+        // floating point predictor: each row's bytes differenced, then split by byte place
+        // (most significant first) across the row
+        let m = data.to(f64).reshape([rows, per_row * size]).cumsum(axis: 1)
+        let bytes = (m - (m / 256.0).floor() * 256.0).reshape([rows, size, per_row]).transpose(1, 2)
+        // now [rows, per_row, size], most significant byte first: big-endian values
+        let flat = bytes.reshape([rows * per_row * size]).to(u8)
+        let v = if fmt == 3 && size == 4 { floats_of(ints_of(flat, 4, false)) } else if fmt == 3 && size == 8 { doubles_of(flat, false) } else { return Err("geotiff: predictor 3 on non-float samples") }
+        return Ok(v.reshape([rows, per_row]))
+    }
+    var v: any = tensor.zeros(0)
+    if fmt == 3 {
+        if size == 4 { v = floats_of(ints_of(data, 4, r.le)) } else if size == 8 { v = doubles_of(data, r.le) } else { return Err("geotiff: {bits}-bit floats are not read") }
+        if pred == 2 { return Err("geotiff: predictor 2 on floats") }
+        return Ok(v.reshape([rows, per_row]))
+    }
+    let u = ints_of(data, size, r.le).reshape([rows, cols, bands])
+    var w = u.to(f64)
+    if pred == 2 {
+        let modv = pow(2.0, bits as f64)
+        let c = w.cumsum(axis: 1)
+        w = c - (c / modv).floor() * modv
+    }
+    if fmt == 2 {
+        let top = pow(2.0, (bits - 1) as f64)
+        w = w.where(w < top, w - top * 2.0)
+    }
+    return Ok(w.reshape([rows, per_row]))
+}
+
+const NAMES: map<str, str> = {"1/8": "uint8", "1/16": "uint16", "1/32": "uint32", "2/8": "int8", "2/16": "int16", "2/32": "int32", "3/32": "float32", "3/64": "float64"}
+
+/// Reads a GeoTIFF from its bytes (a list of bytes or a u8 tensor).
+pub fn read(bytes: any) -> Result<GeoTiff, str> {
+    let b = if type_of(bytes).starts_with("tensor") { bytes.to(u8) } else { tensor.from(bytes).to(u8) }
+    if b.shape[0] < 8 { return Err("geotiff: too short") }
+    let h = b[0..4].tolist()
+    let le = h[0] == 73 && h[1] == 73
+    if !(le || (h[0] == 77 && h[1] == 77)) { return Err("geotiff: not a TIFF file") }
+    let r = Reader { b: b, le: le }
+    let magic = r.uint(2, 2)
+    if magic == 43 { return Err("geotiff: BigTIFF is not read") }
+    if magic != 42 { return Err("geotiff: not a TIFF file (magic {magic})") }
+    let ifd = r.uint(4, 4)
+    let n = r.uint(ifd, 2)
+    var tags: map<i64, any> = {}
+    for i in 0..n {
+        let at = ifd + 2 + i * 12
+        let code = r.uint(at, 2)
+        let typ = r.uint(at + 2, 2)
+        let count = r.uint(at + 4, 4)
+        tags[code] = tag_values(r, typ, count, at + 8)
+    }
+    let one = |code: i64, def: i64| -> i64 {
+        match tags.get(code) {
+            Some(v) => v[0],
+            None => def,
+        }
+    }
+    let width = one(256, 0)
+    let height = one(257, 0)
+    let bands = one(277, 1)
+    let bits_all = tags.get(258) ?? [1]
+    let bits = bits_all[0]
+    let comp = one(259, 1)
+    let pred = one(317, 1)
+    let fmt = one(339, 1)
+    if one(284, 1) != 1 && bands > 1 { return Err("geotiff: separate planes are not read") }
+    let dtype = NAMES.get("{fmt}/{bits}") ?? ""
+    if dtype == "" { return Err("geotiff: {bits}-bit samples of format {fmt} are not read") }
+    var rows_out: any[] = []
+    if (tags.get(322) != None) {
+        let tw = one(322, 0)
+        let th = one(323, 0)
+        let offs = tags[324]
+        let counts = tags[325]
+        let across = (width + tw - 1) / tw
+        let down = (height + th - 1) / th
+        for ty in 0..down {
+            var row: any[] = []
+            for tx in 0..across {
+                let k = ty * across + tx
+                row.push(decode_block(r, b.narrow(0, offs[k], counts[k]), th, tw, bands, bits, fmt, comp, pred)?)
+            }
+            rows_out.push(tensor.concat(row, axis: 1))
+        }
+    } else {
+        let rps = one(278, height).min(height)
+        let offs = tags.get(273) ?? []
+        let counts = tags.get(279) ?? []
+        for (k, off) in offs.enumerate() {
+            let rows = (height - k * rps).min(rps)
+            rows_out.push(decode_block(r, b.narrow(0, off, counts[k]), rows, width, bands, bits, fmt, comp, pred)?)
+        }
+    }
+    var v = tensor.concat(rows_out, axis: 0)
+    v = v.narrow(0, 0, height).narrow(1, 0, width * bands)
+    if bands > 1 { v = v.reshape([height, width, bands]) }
+    // georeferencing
+    var transform: f64[] = [0.0, 1.0, 0.0, -1.0]
+    if (tags.get(33550) != None) && (tags.get(33922) != None) {
+        let sc = tags[33550]
+        let tp = tags[33922]
+        transform = [tp[3] - tp[0] * sc[0], sc[0], tp[4] + tp[1] * sc[1], -sc[1]]
+    }
+    var epsg = 0
+    if let Some(keys) = tags.get(34735) {
+        for i in 1..keys[3] + 1 {
+            let id = keys[i * 4]
+            if (id == 3072 || id == 2048) && keys[i * 4 + 1] == 0 && epsg == 0 { epsg = keys[i * 4 + 3] }
+        }
+    }
+    var nodata: ?f64 = None
+    if let Some(s) = tags.get(42113) {
+        let t: str = s
+        nodata = match t.trim().parse_float() { Ok(x) => Some(x), Err(_) => None }
+    }
+    return Ok(GeoTiff { width: width, height: height, bands: bands, dtype: dtype, values: v, transform: transform, epsg: epsg, nodata: nodata, tags: tags })
+}

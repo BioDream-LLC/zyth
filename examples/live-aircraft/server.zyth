@@ -3,7 +3,8 @@
 // joins gets the last keyframe first, and a keyframe goes out every ZT_KEY snapshots. Serves the
 // page built by `zyth build page.zyth --target web -o dist` from ZT_DIST (when it is there).
 // ZT_FEED (feed.jsonl), ZT_PORT (8090; 0: any), ZT_EVERY (seconds between snapshots, 10),
-// ZT_ONCE=1: wait for the first page, replay once, send "end", stop.
+// ZT_ONCE=1: wait for the first page, replay once, send "end", stop. ZT_VARINT=1: varint deltas
+// (only the fields that changed, as differences).
 use zyth.fs
 use zyth.net
 use zyth.net.{server}
@@ -59,7 +60,7 @@ fn main() {
     let every = (process.env("ZT_EVERY") ?? "10").parse_float()?
     let key_every = (process.env("ZT_KEY") ?? "6").parse_int()?
     let once = (process.env("ZT_ONCE") ?? "") == "1"
-    let e = pack.encoder(pack.aircraft(), compress: true)
+    let e = pack.encoder(pack.aircraft(), compress: true, varint: (process.env("ZT_VARINT") ?? "") == "1")
     let dist = process.env("ZT_DIST") ?? "dist"
     let srv = server(port: (process.env("ZT_PORT") ?? "8090").parse_int()?, background: true) { app ->
         app.ws("/live", max_buffer: 4 << 20, slow: "drop_oldest") { ws ->

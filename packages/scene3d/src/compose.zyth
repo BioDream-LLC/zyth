@@ -39,11 +39,29 @@ use scene3d.tiled.{tiled}
 use scene3d.volume.{Volume, Distances, march_source, march_head, projection_of, eye_of, table_texture}
 use scene3d.glass.{Glass, kind_shader, kind_buffers}
 
-/// The most volumes one composer draws together (16 textures a shader can read: tables, opaque
-/// distances, 4 layers and 3 for each volume). More radars than that: mosaic them into one
-/// field first (`gfx.bricks`, `add(block, x:, y:, z:, max: true)` keeps the larger value where
-/// they overlap, as radar mosaics do), drawn by scene3d.sparse (item 220).
+/// The most volumes one composer draws together where a shader may read WebGPU's least 16
+/// textures (tables, opaque distances, 4 layers and 3 for each volume). Devices that allow more
+/// (`gfx.limits()`) draw more: `max_volumes(layers)`. More radars than a device takes: mosaic
+/// them into one field first (`gfx.bricks`, `add(block, x:, y:, z:, max: true)` keeps the
+/// larger value where they overlap, as radar mosaics do), drawn by scene3d.sparse (item 220).
 pub const MAX_VOLUMES: i64 = 3
+
+/// The textures a shader stage may read on this device (16 without one, WebGPU's least).
+pub fn shader_textures() -> i64 {
+    match gfx.limits() {
+        Some(l) => l["max_sampled_textures_per_shader_stage"] as i64,
+        None => 16,
+    }
+}
+
+/// The most volumes a composer draws together on this device with `layers` see-through layers
+/// (0 when nothing see-through is drawn): two textures for the tables and the opaque distances,
+/// one a layer, three a volume (items 37 and 220).
+pub fn max_volumes(layers: i64 = 4) -> i64 = max((shader_textures() - 2 - layers) / 3, 0)
+
+/// The most see-through layers a composer keeps on this device next to one volume (4 where a
+/// shader may read 16 textures, up to 8).
+pub fn max_layers() -> i64 = min(max(shader_textures() - 5, 1), 8)
 
 /// The pipelines that peel one layer (one surface each).
 struct Peeler {
@@ -79,11 +97,13 @@ pub struct Composer {
 }
 
 impl Composer {
-    /// A composer on `surface` that keeps `layers` (1 to 4) see-through layers per pixel.
+    /// A composer on `surface` that keeps `layers` see-through layers per pixel (1 to 4, up to
+    /// `max_layers()` (8 at most) where the device lets a shader read more than 16 textures).
     /// `jitter` is the volumes' (by default the largest of theirs), `stop` the coverage at
     /// which a ray stops.
     pub fn new(surface: any, layers: i64 = 4, stop: f64 = 0.99, jitter: f64 = -1.0) -> Composer {
-        if layers < 1 || layers > 4 { panic("a Composer keeps 1 to 4 layers, found {layers}") }
+        let most = max_layers()
+        if layers < 1 || layers > most { panic("a Composer keeps 1 to {most} layers on this device, found {layers}") }
         return Composer { surface: surface, layers: layers, stop: stop, jitter: jitter, reversed: surface.depth_mode == "reversed", sampler: gfx.sampler(filter: "linear") }
     }
 
@@ -108,7 +128,7 @@ impl Composer {
     /// Draw `volumes` and `glass`'s see-through things in frame `f` seen through `view`, after
     /// the opaque things (`scene`, `meshes` such as isosurfaces), all in one order.
     pub fn draw(mut self, f: any, view: f64[], aspect: f64 = 1.0, scene: any = None, meshes: any[] = [], volumes: Volume[] = [], glass: any = None, fov: f64 = 0.0) {
-        if volumes.len() > MAX_VOLUMES { panic("a Composer draws up to {MAX_VOLUMES} volumes at once, found {volumes.len()}; put overlapping radars into one field first (gfx.bricks with `add(..., max: true)`, drawn by scene3d.sparse)") }
+        // (how many fit is known once the see-through layers are: checked below)
         let fv = if fov > 0.0 { fov } else if scene != None { scene.fov } else { self.fov }
         let vp = mul(tiled(f, projection_of(self.reversed, fv, aspect, self.near, self.far)), view)
         let eye = eye_of(view)
@@ -152,13 +172,15 @@ impl Composer {
         }
         if !has && volumes.len() == 0 { return }
         let nl = if has { self.layers } else { 0 }
+        let most = max_volumes(nl)
+        if volumes.len() > most { panic("a Composer draws up to {most} volumes at once here ({shader_textures()} textures a shader may read, {nl} see-through layers), found {volumes.len()}; put overlapping radars into one field first (gfx.bricks with `add(..., max: true)`, drawn by scene3d.sparse)") }
         // 2. the marcher for these volumes and layers
         let hand = volumes.map(|v| v.hand)
         let lit = volumes.map(|v| v.shade || v.shadows)
         let key = "{hand} {lit} {nl}"
         if key != self.key {
             self.pipe = self.surface.pipeline(gfx.shader(march_source(hand, nl, lit: lit)), vertex: "vs_full", blend: "alpha")
-            self.uniforms = gfx.buffer([0.0; 44 + MAX_VOLUMES * 56])
+            self.uniforms = gfx.buffer([0.0; 44 + max(volumes.len(), MAX_VOLUMES) * 56])
             self.key = key
         }
         // the volumes' colour tables, one row each

@@ -43,7 +43,7 @@ const first = await page.evaluate(() => {
   const nav = performance.getEntriesByType("navigation")[0];
   const res = performance.getEntriesByType("resource");
   const fcp = performance.getEntriesByName("first-contentful-paint")[0];
-  return { ready_ms: Math.round(performance.now()), fcp_ms: fcp ? Math.round(fcp.startTime) : null, lcp_ms: Math.round(globalThis.__perf.lcp) || null, blocking_ms: Math.round(globalThis.__perf.long), bytes: (nav ? nav.transferSize : 0) + res.reduce((a, r) => a + (r.transferSize || 0), 0), js_bytes: res.filter((r) => r.name.endsWith(".js")).reduce((a, r) => a + (r.decodedBodySize || 0), 0), files: res.length + 1 };
+  return { ready_ms: Math.round(performance.now()), fcp_ms: fcp ? Math.round(fcp.startTime) : null, lcp_ms: Math.round(globalThis.__perf.lcp) || null, blocking_ms: Math.round(globalThis.__perf.long), bytes: (nav ? nav.transferSize : 0) + res.reduce((a, r) => a + (r.transferSize || 0), 0), js_bytes: res.filter((r) => r.name.endsWith(".js")).reduce((a, r) => a + (r.decodedBodySize || 0), 0), files: res.length + 1, js_files: res.filter((r) => new URL(r.name).pathname.endsWith(".js")).map((r) => new URL(r.name).pathname) };
 });
 Object.assign(out, { first_load: first });
 // 2. sign in; the (empty) list
@@ -100,6 +100,8 @@ out.filter_update_ms = median(times);
 check("filtering shows the matches", (await page.locator(".notes li").count()) > 100);
 // 6. the admin page: refused for Ann; a sortable table for the admin
 await page.getByRole("link", { name: "Admin" }).click();
+// (a framework whose router loads the next page's code first shows it a moment later)
+await page.getByText('This needs the role "admin"').waitFor({ timeout: 10000 }).catch(() => {});
 check("the admin page is refused to Ann", (await page.getByText('This needs the role "admin"').count()) === 1);
 await op.getByRole("link", { name: "Admin" }).click();
 await op.getByText("301 notes by 2 authors").waitFor({ timeout: 10000 });

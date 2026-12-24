@@ -121,11 +121,50 @@ impl Cores {
     }
 }
 
+/// Touching cores split by a watershed (as TITAN's dual threshold): the components at or
+/// above `split` are the seeds, and the cells at or above `threshold` go to the seed they are
+/// flooded from, highest values first (`t.watershed` of -dBZ); a blob with no seed stays one
+/// core. Labels numbered in raster order of each core's first cell, as `t.label` numbers them.
+pub fn split_labels(dbz: tensor, threshold: f64, split: f64, connectivity: i64 = 26, min_seed: i64 = 1) -> tensor {
+    var seeds = dbz.label(threshold: split, connectivity: connectivity)
+    if min_seed > 1 {
+        // seeds of fewer cells are not seeds
+        let comps = seeds.components()
+        var keep = [0]
+        for c in comps { keep.push(if c.cells >= min_seed { c.label } else { 0 }) }
+        seeds = tensor.from(keep).to(i64).index_select(seeds.reshape([seeds.numel()])).reshape(seeds.shape)
+    }
+    let mask = dbz >= threshold
+    let flooded = (dbz.to(f64) * -1.0).watershed(seeds, mask: mask, connectivity: connectivity)
+    // blobs without a seed: their own labels after the seeds'
+    let whole = dbz.label(threshold: threshold, connectivity: connectivity)
+    let n = seeds.max().item() as i64
+    let lone = (flooded == 0) & mask
+    let lab = flooded.where(lone == false, whole + n)
+    // numbered by first cell in raster order
+    let flat = lab.reshape([lab.numel()])
+    let top = flat.max().item() as i64
+    if top == 0 { return lab }
+    let at = (flat > 0).nonzero().reshape([-1])
+    let ls = flat.index_select(at).tolist()
+    var new_of = [0] * (top + 1)
+    var next = 1
+    for l in ls {
+        if new_of[l] == 0 {
+            new_of[l] = next
+            next += 1
+        }
+    }
+    return tensor.from(new_of).to(i64).index_select(flat).reshape(lab.shape)
+}
+
 /// The storm cores of `dbz` (f32 or f64 [nz, ny, nx]): cells at or above `threshold`,
-/// joined by faces (`connectivity: 6`) or also edges and corners (26). `labels:` gives labels
-/// made elsewhere (`storm.gpu.label`), which must be the ones `label` gives.
-pub fn cores(dbz: tensor, g: Grid, threshold: f64 = 50.0, connectivity: i64 = 26, min_cells: i64 = 1, labels: ?tensor = None) -> Cores {
-    let lab = labels ?? dbz.label(threshold: threshold, connectivity: connectivity)
+/// joined by faces (`connectivity: 6`) or also edges and corners (26); with `split:` (dBZ)
+/// touching cores are split by a watershed from the components at or above it
+/// (`split_labels`). `labels:` gives labels made elsewhere (`storm.gpu.label`), which must be
+/// the ones `label` gives.
+pub fn cores(dbz: tensor, g: Grid, threshold: f64 = 50.0, connectivity: i64 = 26, min_cells: i64 = 1, labels: ?tensor = None, split: ?f64 = None, min_seed: i64 = 1) -> Cores {
+    let lab = labels ?? (match split { Some(sp) => split_labels(dbz, threshold, sp, connectivity: connectivity, min_seed: min_seed), None => dbz.label(threshold: threshold, connectivity: connectivity) })
     let comps = lab.components(dbz.to(f64), cell: [g.dz / 1000.0, g.dy / 1000.0, g.dx / 1000.0])
     var out: Core[] = []
     for c in comps {
@@ -207,11 +246,15 @@ pub struct Tracker {
     /// weight of the newest motion against the track's motion so far
     alpha: f64,
     last: Update,
+    /// how tracks continue: "optimal" (the assignment of tracks to new cores with the best
+    /// total score, the Hungarian problem as TITAN solves it) or "greedy" (best links first)
+    assign: str = "optimal",
 }
 
 /// A tracker on grid `g`.
-pub fn tracker(g: Grid, max_speed: f64 = 40.0, min_overlap: f64 = 0.05, alpha: f64 = 0.6) -> Tracker {
-    return Tracker { g: g, tracks: [], ended: [], next_id: 1, time: 0.0, labels: None, max_speed: max_speed, min_overlap: min_overlap, alpha: alpha, last: Update { continued: 0, started: 0, splits: 0, merges: 0, ended: 0 } }
+pub fn tracker(g: Grid, max_speed: f64 = 40.0, min_overlap: f64 = 0.05, alpha: f64 = 0.6, assign: str = "optimal") -> Tracker {
+    if assign != "optimal" && assign != "greedy" { panic("storm.tracker: assign is \"optimal\" or \"greedy\", not \"{assign}\"") }
+    return Tracker { g: g, tracks: [], ended: [], next_id: 1, time: 0.0, labels: None, max_speed: max_speed, min_overlap: min_overlap, alpha: alpha, last: Update { continued: 0, started: 0, splits: 0, merges: 0, ended: 0 }, assign: assign }
 }
 
 fn heading_of(vx: f64, vy: f64) -> f64 {
@@ -288,6 +331,34 @@ impl Tracker {
         return tensor.from(v, f64).reshape([n + 1, 2]).to(f32)
     }
 
+    /// Motion and place of every label of the latest scan, for queries that blend the motion
+    /// of nearby cores (`storm.gpu`'s `query` and `storm.route.near_cpu` given this table instead
+    /// of `velocities()`): f32 [labels + 1, 7], per label vx, vy (m/s east, north), the core's
+    /// box west, south, east and north edges (metres in the grid's frame) and 1 when the core
+    /// has a track with a motion (0: row 0, cores too small to keep, cores seen once).
+    /// `c` is the `Cores` given to the latest `update`.
+    pub fn motions(self, c: Cores) -> tensor {
+        let g = self.g
+        let n = match self.labels { Some(l) => l.max().item() as i64, None => 0 }
+        var m = [0.0] * (7 * (n + 1))
+        for k in c.cores {
+            if k.label > n { continue }
+            let r = 7 * k.label
+            m[r + 2] = g.x_at(k.lo[2] as f64) - g.dx / 2.0
+            m[r + 3] = g.y_at(k.lo[1] as f64) - g.dy / 2.0
+            m[r + 4] = g.x_at(k.hi[2] as f64) + g.dx / 2.0
+            m[r + 5] = g.y_at(k.hi[1] as f64) + g.dy / 2.0
+        }
+        for t in self.tracks {
+            if t.label > n || t.scans < 2 { continue }
+            let r = 7 * t.label
+            m[r] = t.vx
+            m[r + 1] = t.vy
+            if m[r + 4] > m[r + 2] { m[r + 6] = 1.0 }
+        }
+        return tensor.from(m, f64).reshape([n + 1, 7]).to(f32)
+    }
+
     /// Take the cores of the next scan, made at `time` (seconds, any epoch, increasing).
     pub fn update(mut self, c: Cores, time: f64) -> Update {
         let g = self.g
@@ -319,10 +390,28 @@ impl Tracker {
         var q_main = [-1] * nq            // the track each new core continues
         var q_split = [-1] * nq           // the track a new core split from
         var p_merged = [-1] * np          // the new core a track merged into
-        for l in links {
-            if p_main[l.p] < 0 && q_main[l.q] < 0 {
-                p_main[l.p] = l.q
-                q_main[l.q] = l.p
+        if self.assign == "optimal" && links.len() > 0 {
+            // tracks x (new cores + one "no core" column per track): the cost of a link is
+            // 2 - its score (scores are under 2), of no core 2, of what is not a link: none
+            let w = nq + np
+            var cost = [1.0 / 0.0] * (np * w)
+            for p in 0..np { cost[p * w + nq + p] = 2.0 }
+            for l in links { cost[l.p * w + l.q] = min(cost[l.p * w + l.q], 2.0 - l.score) }
+            let a = tensor.from(cost, f64).reshape([np, w]).linear_sum_assignment()
+            let rows: i64[] = a[0].tolist()
+            let cols: i64[] = a[1].tolist()
+            for k in 0..rows.len() {
+                if cols[k] < nq {
+                    p_main[rows[k]] = cols[k]
+                    q_main[cols[k]] = rows[k]
+                }
+            }
+        } else {
+            for l in links {
+                if p_main[l.p] < 0 && q_main[l.q] < 0 {
+                    p_main[l.p] = l.q
+                    q_main[l.q] = l.p
+                }
             }
         }
         for l in links {
@@ -345,7 +434,10 @@ impl Tracker {
                 var t = self.tracks[p]
                 let rvx = (k.x - t.x) / dt
                 let rvy = (k.y - t.y) / dt
-                if !busy[q] || t.scans < 2 {
+                // a centroid that jumps faster than a storm moves (a core that grew, shrank or
+                // changed shape between scans) keeps the track's motion
+                let jump = sqrt(rvx * rvx + rvy * rvy) > self.max_speed
+                if (!busy[q] && !jump) || (t.scans < 2 && !jump) {
                     let a = if t.scans >= 2 { self.alpha } else { 1.0 }
                     t.vx = a * rvx + (1.0 - a) * t.vx
                     t.vy = a * rvy + (1.0 - a) * t.vy

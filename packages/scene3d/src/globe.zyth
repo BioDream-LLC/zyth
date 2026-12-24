@@ -266,7 +266,7 @@ struct TileMesh {
     // the zoom of the elevation tile its heights came from (-1: none)
     ez: i64,
     used: i64,
-    // how far the mesh rises above its heights (metres), measured at its grid squares' middles
+    // how far the mesh rises above its heights (metres), the largest anywhere on the tile
     rise: f64 = 0.0,
     // metres per texel of the tile's picture across its middle (for choosing tiles)
     texel: f64 = 0.0,
@@ -447,7 +447,9 @@ impl Globe {
     pub fn new(surface: any, imagery: TileSource, terrain: ?TileSource = None, segments: i64 = 16, tile_size: i64 = 256, atlas_slots: i64 = 16) -> Globe {
         let pipe = surface.pipeline(gfx.shader(GLOBE_SHADER), buffers: [["f32x3", "f32x3", "f32x2", "f32x3"]], depth: true, cull: "none")
         let px = tile_size * atlas_slots
-        let atlas = gfx.texture(tensor.zeros(px, px, 4))
+        // (made empty, not from a tensor of zeros: a 4096 x 4096 atlas from a tensor took 670 MB
+        // on the way, which a page's memory keeps as its high-water mark; STATUS item 230)
+        let atlas = gfx.texture(width: px, height: px, format: "rgba8srgb")
         var g = Globe { surface: surface, pipe: pipe, atlas: atlas, sampler: gfx.sampler(filter: "linear"), imagery: imagery, terrain: terrain, segments: segments, tile_size: tile_size, atlas_slots: atlas_slots }
         g.slot_key = [""] * (atlas_slots * atlas_slots)
         g.slot_used = [0] * (atlas_slots * atlas_slots)
@@ -555,6 +557,28 @@ impl Globe {
         let n = self.frame_n
         let u = self.frame_u
         return [o[0] + e[0] * dx + n[0] * dy + u[0] * h, o[1] + e[1] * dx + n[1] * dy + u[1] * h, o[2] + e[2] * dx + n[2] * dy + u[2] * h]
+    }
+
+    /// The flat map for shaders that place things themselves (scene3d.aircraft): 32 numbers,
+    /// morph, projection kind (0 web Mercator, 1 plate carree, 2 Mercator, 3 Lambert conformal,
+    /// 4 and 5 polar stereographic north and south), lon0, a; e, n, F, rho0; k, cos(lat_ts), 0,
+    /// 0; the projection's x, y at the origin, 0, 0; the origin's ECEF place minus `eye`, 0;
+    /// east, 0; north, 0; up, 0.
+    pub fn flat_uniforms(self, eye: f64[]) -> f64[] {
+        let p = self.projection
+        let kind = match p.kind {
+            "web_mercator" => 0.0,
+            "plate_carree" => 1.0,
+            "mercator" => 2.0,
+            "lambert_conformal" => 3.0,
+            _ => if p.north { 4.0 } else { 5.0 },
+        }
+        let o = self.frame_o
+        let e = self.frame_e
+        let n = self.frame_n
+        let u = self.frame_u
+        return [self.morph, kind, p.lon0, p.a, p.e, p.n, p.big_f, p.rho0, p.k, cos(p.lat_ts * PI / 180.0), 0.0, 0.0, self.frame_xy[0], self.frame_xy[1], 0.0, 0.0,
+                o[0] - eye[0], o[1] - eye[1], o[2] - eye[2], 0.0, e[0], e[1], e[2], 0.0, n[0], n[1], n[2], 0.0, u[0], u[1], u[2], 0.0]
     }
 
     /// Where (lat, lon, height) is drawn now: on the globe, on the flat map or between.
@@ -693,19 +717,12 @@ impl Globe {
             }
         }
         // how far the drawn mesh (two triangles per grid square, split along the a+1 / a+row
-        // diagonal) rises above the heights at each square's middle
+        // diagonal) rises above the heights it was made from: the largest over the whole tile,
+        // exactly (gfx.mesh_rise: along every grid line, diagonal and sample row and column)
         var rise = 0.0
         if let Some((ez, hh)) = hz {
             let s = (1 << (z - ez)) as f64
-            for j in 0..n {
-                for i in 0..n {
-                    let fx = (x as f64) + ((i as f64) + 0.5) / (n as f64)
-                    let fy = (y as f64) + ((j as f64) + 0.5) / (n as f64)
-                    let mesh = (hs[j * row + i + 1] + hs[(j + 1) * row + i]) / 2.0
-                    let data = sample(hh, fx / s - ((x >> (z - ez)) as f64), fy / s - ((y >> (z - ez)) as f64)) * self.exaggeration
-                    rise = max(rise, mesh - data)
-                }
-            }
+            rise = gfx.mesh_rise(hs, n, hh.v, hh.w, hh.h, (x as f64) / s - ((x >> (z - ez)) as f64), 1.0 / s, (y as f64) / s - ((y >> (z - ez)) as f64), 1.0 / s, self.exaggeration)
         }
         var hmin = hs[0]
         var hmax = hs[0]

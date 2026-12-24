@@ -1,0 +1,60 @@
+//! netCDF-4 variables from an HDF5 file, with the netCDF conventions netCDF4-python applies
+//! when it reads them (auto mask and scale):
+//!
+//!     use hdf5.{open}
+//!     use hdf5.netcdf.{variable}
+//!     let f = open("OR_ABI-L2-CMIPC-M6C13_G18_....nc")?
+//!     let bt = variable(f, "CMI")?           // f32 [1500, 2500] brightness temperature, K; NaN where missing
+//!
+//! In this order: `_Unsigned = "true"` makes negative integers (and the fill value and valid
+//! range) unsigned; values equal to `_FillValue` or `missing_value`, or outside `valid_range`
+//! (or `valid_min`/`valid_max`), become NaN; then `value * scale_factor + add_offset`, each
+//! step rounded to f32 as NumPy does with float32 attributes.
+use hdf5.{File, Dataset}
+
+fn num(v: any) -> ?f64 {
+    if v == None { return None }
+    let t = type_of(v)
+    if t.starts_with("list") {
+        if v.len() == 0 { return None }
+        return Some(v[0] as f64)
+    }
+    if t == "str" { return None }
+    return Some(v as f64)
+}
+
+/// Variable `name`'s values, unpacked: f32 (f64 for 32-bit and wider integers and doubles).
+pub fn variable(f: File, name: str, mask: bool = true, scale: bool = true) -> Result<any, str> {
+    let d = f.dataset(name)?
+    var v = d.read(f)?
+    let a = d.attrs
+    let is_int = d.dt["class"] == 0
+    let bits = d.size * 8
+    let unsigned = is_int && a.get("_Unsigned") == Some("true")
+    let wrap = |x: f64| -> f64 { if unsigned && x < 0.0 { x + pow(2.0, bits as f64) } else { x } }
+    if unsigned { v = v.where(v >= 0.0, v + pow(2.0, bits as f64)) }
+    if mask {
+        let nan = 0.0 / 0.0
+        if let Some(fv) = num(a.get("_FillValue") ?? None) { v = v.where(v != wrap(fv), nan) }
+        if let Some(mv) = num(a.get("missing_value") ?? None) { v = v.where(v != wrap(mv), nan) }
+        if let Some(r) = a.get("valid_range") {
+            let rr: any = r
+            if type_of(rr).starts_with("list") && rr.len() == 2 {
+                v = v.where((v >= wrap(rr[0] as f64)) & (v <= wrap(rr[1] as f64)), nan)
+            }
+        }
+        if let Some(lo) = num(a.get("valid_min") ?? None) { v = v.where(v >= wrap(lo), nan) }
+        if let Some(hi) = num(a.get("valid_max") ?? None) { v = v.where(v <= wrap(hi), nan) }
+    }
+    if scale {
+        if let Some(s) = num(a.get("scale_factor") ?? None) { v = v * s }
+        if let Some(o) = num(a.get("add_offset") ?? None) { v = v + o }
+    }
+    return Ok(v)
+}
+
+/// The attributes of variable `name` (or of the file with "").
+pub fn attributes(f: File, name: str = "") -> Result<map<str, any>, str> {
+    if name == "" { return f.attrs() }
+    return Ok(f.dataset(name)?.attrs)
+}

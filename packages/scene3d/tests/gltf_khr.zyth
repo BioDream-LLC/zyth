@@ -7,6 +7,9 @@ use zyth.gfx
 use zyth.fs
 use zyth.json
 use scene3d.gltf
+use scene3d.model.{Model}
+use scene3d.pbr.{Renderer, Camera}
+use scene3d.mat.{project}
 
 fn read_text(p: str) -> str {
     let r = fs.read(p)
@@ -46,5 +49,46 @@ var rgb: f64[] = []
 for k in 0..dp.colors.len() / 4 { for c in 0..3 { rgb.push(dp.colors[k * 4 + c]) } }
 print("its colours within 1e-6: {worst(rgb, rd["colors"]) < 1e-6}, alpha 1: {dp.colors.len() > 0 && dp.colors[3] == 1.0}")
 let seq = fs.read_bytes("assets/made/draco_points_sequential.drc") ?? fs.read_bytes("tests/assets/made/draco_points_sequential.drc").unwrap()
-let why = match try { gfx.draco(seq) } { Ok(_) => "", Err(e) => "{e}" }
-print("a sequentially coded Draco point cloud is refused by name: {why.contains("sequentially")}")
+// the same cloud coded sequentially (Draco at speed 10): the same points and colours as
+// draco3d's decoder gives for the kd-tree coding (which puts the points in another order, so
+// both are compared sorted)
+let sq = gfx.draco(seq)
+let sp: f64[] = sq["attributes"][0]
+let sc: f64[] = sq["attributes"][1]
+fn rows(p: any[], c: any[], cs: f64) -> f64[][] {
+    var out: f64[][] = []
+    for k in 0..p.len() / 3 { out.push([p[k * 3] as f64, p[k * 3 + 1] as f64, p[k * 3 + 2] as f64, (c[k * 3] as f64) / cs, (c[k * 3 + 1] as f64) / cs, (c[k * 3 + 2] as f64) / cs]) }
+    return out.sorted_by(|a, b| if a[0] < b[0] { -1 } else if a[0] > b[0] { 1 } else if a[1] < b[1] { -1 } else if a[1] > b[1] { 1 } else { 0 })
+}
+let mine = rows(sp, sc, 255.0)
+let theirs = rows(rd["positions"], rd["colors"], 1.0)
+var sw = 0.0
+for k in 0..mine.len() { for c in 0..6 { sw = max(sw, abs(mine[k][c] - theirs[k][c])) } }
+print("a sequentially coded Draco point cloud: {sq["count"]} points, points: {sq["points"]}, the same positions and colours as draco3d's decoding of the kd-tree one within 1e-6: {mine.len() == theirs.len() && sw < 1e-6}")
+
+// a Model draws point primitives: one pixel each, unlit (they have no normals), in their colours
+var pr = Renderer.new(gfx.surface(width: 96, height: 96), cascades: 0)
+var pm = Model.new(pr, d)
+let cam = Camera { eye: [0.0, 4.0, 0.001], target: [0.0, 0.0, 0.0], fov: 0.9 }
+pr.prepare(cam)
+pr.surface.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> pr.draw(f) }
+let px = pr.surface.read()
+var lit = 0
+for y in 0..96 { for x in 0..96 { if px[y, x, 0].item() as f64 + px[y, x, 1].item() as f64 + px[y, x, 2].item() as f64 > 0.0 { lit += 1 } } }
+// each point: a lit pixel within a pixel of where it projects
+var found = 0
+var framed = 0
+for k in 0..dp.positions.len() / 3 {
+    let (q, _, _) = project(cam.view_proj(), [dp.positions[k * 3], dp.positions[k * 3 + 1], dp.positions[k * 3 + 2]], 96.0, 96.0)
+    // (points 0 and 256 are black: drawn, but not seen on black)
+    if dp.colors[k * 4] + dp.colors[k * 4 + 1] + dp.colors[k * 4 + 2] == 0.0 { continue }
+    if q[0] >= 0.0 && q[0] < 96.0 && q[1] >= 0.0 && q[1] < 96.0 { framed += 1 }
+    var near = false
+    for dy in -1..2 { for dx in -1..2 {
+        let x = (q[0] as i64) + dx
+        let y = (q[1] as i64) + dy
+        if x >= 0 && x < 96 && y >= 0 && y < 96 && px[y, x, 0].item() as f64 + px[y, x, 1].item() as f64 + px[y, x, 2].item() as f64 > 0.0 { near = true }
+    } }
+    if near { found += 1 }
+}
+print("a Model draws the Draco point cloud: {found} of the {framed} points in the frame (not black) have a lit pixel within a pixel of where they project, {lit} pixels lit (at most one a point: {lit <= 300})")

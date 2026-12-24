@@ -1,0 +1,964 @@
+//! hdf5: a reader for HDF5 files, enough for netCDF-4 files such as NOAA's GOES-R ABI L1b
+//! and L2 products (STATUS item 211, Hyper Radar HR13). Plain Zyth, no C library.
+//!
+//!     use hdf5.{open}
+//!     let f = open("OR_ABI-L2-CMIPC-M6C13_G18_....nc")?
+//!     print(f.names())                       // the root group's members
+//!     let cmi = f.dataset("CMI")?
+//!     print(cmi.shape, cmi.dtype, cmi.chunks, cmi.filters, cmi.attrs["scale_factor"])
+//!     let raw = cmi.read()?                  // the stored numbers, f32 [1500, 2500]
+//!
+//! (`hdf5.netcdf.variable(f, "CMI")` applies netCDF's `_Unsigned`, `_FillValue`,
+//! `valid_range`, `scale_factor` and `add_offset`.)
+//!
+//! What is read: superblocks 0 to 3; object headers 1 and 2 with continuation blocks; groups
+//! as symbol tables (v1 B-tree and local heap), as link messages in the header, and as dense
+//! links (fractal heap and v2 B-tree name index); attributes in the header and dense ones
+//! (fractal heap and v2 B-tree); dataspaces; fixed-point, floating-point, fixed and variable
+//! length strings (global heap) and references as raw numbers; data layouts compact,
+//! contiguous and chunked (layout version 3 with a v1 B-tree; version 4 with a single chunk,
+//! implicit chunks or a fixed array); the filters deflate, shuffle and Fletcher-32 (its
+//! checksum is skipped, not checked). Not read: compound, enum, array and opaque data types
+//! (their attributes are skipped), chunk indexes of datasets with unlimited dimensions
+//! (extensible arrays and v2 B-trees of layout version 4), szip and other filters, external
+//! storage, virtual datasets, huge fractal-heap objects, and checksums are not checked.
+use zyth.gzip
+
+const UNDEF: i64 = -1
+
+/// The file's bytes and its sizes of offsets and lengths.
+pub struct File {
+    b: any,
+    so: i64,
+    sl: i64,
+    root: i64,
+    /// path -> object header address of what was found so far
+    names_cache: map<str, any> = {},
+}
+
+/// A dataset: what its header says, and how to read it.
+pub struct Dataset {
+    name: str,
+    shape: i64[],
+    /// "int8", "uint8", "int16", ..., "float32", "float64", "string", "vlen-string", "reference", ...
+    dtype: str,
+    /// bytes a value
+    size: i64,
+    /// chunk shape ([] when not chunked)
+    chunks: i64[],
+    /// filter names in the order they were applied: "deflate", "shuffle", "fletcher32", ...
+    filters: str[],
+    /// attribute name -> value (numbers as a list or a single number, text as str)
+    attrs: map<str, any>,
+    layout: map<str, any>,
+    /// the datatype's own fields (class, byte order, signed, string padding)
+    dt: map<str, any>,
+}
+
+/// A group: its members' names and their object header addresses, and attributes.
+pub struct Group {
+    name: str,
+    links: map<str, i64>,
+    order: str[],
+    attrs: map<str, any>,
+}
+
+// ------------------------------------------------------------------ bytes
+
+fn u(f: File, at: i64, n: i64) -> i64 {
+    let v = f.b[at..at + n].tolist()
+    var x = 0
+    var i = n - 1
+    while i >= 0 {
+        x = x * 256 + v[i]
+        i -= 1
+    }
+    return x
+}
+
+/// An address or length of `n` bytes; all 0xff bytes is "undefined" (-1).
+fn addr(f: File, at: i64, n: i64) -> i64 {
+    let v = f.b[at..at + n].tolist()
+    if v.all(|c| c == 255) { return UNDEF }
+    var x = 0
+    var i = n - 1
+    while i >= 0 {
+        x = x * 256 + v[i]
+        i -= 1
+    }
+    return x
+}
+
+fn sig(f: File, at: i64) -> str {
+    var s = ""
+    for c in f.b[at..at + 4].tolist() { s = s + chr(c) }
+    return s
+}
+
+fn text(f: File, at: i64, n: i64) -> str {
+    var s = ""
+    for c in f.b[at..at + n].tolist() {
+        if c == 0 { break }
+        s = s + chr(c)
+    }
+    return s
+}
+
+/// Bytes needed for a number up to `n` (HDF5's H5VM_limit_enc_size).
+fn enc_size(n: i64) -> i64 {
+    var bits = 0
+    var x = n
+    while x > 1 {
+        x = x / 2
+        bits += 1
+    }
+    return bits / 8 + 1
+}
+
+/// Unsigned little- or big-endian integers of `size` bytes from a u8 tensor: i64.
+fn ints_of(bytes: any, size: i64, le: bool) -> any {
+    let n = bytes.shape[0] / size
+    let m = bytes.narrow(0, 0, n * size).to(i64).reshape([n, size])
+    var x = tensor.zeros(n).to(i64)
+    for j in 0..size {
+        let k = if le { size - 1 - j } else { j }
+        x = x * 256 + m[:, k]
+    }
+    return x
+}
+
+/// IEEE singles from their 32 bits (i64): f64.
+fn floats_of(v: any) -> any {
+    let neg = v >= 2147483648
+    let mag = (v - neg.to(i64) * 2147483648).to(f64)
+    let e = (mag / 8388608.0).floor()
+    let fr = (mag - e * 8388608.0) / 8388608.0
+    var x = ((fr + 1.0) * (2.0 ** (e - 127.0))).where(e > 0.0, fr * pow(2.0, -126.0))
+    x = x.where(e < 255.0, (fr == 0.0).to(f64) * (1.0 / 0.0))
+    x = x.where((e < 255.0) | (fr == 0.0), 0.0 / 0.0)
+    return x * (neg.to(f64) * -2.0 + 1.0)
+}
+
+/// IEEE doubles from 8-byte values (u8 tensor): f64.
+fn doubles_of(bytes: any, le: bool) -> any {
+    let n = bytes.shape[0] / 8
+    let m = bytes.narrow(0, 0, n * 8).to(i64).reshape([n, 8])
+    let first = if le { 7 } else { 0 }
+    let sign = (m[:, first] >= 128).to(f64) * -2.0 + 1.0
+    var hi = m[:, first] % 128
+    for j in 1..4 { hi = hi * 256 + m[:, if le { 7 - j } else { j }] }
+    var lo = tensor.zeros(n).to(i64)
+    for j in 4..8 { lo = lo * 256 + m[:, if le { 7 - j } else { j }] }
+    let e = (hi.to(f64) / 1048576.0).floor()
+    let fr = ((hi.to(f64) - e * 1048576.0) * 4294967296.0 + lo.to(f64)) / 4503599627370496.0
+    var x = ((fr + 1.0) * (2.0 ** (e - 1023.0))).where(e > 0.0, fr * pow(2.0, -1022.0))
+    x = x.where(e < 2047.0, (fr == 0.0).to(f64) * (1.0 / 0.0))
+    x = x.where((e < 2047.0) | (fr == 0.0), 0.0 / 0.0)
+    return x * sign
+}
+
+// ------------------------------------------------------------------ opening
+
+/// Opens an HDF5 file: a path, or its bytes (a u8 tensor or a list of bytes).
+pub fn open(src: any) -> Result<File, str> {
+    let b = if type_of(src) == "str" { tensor.from_file(src, dtype: u8) } else if type_of(src).starts_with("tensor") { src.to(u8) } else { tensor.from(src).to(u8) }
+    // the superblock is at 0, 512, 1024, ... (a user block may come first)
+    var base = 0
+    let magic = [137, 72, 68, 70, 13, 10, 26, 10]
+    while base + 8 <= b.shape[0] && b[base..base + 8].tolist() != magic {
+        base = if base == 0 { 512 } else { base * 2 }
+        if base > b.shape[0] { return Err("hdf5: no HDF5 signature") }
+    }
+    if base + 8 > b.shape[0] { return Err("hdf5: no HDF5 signature") }
+    var f = File { b: b, so: 8, sl: 8, root: 0 }
+    let ver = b[base + 8].item() as i64
+    if ver == 0 || ver == 1 {
+        f.so = b[base + 13].item() as i64
+        f.sl = b[base + 14].item() as i64
+        var at = base + 24
+        if ver == 1 { at += 4 }
+        // base, free space, end of file, driver info, then the root group's symbol table entry
+        at += 4 * f.so
+        f.root = addr(f, at + f.so, f.so)
+    } else if ver == 2 || ver == 3 {
+        f.so = b[base + 9].item() as i64
+        f.sl = b[base + 10].item() as i64
+        f.root = addr(f, base + 12 + 3 * f.so, f.so)
+    } else {
+        return Err("hdf5: superblock version {ver} is not read")
+    }
+    return Ok(f)
+}
+
+// ------------------------------------------------------------------ object headers
+
+/// The messages of the object header at `at`: [type, data offset, size] each.
+fn messages(f: File, at: i64) -> Result<i64[][], str> {
+    var out: i64[][] = []
+    if sig(f, at) == "OHDR" {
+        let flags = f.b[at + 5].item() as i64
+        var p = at + 6
+        if flags & 32 != 0 { p += 16 }
+        if flags & 16 != 0 { p += 4 }
+        let sz = 1 << (flags & 3)
+        let size0 = u(f, p, sz)
+        p += sz
+        var blocks: i64[][] = [[p, p + size0]]
+        var k = 0
+        while k < blocks.len() {
+            var q = blocks[k][0]
+            let end = blocks[k][1]
+            while q + (if flags & 4 != 0 { 6 } else { 4 }) <= end {
+                let t = f.b[q].item() as i64
+                let n = u(f, q + 1, 2)
+                q += 4
+                // (each message carries its creation order when the header tracks it)
+                if flags & 4 != 0 { q += 2 }
+                if t == 16 {
+                    let ca = addr(f, q, f.so)
+                    let cl = u(f, q + f.so, f.sl)
+                    // "OCHK" + messages + checksum
+                    blocks.push([ca + 4, ca + cl - 4])
+                } else if t != 0 {
+                    out.push([t, q, n])
+                }
+                q += n
+            }
+            k += 1
+        }
+        return Ok(out)
+    }
+    let ver = f.b[at].item() as i64
+    if ver != 1 { return Err("hdf5: object header at {at}: version {ver} is not read") }
+    let count = u(f, at + 2, 2)
+    let size0 = u(f, at + 8, 4)
+    var blocks: i64[][] = [[at + 16, at + 16 + size0]]
+    var k = 0
+    var seen = 0
+    while k < blocks.len() && seen < count {
+        var q = blocks[k][0]
+        let end = blocks[k][1]
+        while q + 8 <= end && seen < count {
+            let t = u(f, q, 2)
+            let n = u(f, q + 2, 2)
+            q += 8
+            seen += 1
+            if t == 16 {
+                blocks.push([addr(f, q, f.so), addr(f, q, f.so) + u(f, q + f.so, f.sl)])
+            } else if t != 0 {
+                out.push([t, q, n])
+            }
+            q += n
+        }
+        k += 1
+    }
+    return Ok(out)
+}
+
+// ------------------------------------------------------------------ datatypes and dataspaces
+
+/// A datatype message at `at`: {class, size, name, le, signed, pad, base (vlen)}.
+fn datatype(f: File, at: i64) -> map<str, any> {
+    let c0 = f.b[at].item() as i64
+    let cls = c0 & 15
+    let bits0 = f.b[at + 1].item() as i64
+    let size = u(f, at + 4, 4)
+    var dt: map<str, any> = {"class": cls, "size": size, "le": (bits0 & 1) == 0, "signed": (bits0 & 8) != 0, "name": "class-{cls}"}
+    if cls == 0 {
+        dt["name"] = "{if (bits0 & 8) != 0 { "int" } else { "uint" }}{size * 8}"
+    } else if cls == 1 {
+        dt["name"] = "float{size * 8}"
+    } else if cls == 3 {
+        dt["name"] = "string"
+        dt["pad"] = bits0 & 15
+    } else if cls == 7 {
+        dt["name"] = "reference"
+    } else if cls == 9 {
+        let vt = bits0 & 15
+        dt["name"] = if vt == 1 { "vlen-string" } else { "vlen" }
+    }
+    return dt
+}
+
+/// A dataspace message: its dimensions ([] for a scalar; None for null).
+fn dataspace(f: File, at: i64) -> ?i64[] {
+    let ver = f.b[at].item() as i64
+    let rank = f.b[at + 1].item() as i64
+    var p = at + 8
+    if ver == 2 {
+        if (f.b[at + 3].item() as i64) == 2 { return None }
+        p = at + 4
+    }
+    var dims: i64[] = []
+    for i in 0..rank { dims.push(u(f, p + i * f.sl, f.sl)) }
+    return Some(dims)
+}
+
+fn count_of(dims: i64[]) -> i64 {
+    var n = 1
+    for d in dims { n = n * d }
+    return n
+}
+
+/// Raw values (a u8 tensor of `n` values of the datatype) as numbers: an f64 tensor.
+fn numbers(raw: any, dt: map<str, any>) -> Result<any, str> {
+    let size: i64 = dt["size"]
+    let le: bool = dt["le"]
+    if dt["class"] == 1 {
+        if size == 4 { return Ok(floats_of(ints_of(raw, 4, le))) }
+        if size == 8 { return Ok(doubles_of(raw, le)) }
+        return Err("hdf5: {size * 8}-bit floats are not read")
+    }
+    if dt["class"] == 0 || dt["class"] == 7 || dt["class"] == 8 {
+        if size == 8 {
+            // (above 2^53 an i64 is not exact in f64; netCDF files hold small numbers here)
+            let hi = ints_of(raw.reshape([-1, 8]).narrow(1, if le { 4 } else { 0 }, 4).reshape(-1), 4, le).to(f64)
+            let lo = ints_of(raw.reshape([-1, 8]).narrow(1, if le { 0 } else { 4 }, 4).reshape(-1), 4, le).to(f64)
+            var v = hi * 4294967296.0 + lo
+            if dt["signed"] { v = v.where(hi < 2147483648.0, v - 18446744073709551616.0) }
+            return Ok(v)
+        }
+        var v = ints_of(raw, size, le).to(f64)
+        if dt["signed"] {
+            let top = pow(2.0, (size * 8 - 1) as f64)
+            v = v.where(v < top, v - top * 2.0)
+        }
+        return Ok(v)
+    }
+    return Err("hdf5: {dt["name"]} values are not read as numbers")
+}
+
+/// A string from the global heap (a variable-length string's element: length, collection
+/// address, index).
+fn global_string(f: File, at: i64) -> str {
+    let col = addr(f, at + 4, f.so)
+    let idx = u(f, at + 4 + f.so, 4)
+    if col == UNDEF || sig(f, col) != "GCOL" { return "" }
+    let size = u(f, col + 8, f.sl)
+    var p = col + 8 + f.sl
+    while p < col + size {
+        let i = u(f, p, 2)
+        let n = u(f, p + 8, f.sl)
+        if i == 0 { break }
+        if i == idx { return text(f, p + 8 + f.sl, n) }
+        p += 8 + f.sl + ((n + 7) / 8) * 8
+    }
+    return ""
+}
+
+/// A value of `n` elements of a datatype at `at`: a number or a list of numbers, a string or
+/// a list of them.
+fn value(f: File, at: i64, dt: map<str, any>, dims: i64[]) -> Result<any, str> {
+    let n = count_of(dims)
+    let size: i64 = dt["size"]
+    if dt["name"] == "string" {
+        var out: str[] = []
+        for i in 0..n { out.push(text(f, at + i * size, size).trim_end()) }
+        return Ok(if n == 1 { out[0] } else { out })
+    }
+    if dt["name"] == "vlen-string" {
+        var out: str[] = []
+        for i in 0..n { out.push(global_string(f, at + i * (4 + f.so + 4))) }
+        return Ok(if n == 1 && dims.len() == 0 { out[0] } else { out })
+    }
+    let v = numbers(f.b.narrow(0, at, n * size), dt)?
+    let xs = v.tolist()
+    if dims.len() == 0 { return Ok(xs[0]) }
+    return Ok(xs)
+}
+
+// ------------------------------------------------------------------ attributes
+
+/// An attribute message at `at`: (name, value); the value is None for types not read.
+fn attribute(f: File, at: i64) -> (str, any) {
+    let ver = f.b[at].item() as i64
+    let nlen = u(f, at + 2, 2)
+    let dtl = u(f, at + 4, 2)
+    let dsl = u(f, at + 6, 2)
+    var p = at + 8
+    if ver == 3 { p += 1 }
+    let pad = |x: i64| -> i64 { if ver == 1 { ((x + 7) / 8) * 8 } else { x } }
+    let name = text(f, p, nlen)
+    p += pad(nlen)
+    let dt = datatype(f, p)
+    p += pad(dtl)
+    let dims = dataspace(f, p)
+    p += pad(dsl)
+    match dims {
+        None => return (name, None),
+        Some(d) => {
+            match value(f, p, dt, d) {
+                Ok(v) => return (name, v),
+                Err(_) => return (name, None),
+            }
+        },
+    }
+}
+
+// ------------------------------------------------------------------ fractal heaps and v2 B-trees
+
+struct Heap {
+    id_len: i64,
+    max_heap_bits: i64,
+    start: i64,
+    max_direct: i64,
+    width: i64,
+    /// [block offset in the heap, address, size] of every direct block
+    blocks: i64[][],
+    off_bytes: i64,
+    len_bytes: i64,
+}
+
+fn heap_open(f: File, at: i64) -> Result<Heap, str> {
+    if sig(f, at) != "FRHP" { return Err("hdf5: no fractal heap at {at}") }
+    let id_len = u(f, at + 5, 2)
+    let filt_len = u(f, at + 7, 2)
+    if filt_len != 0 { return Err("hdf5: filtered fractal heaps are not read") }
+    let max_managed = u(f, at + 10, 4)
+    var p = at + 14 + f.sl + f.so + f.sl + f.so + 8 * f.sl
+    let width = u(f, p, 2)
+    let start = u(f, p + 2, f.sl)
+    let max_direct = u(f, p + 2 + f.sl, f.sl)
+    let max_bits = u(f, p + 2 + 2 * f.sl, 2)
+    let root = addr(f, p + 6 + 2 * f.sl, f.so)
+    let rows = u(f, p + 6 + 2 * f.sl + f.so, 2)
+    let off_bytes = (max_bits + 7) / 8
+    // (the length: bytes for the largest direct block's offsets or the largest managed
+    // object, the smaller; H5HF__hdr_finish_init)
+    var log_dir = 0
+    var t = max_direct
+    while t > 1 {
+        t = t / 2
+        log_dir += 1
+    }
+    let len_bytes = min((log_dir + 7) / 8, enc_size(max_managed))
+    var h = Heap { id_len: id_len, max_heap_bits: max_bits, start: start, max_direct: max_direct, width: width, blocks: [], off_bytes: off_bytes, len_bytes: len_bytes }
+    if root == UNDEF { return Ok(h) }
+    if rows == 0 {
+        h.blocks.push([0, root, start])
+        return Ok(h)
+    }
+    // the root indirect block: rows of `width` children; rows 0 and 1 hold blocks of the
+    // starting size, then each row doubles, up to the largest direct block
+    var log_start = 0
+    var x = start
+    while x > 1 {
+        x = x / 2
+        log_start += 1
+    }
+    var log_max = 0
+    x = max_direct
+    while x > 1 {
+        x = x / 2
+        log_max += 1
+    }
+    let max_direct_rows = log_max - log_start + 2
+    if sig(f, root) != "FHIB" { return Err("hdf5: no indirect block at {root}") }
+    var q = root + 5 + f.so + off_bytes
+    var off = 0
+    for r in 0..rows {
+        let bs = if r < 2 { start } else { start * (1 << (r - 1)) }
+        for _ in 0..width {
+            if r >= max_direct_rows { return Err("hdf5: fractal heaps with nested indirect blocks are not read") }
+            let a = addr(f, q, f.so)
+            q += f.so
+            if a != UNDEF { h.blocks.push([off, a, bs]) }
+            off += bs
+        }
+    }
+    return Ok(h)
+}
+
+/// A heap object's bytes (address and length in the file) from its heap ID at `at`.
+fn heap_object(f: File, h: Heap, at: i64) -> Result<i64[], str> {
+    let first = f.b[at].item() as i64
+    let kind = (first >> 4) & 3
+    if kind == 2 {
+        // tiny: the object is in the ID itself
+        return Ok([at + 1, (first & 15) + 1])
+    }
+    if kind != 0 { return Err("hdf5: huge fractal-heap objects are not read") }
+    let off = u(f, at + 1, h.off_bytes)
+    let len = u(f, at + 1 + h.off_bytes, h.len_bytes)
+    for bl in h.blocks {
+        if off >= bl[0] && off < bl[0] + bl[2] { return Ok([bl[1] + (off - bl[0]), len]) }
+    }
+    return Err("hdf5: heap offset {off} is in no direct block")
+}
+
+/// Every record of a v2 B-tree, in order: their addresses in the file.
+fn btree2_records(f: File, at: i64) -> Result<i64[], str> {
+    if sig(f, at) != "BTHD" { return Err("hdf5: no v2 B-tree at {at}") }
+    let node_size = u(f, at + 6, 4)
+    let rec_size = u(f, at + 10, 2)
+    let depth = u(f, at + 12, 2)
+    let root = addr(f, at + 16, f.so)
+    let root_n = u(f, at + 16 + f.so, 2)
+    if root == UNDEF || root_n == 0 { return Ok([]) }
+    // the sizes of child pointers at each depth (H5B2__hdr_init)
+    var max_nrec: i64[] = [(node_size - 10) / rec_size]
+    var cum: i64[] = [max_nrec[0]]
+    var cum_size: i64[] = [0]
+    let nrec_size = enc_size(max_nrec[0])
+    for d in 1..depth + 1 {
+        let ptr = f.so + nrec_size + if d > 1 { cum_size[d - 1] } else { 0 }
+        let m = (node_size - (10 + ptr)) / (rec_size + ptr)
+        max_nrec.push(m)
+        let c = (m + 1) * cum[d - 1] + m
+        cum.push(c)
+        cum_size.push(enc_size(c))
+    }
+    var out: i64[] = []
+    // (an explicit stack of [node, records, depth])
+    var stack: i64[][] = [[root, root_n, depth]]
+    while stack.len() > 0 {
+        let top = stack.pop().unwrap()
+        let node = top[0]
+        let n = top[1]
+        let d = top[2]
+        let recs = node + 6
+        if d == 0 {
+            for i in 0..n { out.push(recs + i * rec_size) }
+            continue
+        }
+        // children after the records; visit child 0, record 0, child 1, ... (pushed in reverse)
+        let ptr = f.so + nrec_size + if d > 1 { cum_size[d - 1] } else { 0 }
+        var p = recs + n * rec_size
+        var kids: i64[][] = []
+        for i in 0..n + 1 {
+            kids.push([addr(f, p, f.so), u(f, p + f.so, nrec_size), d - 1])
+            p += ptr
+        }
+        // (record order matters only for listing; collect children then records)
+        var i = n
+        while i >= 0 {
+            stack.push(kids[i])
+            i -= 1
+        }
+        for k in 0..n { out.push(recs + k * rec_size) }
+    }
+    return Ok(out)
+}
+
+// ------------------------------------------------------------------ groups
+
+fn link_message(f: File, at: i64) -> (str, i64) {
+    let flags = f.b[at + 1].item() as i64
+    var p = at + 2
+    var ltype = 0
+    if flags & 8 != 0 {
+        ltype = f.b[p].item() as i64
+        p += 1
+    }
+    if flags & 4 != 0 { p += 8 }
+    if flags & 16 != 0 { p += 1 }
+    let ls = 1 << (flags & 3)
+    let nlen = u(f, p, ls)
+    p += ls
+    let name = text(f, p, nlen)
+    p += nlen
+    if ltype != 0 { return (name, UNDEF) }
+    return (name, addr(f, p, f.so))
+}
+
+/// Symbol table groups (superblock 0/1 files): the v1 B-tree of group nodes and the local heap.
+fn symbol_table(f: File, btree: i64, lheap: i64) -> Result<any[], str> {
+    var into: map<str, i64> = {}
+    var order: str[] = []
+    if sig(f, lheap) != "HEAP" { return Err("hdf5: no local heap at {lheap}") }
+    let data = addr(f, lheap + 8 + 2 * f.sl, f.so)
+    var stack: i64[] = [btree]
+    while stack.len() > 0 {
+        let node = stack.pop().unwrap()
+        if sig(f, node) != "TREE" { return Err("hdf5: no B-tree node at {node}") }
+        let level = f.b[node + 5].item() as i64
+        let n = u(f, node + 6, 2)
+        var p = node + 8 + 2 * f.so
+        for i in 0..n {
+            let child = addr(f, p + f.sl * (i + 1) + f.so * i, f.so)
+            if level > 0 {
+                stack.push(child)
+            } else {
+                if sig(f, child) != "SNOD" { return Err("hdf5: no symbol node at {child}") }
+                let count = u(f, child + 6, 2)
+                for k in 0..count {
+                    let e = child + 8 + k * (2 * f.so + 24)
+                    let name = text(f, data + u(f, e, f.so), 1024)
+                    into[name] = addr(f, e + f.so, f.so)
+                    order.push(name)
+                }
+            }
+        }
+    }
+    return Ok([into, order])
+}
+
+/// What the object header at `at` holds: (links when a group, attributes, messages).
+fn object(f: File, at: i64) -> Result<any[], str> {
+    let ms = messages(f, at)?
+    var links: map<str, i64> = {}
+    var order: str[] = []
+    var attrs: map<str, any> = {}
+    var group = false
+    for m in ms {
+        let t = m[0]
+        let p = m[1]
+        if t == 6 {
+            group = true
+            let (n, a) = link_message(f, p)
+            links[n] = a
+            order.push(n)
+        } else if t == 2 {
+            group = true
+            let flags = f.b[p + 1].item() as i64
+            var q = p + 2
+            if flags & 1 != 0 { q += 8 }
+            let heap = addr(f, q, f.so)
+            let names = addr(f, q + f.so, f.so)
+            if heap != UNDEF && names != UNDEF {
+                let h = heap_open(f, heap)?
+                for r in btree2_records(f, names)? {
+                    let o = heap_object(f, h, r + 4)?
+                    let (n, a) = link_message(f, o[0])
+                    links[n] = a
+                    order.push(n)
+                }
+            }
+        } else if t == 17 {
+            group = true
+            let st = symbol_table(f, addr(f, p, f.so), addr(f, p + f.so, f.so))?
+            let lk: map<str, i64> = st[0]
+            for n in st[1] {
+                links[n] = lk[n]
+                order.push(n)
+            }
+        } else if t == 12 {
+            let (n, v) = attribute(f, p)
+            attrs[n] = v
+        } else if t == 21 {
+            let flags = f.b[p + 1].item() as i64
+            var q = p + 2
+            if flags & 1 != 0 { q += 2 }
+            let heap = addr(f, q, f.so)
+            let names = addr(f, q + f.so, f.so)
+            if heap != UNDEF && names != UNDEF {
+                let h = heap_open(f, heap)?
+                for r in btree2_records(f, names)? {
+                    let o = heap_object(f, h, r)?
+                    let (n, v) = attribute(f, o[0])
+                    attrs[n] = v
+                }
+            }
+        }
+    }
+    return Ok([group, links, order, attrs, ms])
+}
+
+impl File {
+    /// The group at `path` ("/" or "" the root, "a/b" inside).
+    pub fn group(self, path: str = "/") -> Result<Group, str> {
+        let at = self.find(path)?
+        let o = object(self, at)?
+        if !o[0] { return Err("hdf5: {path} is not a group") }
+        return Ok(Group { name: path, links: o[1], order: o[2], attrs: o[3] })
+    }
+
+    /// The names of a group's members (the root's by default), sorted (as h5py lists them).
+    pub fn names(self, path: str = "/") -> Result<str[], str> = Ok(self.group(path)?.order.sorted())
+
+    /// The file's (root group's) attributes.
+    pub fn attrs(self) -> Result<map<str, any>, str> = Ok(self.group("/")?.attrs)
+
+    /// The object header address of a path.
+    fn find(self, path: str) -> Result<i64, str> {
+        var at = self.root
+        for part in path.split("/") {
+            if part == "" { continue }
+            let o = object(self, at)?
+            let links: map<str, i64> = o[1]
+            match links.get(part) {
+                Some(a) => at = a,
+                None => return Err("hdf5: no {part} in {path}"),
+            }
+            if at == UNDEF { return Err("hdf5: {path} is a soft or external link (not followed)") }
+        }
+        return Ok(at)
+    }
+
+    /// The dataset at `path`.
+    pub fn dataset(self, path: str) -> Result<Dataset, str> {
+        let at = self.find(path)?
+        let o = object(self, at)?
+        let ms: i64[][] = o[4]
+        var shape: ?i64[] = None
+        var dt: map<str, any> = {}
+        var layout: map<str, any> = {}
+        var filters: str[] = []
+        var fids: i64[] = []
+        for m in ms {
+            let t = m[0]
+            let p = m[1]
+            if t == 1 { shape = dataspace(self, p) }
+            if t == 3 { dt = datatype(self, p) }
+            if t == 8 { layout = layout_of(self, p)? }
+            if t == 11 {
+                let fl = filters_of(self, p)
+                filters = fl[0]
+                fids = fl[1]
+            }
+        }
+        if layout.len() == 0 { return Err("hdf5: {path} is not a dataset") }
+        layout["filter_ids"] = fids
+        let sh = shape ?? []
+        let chunks: i64[] = layout.get("chunks") ?? []
+        return Ok(Dataset { name: path, shape: sh, dtype: dt["name"], size: dt["size"], chunks: chunks, filters: filters, attrs: o[3], layout: layout, dt: dt })
+    }
+
+    /// Reads dataset `path` (`Dataset.read`).
+    pub fn read(self, path: str) -> Result<any, str> = self.dataset(path)?.read(self)
+}
+
+fn layout_of(f: File, p: i64) -> Result<map<str, any>, str> {
+    let ver = f.b[p].item() as i64
+    if ver < 3 { return Err("hdf5: data layout version {ver} is not read") }
+    let cls = f.b[p + 1].item() as i64
+    if cls == 0 { return Ok({"class": "compact", "address": p + 4, "bytes": u(f, p + 2, 2)}) }
+    if cls == 1 { return Ok({"class": "contiguous", "address": addr(f, p + 2, f.so), "bytes": u(f, p + 2 + f.so, f.sl)}) }
+    if cls != 2 { return Err("hdf5: data layout class {cls} (virtual) is not read") }
+    if ver == 3 {
+        let nd = f.b[p + 2].item() as i64
+        let bt = addr(f, p + 3, f.so)
+        var dims: i64[] = []
+        for i in 0..nd { dims.push(u(f, p + 3 + f.so + 4 * i, 4)) }
+        return Ok({"class": "chunked", "index": "btree1", "address": bt, "chunks": dims[0..nd - 1], "rank1": nd})
+    }
+    // version 4
+    let flags = f.b[p + 2].item() as i64
+    let nd = f.b[p + 3].item() as i64
+    let es = f.b[p + 4].item() as i64
+    var dims: i64[] = []
+    for i in 0..nd { dims.push(u(f, p + 5 + es * i, es)) }
+    var q = p + 5 + es * nd
+    let it = f.b[q].item() as i64
+    q += 1
+    var lay: map<str, any> = {"class": "chunked", "chunks": dims[0..nd - 1], "rank1": nd}
+    if it == 1 {
+        lay["index"] = "single"
+        if flags & 2 != 0 {
+            lay["filtered_size"] = u(f, q, f.sl)
+            q += f.sl + 4
+        }
+    } else if it == 2 {
+        lay["index"] = "implicit"
+    } else if it == 3 {
+        lay["index"] = "fixed"
+        q += 1
+    } else {
+        lay["index"] = "type {it}"
+        return Ok(lay)
+    }
+    lay["address"] = addr(f, q, f.so)
+    return Ok(lay)
+}
+
+fn filters_of(f: File, p: i64) -> any[] {
+    let ver = f.b[p].item() as i64
+    let n = f.b[p + 1].item() as i64
+    var q = if ver == 1 { p + 8 } else { p + 2 }
+    var names: str[] = []
+    var ids: i64[] = []
+    for _ in 0..n {
+        let id = u(f, q, 2)
+        q += 2
+        var nlen = 0
+        if ver == 1 || id >= 256 {
+            nlen = u(f, q, 2)
+            q += 2
+        }
+        let nv = u(f, q + 2, 2)
+        q += 4
+        if nlen > 0 { q += if ver == 1 { ((nlen + 7) / 8) * 8 } else { nlen } }
+        q += 4 * nv
+        if ver == 1 && nv % 2 == 1 { q += 4 }
+        ids.push(id)
+        names.push(if id == 1 { "deflate" } else if id == 2 { "shuffle" } else if id == 3 { "fletcher32" } else if id == 4 { "szip" } else if id == 5 { "nbit" } else if id == 6 { "scaleoffset" } else { "filter {id}" })
+    }
+    return [names, ids]
+}
+
+/// One chunk's bytes, its filters undone (`mask` bit i set: filter i was not applied).
+fn unfilter(f: File, at: i64, n: i64, ids: i64[], mask: i64, size: i64) -> Result<any, str> {
+    var data = f.b.narrow(0, at, n)
+    var i = ids.len() - 1
+    while i >= 0 {
+        if (mask >> i) & 1 == 0 {
+            let id = ids[i]
+            if id == 1 {
+                data = gzip.decompress(data, format: "zlib")?
+            } else if id == 2 {
+                if size > 1 {
+                    let k = data.shape[0] / size
+                    let body = data.narrow(0, 0, k * size).reshape([size, k]).transpose(0, 1).reshape(-1)
+                    data = if k * size < data.shape[0] { tensor.concat([body, data.narrow(0, k * size, data.shape[0] - k * size)]) } else { body }
+                }
+            } else if id == 3 {
+                data = data.narrow(0, 0, data.shape[0] - 4)
+            } else {
+                return Err("hdf5: filter {id} is not read")
+            }
+        }
+        i -= 1
+    }
+    return Ok(data.to(u8))
+}
+
+/// The chunks of a chunked dataset: [offsets..., address, stored size, filter mask] each.
+fn chunk_list(f: File, ds: Dataset) -> Result<i64[][], str> {
+    let lay = ds.layout
+    let rank = ds.shape.len()
+    let idx: str = lay["index"]
+    if !["btree1", "single", "implicit", "fixed"].contains(idx) { return Err("hdf5: chunk index {idx} is not read (datasets with unlimited dimensions)") }
+    let a: i64 = lay["address"]
+    var out: i64[][] = []
+    if a == UNDEF { return Ok(out) }
+    let chunks: i64[] = lay["chunks"]
+    // chunk grid
+    var grid: i64[] = []
+    for d in 0..rank { grid.push((ds.shape[d] + chunks[d] - 1) / chunks[d]) }
+    let nchunks = count_of(grid)
+    let csize = count_of(chunks) * ds.size
+    let place = |k: i64| -> i64[] {
+        var offs: i64[] = []
+        var r = k
+        var d = rank - 1
+        var tmp: i64[] = []
+        while d >= 0 {
+            tmp.push((r % grid[d]) * chunks[d])
+            r = r / grid[d]
+            d -= 1
+        }
+        var j = tmp.len() - 1
+        while j >= 0 {
+            offs.push(tmp[j])
+            j -= 1
+        }
+        return offs
+    }
+    if idx == "single" {
+        var z: i64[] = []
+        for _ in 0..rank { z.push(0) }
+        out.push(z + [a, lay.get("filtered_size") ?? csize, 0])
+        return Ok(out)
+    }
+    if idx == "implicit" {
+        for k in 0..nchunks { out.push(place(k) + [a + k * csize, csize, 0]) }
+        return Ok(out)
+    }
+    if idx == "fixed" {
+        if sig(f, a) != "FAHD" { return Err("hdf5: no fixed array at {a}") }
+        let ctype = f.b[a + 5].item() as i64
+        let esize = f.b[a + 6].item() as i64
+        let n = u(f, a + 8, f.sl)
+        let db = addr(f, a + 8 + f.sl, f.so)
+        // (data blocks paged when large are not read)
+        var q = db + 6 + f.so
+        for k in 0..n {
+            let e = q + k * esize
+            let ca = addr(f, e, f.so)
+            if ca == UNDEF { continue }
+            if ctype == 1 {
+                let cs = esize - f.so - 4
+                out.push(place(k) + [ca, u(f, e + f.so, cs), u(f, e + f.so + cs, 4)])
+            } else {
+                out.push(place(k) + [ca, csize, 0])
+            }
+        }
+        return Ok(out)
+    }
+    if idx != "btree1" { return Err("hdf5: chunk index {idx} is not read (datasets with unlimited dimensions)") }
+    let r1: i64 = lay["rank1"]
+    var stack: i64[] = [a]
+    while stack.len() > 0 {
+        let node = stack.pop().unwrap()
+        if sig(f, node) != "TREE" { return Err("hdf5: no chunk B-tree node at {node}") }
+        let level = f.b[node + 5].item() as i64
+        let n = u(f, node + 6, 2)
+        let ks = 8 + 8 * r1
+        var p = node + 8 + 2 * f.so
+        for _ in 0..n {
+            let sz = u(f, p, 4)
+            let mask = u(f, p + 4, 4)
+            var offs: i64[] = []
+            for d in 0..rank { offs.push(u(f, p + 8 + 8 * d, 8)) }
+            let child = addr(f, p + ks, f.so)
+            if level > 0 { stack.push(child) } else { out.push(offs + [child, sz, mask]) }
+            p += ks + f.so
+        }
+    }
+    return Ok(out)
+}
+
+impl Dataset {
+    /// The stored values: an f32 tensor of the dataset's shape for integers up to 16 bits and
+    /// 32-bit floats, f64 otherwise (strings: a list). Raw numbers: no fill values, scale or
+    /// offset applied (`hdf5.netcdf.variable` does that).
+    pub fn read(self, f: File) -> Result<any, str> {
+        let n = count_of(self.shape)
+        let lay = self.layout
+        let narrow = (self.dt["class"] == 0 && self.size <= 2) || (self.dt["class"] == 1 && self.size == 4)
+        if self.dt["class"] == 3 || self.dt["class"] == 9 {
+            let a: i64 = lay["address"]
+            if lay["class"] == "chunked" { return Err("hdf5: chunked strings are not read") }
+            return value(f, a, self.dt, self.shape)
+        }
+        var flat: any = tensor.zeros(0)
+        if lay["class"] == "compact" || lay["class"] == "contiguous" {
+            let a: i64 = lay["address"]
+            if a == UNDEF {
+                flat = tensor.zeros(n).to(f64)
+            } else {
+                flat = numbers(f.b.narrow(0, a, n * self.size), self.dt)?
+            }
+        } else {
+            let ids: i64[] = lay["filter_ids"]
+            let rank = self.shape.len()
+            let ch = self.chunks
+            let list = chunk_list(f, self)?
+            // the chunks decoded into one padded array, then cut to the shape
+            var grid: i64[] = []
+            for d in 0..rank { grid.push((self.shape[d] + ch[d] - 1) / ch[d]) }
+            let csize = count_of(ch)
+            var pieces: map<i64, any> = {}
+            for c in list {
+                var k = 0
+                for d in 0..rank { k = k * grid[d] + c[d] / ch[d] }
+                let raw = unfilter(f, c[rank], c[rank + 1], ids, c[rank + 2], self.size)?
+                let v = numbers(raw.narrow(0, 0, csize * self.size), self.dt)?
+                pieces[k] = if narrow { v.to(f32) } else { v }
+            }
+            let fill = if narrow { tensor.zeros(csize).to(f32) } else { tensor.zeros(csize).to(f64) }
+            // assemble: along the last axis first
+            var blocks: any[] = []
+            for k in 0..count_of(grid) { blocks.push((pieces.get(k) ?? fill).reshape(ch)) }
+            var axis = rank - 1
+            var level = blocks
+            var g = grid
+            while axis >= 0 {
+                var next: any[] = []
+                let m = g[axis]
+                var i = 0
+                while i < level.len() {
+                    next.push(tensor.concat(level[i..i + m], axis: axis))
+                    i += m
+                }
+                level = next
+                axis -= 1
+            }
+            var whole = level[0]
+            for d in 0..rank { whole = whole.narrow(d, 0, self.shape[d]) }
+            return Ok(whole)
+        }
+        let v = if narrow { flat.to(f32) } else { flat }
+        return Ok(if self.shape.len() == 0 { v.reshape([]) } else { v.reshape(self.shape) })
+    }
+}

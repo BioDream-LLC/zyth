@@ -1,0 +1,87 @@
+// The hdf5 package (item 211) on files h5py and netCDF4 wrote from invented values
+// (make_files.py); what h5py and netCDF4 read back from them is the reference.
+use hdf5.{open}
+use hdf5.netcdf.{variable}
+use hdf5.tests.reference.{REFERENCE}
+
+fn differ(t: any, want: any[]) -> i64 {
+    let got = t.to(f64).reshape(-1).tolist()
+    if got.len() != want.len() { return -1 }
+    var bad = 0
+    for i in 0..got.len() {
+        let w = want[i]
+        if w == None {
+            if got[i] == got[i] { bad += 1 }
+        } else if got[i] != w {
+            bad += 1
+        }
+    }
+    return bad
+}
+
+@test
+fn the_oldest_layout() {
+    let ref = json.parse(REFERENCE).unwrap()["old"]
+    let f = open("tests/data/old.h5").unwrap()
+    assert(f.names().unwrap() == ref["names"], "{f.names().unwrap()}")
+    assert(f.names("grp/sub").unwrap() == ref["sub"])
+    for n in ["contiguous", "chunked", "big_endian", "compact"] {
+        let d = f.dataset(n).unwrap()
+        let bad = differ(d.read(f).unwrap(), ref[n])
+        assert(bad == 0, "{n}: {bad} values differ from h5py's ({d.layout["class"]}, {d.filters})")
+    }
+    let c = f.dataset("chunked").unwrap()
+    assert(c.dtype == "int16" && c.chunks == [10, 16] && c.filters == ["shuffle", "deflate", "fletcher32"] && c.layout["index"] == "btree1", "{c.dtype} {c.chunks} {c.filters}")
+    assert(f.dataset("big_endian").unwrap().dtype == "int32" && f.dataset("compact").unwrap().layout["class"] == "compact")
+    assert(f.read("scalar").unwrap().item() == ref["scalar"] && f.dataset("scalar").unwrap().shape == [])
+    let u8 = f.dataset("grp/sub/u8").unwrap()
+    assert(differ(u8.read(f).unwrap(), ref["u8"]) == 0 && u8.shape == [37, 53] && u8.dtype == "uint8")
+    assert(u8.attrs["units"] == "counts" && u8.attrs["vlen"] == "a variable-length string" && u8.attrs["scale"] == [0.25, 0.5], "{u8.attrs}")
+    let a = f.attrs().unwrap()
+    assert(a["title"] == "invented field, oldest layout" && a["count"] == 42.0, "{a}")
+}
+
+@test
+fn the_newest_layout() {
+    let ref = json.parse(REFERENCE).unwrap()["new"]
+    let f = open("tests/data/new.h5").unwrap()
+    // 23 members: the links are dense (a fractal heap and a v2 B-tree)
+    assert(f.names().unwrap() == ref["names"], "{f.names().unwrap()}")
+    assert(differ(f.read("v07").unwrap(), ref["v07"]) == 0)
+    let d = f.dataset("fixed_array").unwrap()
+    assert(d.layout["index"] == "fixed" && d.dtype == "uint16", "{d.layout}")
+    assert(differ(d.read(f).unwrap(), ref["fixed_array"]) == 0)
+    // 31 dense attributes
+    assert(d.attrs.len() == 31 && d.attrs["attr17"] == ref["attr17"] && d.attrs["note"] == "dense attributes", "{d.attrs.len()}")
+    let s = f.dataset("single_chunk").unwrap()
+    assert(s.layout["index"] == "single" && s.dtype == "float32", "{s.layout}")
+    assert(differ(s.read(f).unwrap(), ref["single_chunk"]) == 0)
+    // an unlimited dimension's chunk index is not read, and says so
+    let g = f.dataset("growing").unwrap()
+    let e = g.read(f).unwrap_err()
+    assert(e.contains("unlimited"), e)
+}
+
+@test
+fn netcdf_packing_as_netcdf4_python_unpacks_it() {
+    let ref = json.parse(REFERENCE).unwrap()["packed"]
+    let f = open("tests/data/packed.nc").unwrap()
+    let cmi = variable(f, "CMI").unwrap()
+    assert(cmi.shape == [37, 53] && "{cmi.dtype}" == "f32", "{cmi.shape} {cmi.dtype}")
+    let bad = differ(cmi, ref["CMI"])
+    assert(bad == 0, "CMI: {bad} values differ from netCDF4's")
+    // the fill value, values outside valid_range: NaN
+    assert(cmi[0][0].item() != cmi[0][0].item() && cmi[1][0].item() != cmi[1][0].item())
+    assert(differ(variable(f, "temp").unwrap(), ref["temp"]) == 0)
+    assert(f.attrs().unwrap()["title"] == ref["title"])
+    // raw: no mask, no scale
+    let raw = variable(f, "CMI", mask: false, scale: false).unwrap()
+    assert(raw[0][0].item() == 65535.0, "{raw[0][0].item()}")
+}
+
+@test
+fn what_is_not_hdf5_is_refused() {
+    assert(open([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).is_err())
+    let f = open("tests/data/old.h5").unwrap()
+    assert(f.dataset("nothing").is_err() && f.dataset("grp").is_err())
+}

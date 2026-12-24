@@ -10,16 +10,19 @@
 //! Textures are made once per glTF texture: sRGB for base colour and emission, linear for the
 //! normal, metal/roughness and occlusion maps. Each texture is sampled with its own sampler and
 //! texture transform (KHR_texture_transform). Primitives with a normal map but no tangents get
-//! MikkTSpace tangents (`gfx.tangents`), as glTF asks. Morph targets are applied on the CPU
-//! when their weights change (the vertex buffer is written again through `Renderer.morph`,
-//! which keeps the positions before for motion vectors); the file's punctual lights
+//! MikkTSpace tangents (`gfx.tangents`), as glTF asks. Morph targets are applied on the GPU
+//! (`Renderer.morph_targets`: the targets in a texture, the weights in each object's uniforms,
+//! added in the vertex shaders, the weights before kept for motion vectors); with more than
+//! `MAX_MORPH_TARGETS` targets, or `r.gpu_morph = false`, on the CPU when their weights change
+//! (the vertex buffer is written again through `Renderer.morph`, which keeps the positions
+//! before for motion vectors); the file's punctual lights
 //! (KHR_lights_punctual) are added to the renderer and follow their nodes; `m.camera(k)` gives
 //! the file's cameras.
 
 use zyth.gfx
 use scene3d.{mul, identity}
 use scene3d.gltf.{Gltf, TexRef, Primitive, MorphTarget}
-use scene3d.pbr.{Renderer, Material, Camera, PunctualLight, geometry}
+use scene3d.pbr.{Renderer, Material, Camera, PunctualLight, geometry, MAX_MORPH_TARGETS}
 use scene3d.mat.{transform_point}
 
 /// One drawn primitive: the renderer's object, the node it hangs on, the skin it follows.
@@ -32,6 +35,15 @@ pub struct Part {
     prim: i64 = -1,
     /// the morph weights last written into its vertices
     weights: f64[] = [],
+    /// its morph targets are applied on the GPU (`Renderer.morph_targets`)
+    gpu: bool = false,
+}
+
+/// Whether a primitive's morph targets can be applied on the GPU (`allowed`: the renderer's `gpu_morph`).
+fn on_gpu(allowed: bool, p: Primitive) -> bool {
+    if !allowed || p.targets.len() == 0 || p.targets.len() > MAX_MORPH_TARGETS { return false }
+    let kinds = 1 + (if p.targets.any(|t| t.normals.len() > 0) { 1 } else { 0 }) + (if p.tangents.len() > 0 && p.targets.any(|t| t.tangents.len() > 0) { 1 } else { 0 })
+    return p.targets.len() * kinds * p.vertex_count() <= 2048 * 2048
 }
 
 /// A glTF scene in a renderer.
@@ -165,7 +177,8 @@ impl Model {
         for mesh in g.meshes {
             var gs: any[] = []
             for p in mesh.primitives {
-                gs.push(if p.targets.len() > 0 { None } else { geometry(p.positions, p.indices, normals: p.normals, uvs: p.uvs, uvs1: p.uvs1, tangents: p.tangents, colors: p.colors, joints: p.joints, weights: p.weights, min: p.min, max: p.max) })
+                // (morphed on the GPU, the vertex buffer is never written: shared as well)
+                gs.push(if p.targets.len() > 0 && !on_gpu(r.gpu_morph, p) { None } else { geometry(p.positions, p.indices, normals: p.normals, uvs: p.uvs, uvs1: p.uvs1, tangents: p.tangents, colors: p.colors, joints: p.joints, weights: p.weights, min: p.min, max: p.max) })
             }
             geos.push(gs)
         }
@@ -179,7 +192,22 @@ impl Model {
                 // (a morphed mesh gets geometry of its own on each node)
                 let geo = geos[nd.mesh][k] ?? geometry(p.positions, p.indices, normals: p.normals, uvs: p.uvs, uvs1: p.uvs1, tangents: p.tangents, colors: p.colors, joints: p.joints, weights: p.weights, min: p.min, max: p.max)
                 let i = r.add(geo, mat, model: mul(at, m.pose[n]))
-                m.parts.push(Part { object: i, node: n, skin: if p.joints.len() > 0 { nd.skin } else { -1 }, mesh: nd.mesh, prim: k })
+                let gpu = on_gpu(r.gpu_morph, p)
+                if gpu {
+                    let none: f64[] = []
+                    r.morph_targets(i, p.targets.map(|t| t.positions), normals: p.targets.map(|t| if t.normals.len() == p.normals.len() { t.normals } else { none }), tangents: p.targets.map(|t| if p.tangents.len() > 0 { t.tangents } else { none }))
+                }
+                m.parts.push(Part { object: i, node: n, skin: if p.joints.len() > 0 { nd.skin } else { -1 }, mesh: nd.mesh, prim: k, gpu: gpu })
+            }
+            // the mesh's point primitives (glTF mode 0, plain or Draco point clouds): one pixel
+            // each, unlit where they have no normals (nothing to light them by)
+            for p in g.meshes[nd.mesh].points {
+                var mat = if p.material >= 0 && p.material < mats.len() { mats[p.material] } else { default_mat }
+                if p.normals.len() == 0 { mat.unlit = true }
+                var geo = geometry(p.positions, p.indices, normals: p.normals, colors: p.colors, min: p.min, max: p.max)
+                geo.points = true
+                let i = r.add(geo, mat, model: mul(at, m.pose[n]))
+                m.parts.push(Part { object: i, node: n, skin: -1, mesh: -1, prim: -1 })
             }
         }
         // the file's lights
@@ -200,7 +228,9 @@ impl Model {
             if p.mesh >= 0 {
                 let prim = self.gltf.meshes[p.mesh].primitives[p.prim]
                 let w = self.weights[p.node]
-                if prim.targets.len() > 0 && w != p.weights {
+                if p.gpu {
+                    r.morph_weights(p.object, w)
+                } else if prim.targets.len() > 0 && w != p.weights {
                     let (pos, nor, tan) = self.gltf.morphed(prim, w)
                     r.morph(p.object, morph_vertices(prim, pos, nor, tan), pos)
                     self.parts[pi].weights = w

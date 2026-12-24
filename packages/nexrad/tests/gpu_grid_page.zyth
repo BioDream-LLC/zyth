@@ -1,0 +1,15 @@
+// nexrad.gpu against nexrad.grid in a page (STATUS item 201): `zyth build --target web`, the
+// two volumes of tests/data fetched from the page's own server (crates/zyth-cli/tests/nexrad.rs
+// copies them beside the page as data/), then the same checks as tests/gpu_grid.zyth, which
+// print the same lines: the WebGPU compute pass of the browser against the CPU version.
+use zyth.net
+use nexrad.{parse}
+use nexrad.tests.grid_checks.{checks}
+
+fn get(name: str) -> Result<tensor, str> {
+    let r = net.get("data/{name}")
+    if r.status != 200 { return Err("data/{name}: HTTP {r.status}") }
+    return Ok(tensor.from(r.bytes()).to(u8))
+}
+
+checks([parse(get("katx_part.ar2v")?)?, parse(get("klgx_part.ar2v")?)?])?

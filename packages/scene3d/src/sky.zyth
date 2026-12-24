@@ -379,7 +379,12 @@ fn sun_transmittance_lut(p: vec3f, sun: vec3f, rg: f32, ra: f32) -> vec3f {
     let g = sphere_hit(p, sun, rg);
     if (g.x <= g.y && g.x > 0.0) { return vec3f(0.0); }
     let r = length(p);
-    return exp(-tr_depth(r, dot(p / r, sun), rg, ra));
+    let mu = dot(p / r, sun);
+    // (a point a little under the ground, as f32 puts some a metre from it at the Earth's size:
+    // taken as on the ground, where the sun below the horizon is hidden; the table would give
+    // such a point the light of a long ray through the air instead)
+    if (r <= rg && mu < 0.0) { return vec3f(0.0); }
+    return exp(-tr_depth(max(r, rg), mu, rg, ra));
 }
 // `scatter` with the sun's transmittance read from the table
 fn scatter_lut(o: vec3f, d: vec3f, sun: vec3f, rg: f32, ra: f32, sun_radiance: f32, ms_on: f32) -> Scatter {
@@ -438,6 +443,16 @@ fn sv_uv(h: f32, cz: f32, cphi: f32, rg: f32) -> vec2f {
         y = sqrt(c) * 0.5 + 0.5;
     }
     return vec2f(sqrt(clamp(0.5 - 0.5 * cphi, 0.0, 1.0)), y);
+}
+// the sky-view table at `uv` without filtering across the horizon: a view of the sky reads no
+// further down than the last row of sky, one of the ground no further up than the first row of
+// ground (at twilight the glow over the horizon is many times the ground's light)
+fn sv_read(t: texture_2d<f32>, uv: vec2f) -> vec4f {
+    let n = f32(textureDimensions(t).y);
+    let last_sky = floor((n - 1.0) * 0.5);
+    var y = uv.y;
+    if (uv.y <= 0.5) { y = min(y, last_sky / (n - 1.0)); } else { y = max(y, (last_sky + 1.0) / (n - 1.0)); }
+    return lut_at(t, vec2f(uv.x, y));
 }
 """
 
@@ -527,6 +542,18 @@ pub fn transmittance_table(width: i64 = 256, height: i64 = 64, planet_radius: f6
     return s
 }
 
+/// A sky-view table (`LUT_WGSL`) for an eye at `eye_radius` km from the planet's centre with the
+/// sun at zenith cosine `sun_cos`: `width` x `height` texels of `rgba16f` (Hillaire's 192 x 108),
+/// from the transmittance table `transmittance` and the multiple scattering LUT `ms`.
+pub fn sky_view_table(transmittance: any, ms: any, eye_radius: f64, sun_cos: f64, sun_radiance: f64 = 20.0, multiple: bool = true, width: i64 = 192, height: i64 = 108, planet_radius: f64 = 6360.0, atmosphere_radius: f64 = 6460.0) -> any {
+    let s = gfx.surface(width: width, height: height, format: "rgba16f")
+    let p = s.pipeline(gfx.shader(ATMOSPHERE_WGSL + LUT_WGSL + SV_LUT_WGSL))
+    let u = gfx.buffer([planet_radius, atmosphere_radius, eye_radius, sun_cos, sun_radiance, if multiple { 1.0 } else { 0.0 }, width as f64, height as f64])
+    let smp = gfx.sampler(filter: "linear", wrap: "clamp")
+    s.frame { f -> f.draw(p, count: 3, bind: [u, ms, smp, transmittance]) }
+    return s
+}
+
 // the sky drawn from the tables: the sky-view table where the eye is in the atmosphere, the
 // march with the transmittance table from space
 const SKY_TABLES_SHADER: str = r"""
@@ -570,7 +597,7 @@ fn tone(c: vec3f) -> vec3f {
         let sh = sun - up * dot(sun, up);
         var cphi = 1.0;
         if (dot(dh, dh) > 1e-12 && dot(sh, sh) > 1e-12) { cphi = dot(normalize(dh), normalize(sh)); }
-        light = lut_at(sv_lut, sv_uv(h, cz, cphi, rg)).rgb;
+        light = sv_read(sv_lut, sv_uv(h, cz, cphi, rg)).rgb;
         let g = sphere_hit(o, d, rg);
         if (g.x <= g.y && g.x > 0.0) {
             ground = true;
@@ -654,6 +681,155 @@ fn tone(c: vec3f) -> vec3f {
 }
 """
 
+// ------------------------------------------------------------------ aerial perspective
+
+/// Aerial perspective (Hillaire 2020, section 5.4): the light the air scatters towards the eye,
+/// and its transmittance, from the eye to a distance along a view ray, for what is drawn in
+/// front of the sky. `ap_march` integrates it from `t0` to `t1` km along `d` in `n` steps (the
+/// sun's transmittance and multiple scattering from the tables).
+pub const AERIAL_WGSL: str = r"""
+// u.ap = (slices, froxels across, km the volume reaches, 1: reversed depth); u.r2 and u.r3 the
+// third and fourth rows of view_proj with the eye at the origin
+struct AU { inv_vp: mat4x4f, eye: vec4f, sun: vec4f, planet: vec4f, look: vec4f, ap: vec4f, r2: vec4f, r3: vec4f }
+@group(0) @binding(0) var<uniform> u: AU;
+fn ap_ray(ndc: vec2f) -> vec3f {
+    let b = u.inv_vp * vec4f(ndc, 1.0, 1.0);
+    return normalize(b.xyz / b.w);
+}
+fn ap_march(o: vec3f, d: vec3f, t1: f32, n: i32) -> vec4f {
+    let rg = u.planet.x;
+    let ra = u.planet.y;
+    let sun = normalize(u.sun.xyz);
+    let a = sphere_hit(o, d, ra);
+    if (a.y < 0.0 || a.x > a.y) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    let t0 = max(a.x, 0.0);
+    // (not stopped at the planet's ground: what is drawn decides where the ray ends, and a
+    // flat scene's things may stand where the sphere's ground falls away; below it the air is
+    // taken as at the ground's height)
+    let te = min(t1, a.y);
+    if (te <= t0) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+    let mu = dot(d, sun);
+    let ray_phase = 3.0 / (16.0 * SKY_PI) * (1.0 + mu * mu);
+    let gg = 0.8;
+    let mie_phase = 3.0 / (8.0 * SKY_PI) * ((1.0 - gg * gg) * (1.0 + mu * mu)) / ((2.0 + gg * gg) * pow(1.0 + gg * gg - 2.0 * gg * mu, 1.5));
+    var light = vec3f(0.0);
+    var trans = vec3f(1.0);
+    let dt = (te - t0) / f32(n);
+    for (var i = 0; i < n; i++) {
+        let p = o + d * (t0 + (f32(i) + 0.5) * dt);
+        let dn = densities(p, rg);
+        let ext = extinction(dn);
+        let step_t = exp(-ext * dt);
+        let ts = sun_transmittance_lut(p, sun, rg, ra);
+        var scat = (RAY_BETA * dn.x * ray_phase + vec3f(MIE_SCAT) * dn.y * mie_phase) * ts * u.planet.w;
+        scat += (RAY_BETA * dn.x + vec3f(MIE_SCAT) * dn.y) * multiple(p, sun, rg, ra) * u.planet.w * u.look.w;
+        light += trans * scat * (1.0 - step_t) / max(ext, vec3f(1e-9));
+        trans *= step_t;
+    }
+    return vec4f(light, dot(trans, vec3f(1.0 / 3.0)));
+}
+// how far (km) along the unit ray `d` the pixel's surface is, from its depth (u.ap.w: reversed
+// depth); a negative distance where nothing was drawn. (Solved along the ray from the depth's
+// two rows, depth = (r2 . (d t, 1)) / (r3 . (d t, 1)): through the inverse matrix the far
+// distances lose their precision in f32)
+fn ap_distance(d: vec3f, depth: f32) -> f32 {
+    let far = select(1.0, 0.0, u.ap.w > 0.5);
+    if (abs(depth - far) < 1e-7) { return -1.0; }
+    let t = (u.r2.w - depth * u.r3.w) / (depth * dot(u.r3.xyz, d) - dot(u.r2.xyz, d));
+    return max(t, 0.0) * u.planet.z;
+}
+fn ap_tone(c: vec3f) -> vec3f {
+    if (u.look.x <= 0.0) { return c; }
+    return 1.0 - exp(-c * u.look.x);
+}
+struct AV { @builtin(position) pos: vec4f, @location(0) ndc: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> AV {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: AV;
+    v.pos = vec4f(p[i], 0.0, 1.0);
+    v.ndc = p[i];
+    return v;
+}
+"""
+
+// the camera volume: slices side by side, each `ap.y` x `ap.y` froxels; froxel (x, y) of slice
+// k holds the light and the mean transmittance from the eye to ap.z * ((k + 1) / slices)^2 km
+// along the ray through the middle of its part of the screen
+const AERIAL_VOLUME_WGSL: str = r"""
+@fragment fn fs(v: AV) -> @location(0) vec4f {
+    let n = u.ap.y;
+    let px = floor(v.pos.x);
+    let k = floor(px / n);
+    let x = px - k * n;
+    let y = floor(v.pos.y);
+    let ndc = vec2f((x + 0.5) / n * 2.0 - 1.0, 1.0 - (y + 0.5) / n * 2.0);
+    let w = (k + 1.0) / u.ap.x;
+    let t1 = u.ap.z * w * w;
+    return ap_march(u.eye.xyz * u.planet.z, ap_ray(ndc), t1, 4 + i32(k));
+}
+"""
+
+// the volume over what was drawn: each pixel's distance from the depth surface, the light and
+// transmittance read between the two slices around it (and from none at the eye)
+const AERIAL_APPLY_WGSL: str = r"""
+struct AU { inv_vp: mat4x4f, eye: vec4f, sun: vec4f, planet: vec4f, look: vec4f, ap: vec4f, r2: vec4f, r3: vec4f }
+@group(0) @binding(0) var<uniform> u: AU;
+@group(0) @binding(1) var vol: texture_2d<f32>;
+// (a float texture: wgpu's GL backend cannot load from depth textures)
+@group(0) @binding(2) var depth: texture_2d<f32>;
+@group(0) @binding(3) var smp: sampler;
+struct AV { @builtin(position) pos: vec4f, @location(0) ndc: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> AV {
+    let p = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    var v: AV;
+    v.pos = vec4f(p[i], 0.0, 1.0);
+    v.ndc = p[i];
+    return v;
+}
+fn slice(k: f32, uv: vec2f) -> vec4f {
+    let n = u.ap.y;
+    let xy = clamp(uv * n, vec2f(0.5), vec2f(n - 0.5));
+    return textureSampleLevel(vol, smp, vec2f((k * n + xy.x) / (n * u.ap.x), xy.y / n), 0.0);
+}
+@fragment fn fs(v: AV) -> @location(0) vec4f {
+    let p = vec2i(v.pos.xy);
+    let dz = textureLoad(depth, clamp(p, vec2i(0), vec2i(textureDimensions(depth)) - 1), 0).r;
+    let far = select(1.0, 0.0, u.ap.w > 0.5);
+    let uv = vec2f(v.ndc.x * 0.5 + 0.5, 0.5 - v.ndc.y * 0.5);
+    if (abs(dz - far) < 1e-7) { return vec4f(0.0); }
+    let b = u.inv_vp * vec4f(v.ndc, 1.0, 1.0);
+    let d = normalize(b.xyz / b.w);
+    let t = max((u.r2.w - dz * u.r3.w) / (dz * dot(u.r3.xyz, d) - dot(u.r2.xyz, d)), 0.0) * u.planet.z;
+    // (slice k reaches ap.z * ((k + 1) / slices)^2)
+    let w = sqrt(max(t, 0.0) / u.ap.z) * u.ap.x - 1.0;
+    var c: vec4f;
+    if (w < 0.0) {
+        c = mix(vec4f(0.0, 0.0, 0.0, 1.0), slice(0.0, uv), w + 1.0);
+    } else {
+        let k0 = min(floor(w), u.ap.x - 1.0);
+        let k1 = min(k0 + 1.0, u.ap.x - 1.0);
+        c = mix(slice(k0, uv), slice(k1, uv), clamp(w - k0, 0.0, 1.0));
+    }
+    var light = c.rgb;
+    if (u.look.x > 0.0) { light = 1.0 - exp(-light * u.look.x); }
+    return vec4f(light, 1.0 - c.a);
+}
+"""
+
+// the same marched for every pixel to its own distance (`sky.aerial_volume = false`)
+pub const AERIAL_EXACT_WGSL: str = r"""
+@group(0) @binding(4) var depth: texture_2d<f32>;
+@fragment fn fs(v: AV) -> @location(0) vec4f {
+    let p = vec2i(v.pos.xy);
+    let dz = textureLoad(depth, clamp(p, vec2i(0), vec2i(textureDimensions(depth)) - 1), 0).r;
+    let d = ap_ray(v.ndc);
+    let t = ap_distance(d, dz);
+    if (t < 0.0) { return vec4f(0.0); }
+    let c = ap_march(u.eye.xyz * u.planet.z, d, t, 40);
+    return vec4f(ap_tone(c.rgb), 1.0 - c.a);
+}
+"""
+
 /// The sky and the atmosphere of a planet centred at the origin of the world.
 pub struct Sky {
     back: any,
@@ -698,6 +874,19 @@ pub struct Sky {
     /// can remember it; a table is drawn again only when the eye's height, the sun's angle or
     /// the atmosphere changed
     view_key: any = None,
+    /// aerial perspective (`aerial`): Hillaire's camera volume of `aerial_slices` slices of
+    /// `aerial_size` x `aerial_size` froxels reaching `aerial_km` from the eye (slices closer
+    /// together near it); false (`aerial_volume`): every pixel marched to its own distance
+    aerial_volume: bool = true,
+    aerial_slices: i64 = 32,
+    aerial_size: i64 = 32,
+    aerial_km: f64 = 32.0,
+    aerial_u: any = None,
+    aerial_vol: any = None,
+    aerial_vol_pipe: any = None,
+    aerial_apply: any = None,
+    aerial_exact: any = None,
+    aerial_sampler: any = None,
 }
 
 impl Sky {
@@ -707,13 +896,17 @@ impl Sky {
         let over = surface.pipeline(sh, blend: "premultiplied")
         let th = gfx.shader(ATMOSPHERE_WGSL + LUT_WGSL + SKY_TABLES_SHADER)
         var sky = Sky { back: back, over: over, uniforms: gfx.buffer([0.0; 32]), haze_uniforms: gfx.buffer([0.0; 32]), km_per_unit: km_per_unit, exposure: exposure, ms: multiple_scattering(), ms_sampler: gfx.sampler(filter: "linear", wrap: "clamp"),
-            back_tables: surface.pipeline(th), over_tables: surface.pipeline(th, blend: "premultiplied"), view_u: gfx.buffer([0.0; 8]), view_haze_u: gfx.buffer([0.0; 8]) }
+            back_tables: surface.pipeline(th), over_tables: surface.pipeline(th, blend: "premultiplied"), view_u: gfx.buffer([0.0; 8]), view_haze_u: gfx.buffer([0.0; 8]),
+            aerial_u: gfx.buffer([0.0; 44]), aerial_sampler: gfx.sampler(filter: "linear", wrap: "clamp"),
+            aerial_apply: surface.pipeline(gfx.shader(AERIAL_APPLY_WGSL), blend: "premultiplied"),
+            aerial_exact: surface.pipeline(gfx.shader(ATMOSPHERE_WGSL + LUT_WGSL + AERIAL_WGSL + AERIAL_EXACT_WGSL), blend: "premultiplied") }
         sky.remake_tables()
         return sky
     }
 
     /// Make the lookup tables again (the multiple scattering and transmittance tables, and the
-    /// sky-view tables' surfaces): after changing the radii, `ground_albedo` or the view size.
+    /// sky-view tables' and aerial perspective volume's surfaces): after changing the radii,
+    /// `ground_albedo`, the view size, `aerial_slices` or `aerial_size`.
     pub fn remake_tables(mut self) {
         self.ms = multiple_scattering(ground_albedo: self.ground_albedo, planet_radius: self.planet_radius, atmosphere_radius: self.atmosphere_radius)
         self.transmittance = transmittance_table(planet_radius: self.planet_radius, atmosphere_radius: self.atmosphere_radius)
@@ -723,6 +916,8 @@ impl Sky {
         self.view_pipe = self.view.pipeline(sh)
         self.view_haze_pipe = self.view_haze.pipeline(sh)
         self.view_key = tensor.zeros(2, 8).to(f64)
+        self.aerial_vol = gfx.surface(width: self.aerial_size * self.aerial_slices, height: self.aerial_size, format: "rgba16f")
+        self.aerial_vol_pipe = self.aerial_vol.pipeline(gfx.shader(ATMOSPHERE_WGSL + LUT_WGSL + AERIAL_WGSL + AERIAL_VOLUME_WGSL))
     }
 
     /// How many times the sky-view tables were drawn (`draw`'s, `haze`'s): they are drawn
@@ -780,6 +975,39 @@ impl Sky {
         } else {
             f.draw(self.back, count: 3, bind: [self.uniforms, self.ms, self.ms_sampler])
         }
+    }
+
+    /// Aerial perspective (Hillaire 2020, section 5.4) over what was drawn in front of the sky:
+    /// each pixel where `depth` (a depth surface of the frame's size with what was drawn, such
+    /// as `Renderer.depth()`, `reversed` when it is a reversed-depth one) has something is dimmed
+    /// by the air's transmittance between the eye and it and gets the light the air scatters
+    /// towards the eye on the way (premultiplied blend). `view_proj` and `eye` as for `draw`
+    /// (the same camera that drew `depth`). With `aerial_volume` (the default) the camera volume
+    /// is drawn first (`aerial_slices` x `aerial_size` x `aerial_size` froxels, each marched from
+    /// the eye with the tables' sun transmittance and multiple scattering) and each pixel reads
+    /// it between two slices; beyond `aerial_km` the last slice is used. Draw it after the
+    /// objects and before `haze` or post effects; pixels with nothing drawn are left alone.
+    pub fn aerial(self, f: any, view_proj: f64[], eye: f64[], sun: f64[], depth: any, reversed: bool = false) {
+        let c = self.center
+        let n = self.aerial_size
+        let sl = self.aerial_slices
+        let m = mul(view_proj, translate(eye[0], eye[1], eye[2]))
+        self.aerial_u.write(invert(m) + [eye[0] - c[0], eye[1] - c[1], eye[2] - c[2], 0.0] + [sun[0], sun[1], sun[2], 0.0]
+            + [self.planet_radius, self.atmosphere_radius, self.km_per_unit, self.sun_radiance]
+            + [self.exposure, 1.0, self.ground_albedo, if self.multiple { 1.0 } else { 0.0 }]
+            + [sl as f64, n as f64, self.aerial_km, if reversed { 1.0 } else { 0.0 }]
+            + [m[2], m[6], m[10], m[14], m[3], m[7], m[11], m[15]])
+        let u = self.aerial_u
+        let ms = self.ms
+        let smp = self.ms_sampler
+        let tr = self.transmittance
+        if !self.aerial_volume {
+            f.draw(self.aerial_exact, count: 3, bind: [u, ms, smp, tr, depth])
+            return
+        }
+        let vp = self.aerial_vol_pipe
+        self.aerial_vol.frame { g -> g.draw(vp, count: 3, bind: [u, ms, smp, tr]) }
+        f.draw(self.aerial_apply, count: 3, bind: [u, self.aerial_vol, depth, self.aerial_sampler])
     }
 
     /// The atmosphere over what was drawn (the globe): the haze at its edge and over the ground.

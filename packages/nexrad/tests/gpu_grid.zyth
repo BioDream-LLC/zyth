@@ -6,48 +6,12 @@
 use zyth.process
 use nexrad.{read}
 use nexrad.grid.{box, to_grid_cpu}
-use nexrad.gpu.{to_grid, texture}
+use nexrad.gpu.{to_grid}
+use nexrad.tests.grid_checks.{checks, diff}
 use nexrad.live.{fetch_volume}
 
-/// How two grids differ: cells with a value in one only, the largest and the mean difference
-/// where both have one, and how many differ by more than `tol`.
-fn diff(a: tensor, b: tensor, tol: f64) -> map<str, f64> {
-    let x = a.to(f64)
-    let y = b.to(f64)
-    let ox = x == x
-    let oy = y == y
-    let both = ox & oy
-    let d = (x - y).abs().where(both, 0.0)
-    let nb = both.to(i64).sum().item()
-    return {
-        "cells": ox.to(i64).sum().item() as f64,
-        "one_only": (ox != oy).to(i64).sum().item() as f64,
-        "max": d.max().item(),
-        "mean": d.sum().item() / max(nb, 1) as f64,
-        "over": (d > tol).to(i64).sum().item() as f64,
-    }
-}
-
 let vols = [read("tests/data/katx_part.ar2v")?, read("tests/data/klgx_part.ar2v")?]
-let g = box(47.66, -123.30, nx: 150, ny: 150, nz: 3, dx: 2000.0, dz: 500.0, z0: 500.0)
-for method in ["nearest", "linear"] {
-    for blend in ["distance", "nearest"] {
-        let t0 = time.now()
-        let gpu = to_grid(vols, "REF", g, method: method, blend: blend)?
-        let t1 = time.now()
-        let cpu = to_grid_cpu(vols, "REF", g, method: method, blend: blend)?
-        let t2 = time.now()
-        let d = diff(gpu, cpu, 0.01)
-        let n = d["cells"]
-        // f32 against f64: a cell on the edge of a gate or a beam may fall either way
-        print("{method}/{blend}: {n > 20000.0} cells, in one only under 0.5%: {d["one_only"] < 0.005 * n}, differing by more than 0.01 dBZ under 0.5%: {d["over"] < 0.005 * n}, mean difference under 0.01 dBZ: {d["mean"] < 0.01}")
-        print("~ {method}/{blend}: {n} cells, {d}, GPU {t1 - t0} s, CPU {t2 - t1} s")
-    }
-}
-
-// the texture scene3d's Volume takes
-let t = texture(to_grid(vols, "REF", g)?)
-print("texture {t.width} x {t.height} x {t.depth} {t.format}")
+checks(vols)?
 
 let a = args()
 if a.len() > 0 && a[0] == "full" && (process.env("ZYTH_TEST_NOAA") ?? "") == "1" {

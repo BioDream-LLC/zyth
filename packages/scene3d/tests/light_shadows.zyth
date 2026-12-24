@@ -269,6 +269,34 @@ draw(mut borrow rd, top)
 print("~directional: {r5} of {n5}; casting {rd.casting}")
 print("directional punctual light (one orthographic map): {n5 > 300} floor points checked, each in shadow or lit as the boxes say: {r5 == n5}; it casts ({rd.casting == [0]})")
 
+// 5b. the same light over a floor 200 units across, with boxes far away too (item 139's rest):
+// with `directional_fit` "view" (the default) its map covers what the camera sees up to
+// `shadow_distance` and the casters over it, with "scene" every caster, so there the floor
+// alone makes it 200 units wide and its texels (0.2 units) blur the small boxes' shadows
+var rv = Renderer.new(s, cascades: 0)
+rv.sun([0.0, 1.0, 0.0], intensity: 0.0)
+rv.environment(Environment.uniform([0.0, 0.0, 0.0]))
+rv.light_shadow_size = 1024
+rv.shadow_distance = 12.0
+let vboxes = [Box { c: [0.0, -100.0, 0.0], h: 100.0 }, dboxes[1], dboxes[2], dboxes[3], Box { c: [70.0, 2.0, 60.0], h: 2.0 }, Box { c: [-80.0, 1.0, -40.0], h: 1.0 }, Box { c: [30.0, 4.0, -90.0], h: 4.0 }]
+for b in vboxes { add_box(mut borrow rv, b) }
+rv.light(PunctualLight { kind: "directional", direction: ddir, position: scale3(ddir, -1000.0 / dl), intensity: 3.0, shadow: true })
+let (r6, n6, _) = check(mut borrow rv, top, vboxes, 0, 0.0, 0, 0.0)
+draw(mut borrow rv, top)
+let half_view = rv.light_map_halves[0]
+let key_view = rv.light_key
+var nudged = top
+nudged.eye = [0.01, 6.0, 0.011]
+nudged.target = [0.01, 0.0, 0.01]
+draw(mut borrow rv, nudged)
+let kept = rv.light_key == key_view
+rv.directional_fit = "scene"
+let (r7, n7, _) = check(mut borrow rv, top, vboxes, 0, 0.0, 0, 0.0)
+draw(mut borrow rv, top)
+let half_scene = rv.light_map_halves[0]
+print("~directional over a large floor: fitted to the view half width {round(half_view, 2)}, {r6} of {n6} right; to the scene {round(half_scene, 2)}, {r7} of {n7} right")
+print("directional light over a floor 200 units across, its map fitted to the view: under a sixth as wide as fitted to the scene ({half_view < half_scene / 6.0}), every one of {n6 > 300} floor points right ({r6 == n6}), while fitted to the scene some are wrong ({r7 < n7}); a camera nudged by 0.01 keeps the map ({kept})")
+
 // 6. a glTF file's lights with `Model.new(..., shadows: true)`: its point and spot cast, and its
 // directional light too (tests/assets/made/lights.gltf)
 use scene3d.gltf

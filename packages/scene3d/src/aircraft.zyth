@@ -29,16 +29,60 @@ use zyth.gfx
 use scene3d.pick.{Picker, Hit, pick_outputs}
 
 const COMMON: str = r"""
-struct U { vp: mat4x4f, tile: mat4x4f, eye: vec4f, t: vec4f, view: vec4f, color: vec4f, sel_color: vec4f, ground_color: vec4f }
+// (flat: morph, projection kind, lon0, a; prj: e, n, F, rho0; prj2: k, cos(lat_ts); fxy: the
+// projection's x, y of the map's origin; fo: the origin's ECEF place minus the eye; fe, fn, fu:
+// east, north and up there: `Globe.flat_uniforms`)
+struct U { vp: mat4x4f, tile: mat4x4f, eye: vec4f, t: vec4f, view: vec4f, color: vec4f, sel_color: vec4f, ground_color: vec4f,
+           flat: vec4f, prj: vec4f, prj2: vec4f, fxy: vec4f, fo: vec4f, fe: vec4f, fnorth: vec4f, fu: vec4f }
 @group(0) @binding(0) var<uniform> u: U;
 const A: f32 = 6378137.0;
 const E2: f32 = 0.0066943799901;
 const RAD: f32 = 0.017453292519943295;
+const QPI: f32 = 0.7853981633974483;
+// geo.proj's projections (Projection.forward) in f32: web Mercator, plate carree, Mercator,
+// Lambert conformal, polar stereographic north and south
+fn tfn(phi: f32, e: f32) -> f32 {
+    let s = e * sin(phi);
+    return tan(QPI - phi * 0.5) / pow((1.0 - s) / (1.0 + s), e * 0.5);
+}
+fn flat_xy(lat: f32, lon: f32) -> vec2f {
+    let w = lon - u.flat.z + 180.0;
+    let dl = (w - floor(w / 360.0) * 360.0 - 180.0) * RAD;
+    let k = i32(u.flat.y + 0.5);
+    let a = u.flat.w;
+    let e = u.prj.x;
+    if (k == 0) {
+        let phi = clamp(lat, -85.0511287798066, 85.0511287798066) * RAD;
+        return vec2f(a * dl, a * log(tan(QPI + phi * 0.5)));
+    }
+    if (k == 1) { return vec2f(a * dl * u.prj2.y, a * lat * RAD); }
+    let phi = clamp(lat, -89.999999, 89.999999) * RAD;
+    if (k == 2) { return vec2f(a * u.prj2.x * dl, -a * u.prj2.x * log(tfn(phi, e))); }
+    if (k == 3) {
+        let rho = a * u.prj.z * pow(tfn(phi, e), u.prj.y);
+        let th = u.prj.y * dl;
+        return vec2f(rho * sin(th), u.prj.w - rho * cos(th));
+    }
+    if (k == 4) {
+        let rho = u.prj2.x * tfn(lat * RAD, e);
+        return vec2f(rho * sin(dl), -rho * cos(dl));
+    }
+    let rho = u.prj2.x * tfn(-lat * RAD, e);
+    return vec2f(rho * sin(dl), rho * cos(dl));
+}
+// where the point over the ellipsoid normal `n` at `alt` is on the flat map (Globe.flat_point),
+// relative to the eye
+fn flat_at(n: vec3f, alt: f32) -> vec3f {
+    let lat = asin(clamp(n.z, -1.0, 1.0)) / RAD;
+    let lon = atan2(n.y, n.x) / RAD;
+    let xy = flat_xy(lat, lon) - u.fxy.xy;
+    return u.fo.xyz + u.fe.xyz * xy.x + u.fnorth.xyz * xy.y + u.fu.xyz * alt;
+}
 // the symbol: wings, fuselage, tail (nose along +y), in units of half its size
 const SHAPE = array(vec2f(-1.0, -0.15), vec2f(1.0, -0.15), vec2f(0.0, 0.4),
                     vec2f(-0.14, -0.85), vec2f(0.14, -0.85), vec2f(0.0, 1.0),
                     vec2f(-0.45, -0.95), vec2f(0.45, -0.95), vec2f(0.0, -0.6));
-struct Place { p: vec3f, t: vec3f, alt: f32 }
+struct Place { p: vec3f, t: vec3f, alt: f32, n: vec3f }
 // where a report (lat, lon, alt, time; heading, speed, vertical rate) puts the aircraft at t
 fn reckon(a: vec4f, b: vec4f, now: f32) -> Place {
     let la = a.x * RAD;
@@ -55,6 +99,7 @@ fn reckon(a: vec4f, b: vec4f, now: f32) -> Place {
     var o: Place;
     o.t = -n0 * sin(d) + dir * cos(d);
     o.alt = alt;
+    o.n = n;
     let s = n.z;
     let N = A / sqrt(1.0 - E2 * s * s);
     o.p = vec3f((N + alt) * n.x, (N + alt) * n.y, (N * (1.0 - E2) + alt) * n.z);
@@ -68,14 +113,25 @@ fn shown(k: u32, a0: vec4f, a1: vec4f, a2: vec4f, a3: vec4f) -> Shown {
     let fr = reckon(a0, a1, now);
     let to = reckon(a2, a3, now);
     let w = smoothstep(0.0, max(u.t.y, 1e-3), now - a3.w);
-    let p = mix(fr.p, to.p, w) - u.eye.xyz;
-    let tan = normalize(mix(fr.t, to.t, w));
+    var p = mix(fr.p, to.p, w) - u.eye.xyz;
+    var tan = normalize(mix(fr.t, to.t, w));
+    // on the way to the globe's flat map (`morph`): the flat place mixed in, and the track's
+    // direction there from a point a little ahead
+    let m = u.flat.x;
+    if (m > 0.0) {
+        let alt = mix(fr.alt, to.alt, w);
+        let nn = normalize(mix(fr.n, to.n, w));
+        let pf = mix(flat_at(fr.n, fr.alt), flat_at(to.n, to.alt), w);
+        let ahead = flat_at(normalize(nn + tan * 1e-4), alt) - flat_at(nn, alt);
+        p = mix(p, pf, m);
+        if (dot(ahead, ahead) > 0.0) { tan = normalize(mix(tan, normalize(ahead), m)); }
+    }
     var o: Shown;
-    // behind the Earth (a sphere a little inside the ellipsoid): not drawn
+    // behind the Earth (a sphere a little inside the ellipsoid): not drawn (on a globe)
     let e = u.eye.xyz;
     let s = -dot(e, p) / max(dot(p, p), 1e-6);
     let q = e + p * clamp(s, 0.0, 1.0);
-    o.hidden = s > 0.0 && s < 1.0 && dot(q, q) < 6350000.0 * 6350000.0;
+    o.hidden = m < 0.5 && s > 0.0 && s < 1.0 && dot(q, q) < 6350000.0 * 6350000.0;
     let c = u.vp * vec4f(p, 1.0);
     let c2 = u.vp * vec4f(p + tan * (0.01 * length(p) + 1.0), 1.0);
     var dir = (c2.xy / c2.w - c.xy / c.w) * u.view.xy;
@@ -164,7 +220,7 @@ impl Aircraft {
         return Aircraft {
             surface: surface, capacity: capacity, pipe: pipe,
             instances: gfx.buffer(tensor.zeros([capacity * FLOATS])),
-            uniforms: gfx.buffer([0.0; 64]), pick_u: gfx.buffer([0.0; 64]),
+            uniforms: gfx.buffer([0.0; 96]), pick_u: gfx.buffer([0.0; 96]),
             size: size, ease: ease,
         }
     }
@@ -211,22 +267,24 @@ impl Aircraft {
         self.count = n
     }
 
-    fn uniform_block(self, f: any, eye: f64[], vp: f64[], time: f64, tile: f64[], width: f64, height: f64) -> f64[] {
-        return vp + tile + [eye[0], eye[1], eye[2], 0.0] + [time, self.ease, self.size, self.selected as f64] + [width, height, self.max_coast, 0.0] + self.color + self.selected_color + self.ground_color
+    fn uniform_block(self, f: any, eye: f64[], vp: f64[], time: f64, tile: f64[], width: f64, height: f64, globe: any) -> f64[] {
+        let flat = if globe == None { [0.0; 32] } else { globe.flat_uniforms(eye) }
+        return vp + tile + [eye[0], eye[1], eye[2], 0.0] + [time, self.ease, self.size, self.selected as f64] + [width, height, self.max_coast, 0.0] + self.color + self.selected_color + self.ground_color + flat
     }
 
     /// Draw every aircraft as it is at `time`, seen from `cam` (a scene3d.globe Camera: its
     /// `eye` in ECEF metres) through `vp` (the projection times the camera's rotation, as the
-    /// globe's `vp`).
-    pub fn draw(self, f: any, cam: any, vp: f64[], time: f64) {
+    /// globe's `vp`). With `globe:` the aircraft follow its `morph` onto its flat map (each
+    /// drawn where `globe.place(lat, lon, alt)` puts it, turned along its track there).
+    pub fn draw(self, f: any, cam: any, vp: f64[], time: f64, globe: any = None) {
         if self.count == 0 { return }
-        self.uniforms.write(self.uniform_block(f, cam.eye, vp, time, IDENTITY, f.width as f64, f.height as f64))
+        self.uniforms.write(self.uniform_block(f, cam.eye, vp, time, IDENTITY, f.width as f64, f.height as f64, globe))
         f.draw(self.pipe, vertices: [self.instances], count: 9, instances: self.count, bind: [self.uniforms])
     }
 
     /// The aircraft at or within a few pixels of (x, y) in a `width` x `height` view as drawn
     /// at `time`: a Hit whose `index` is its row and `id` its id (None if there is none).
-    pub fn pick(mut self, x: f64, y: f64, width: i64, height: i64, cam: any, vp: f64[], time: f64, radius: i64 = 4) -> ?Hit {
+    pub fn pick(mut self, x: f64, y: f64, width: i64, height: i64, cam: any, vp: f64[], time: f64, radius: i64 = 4, globe: any = None) -> ?Hit {
         if self.count == 0 { return None }
         if self.picker == None {
             self.picker = Picker.new(radius: radius)
@@ -234,7 +292,7 @@ impl Aircraft {
         }
         var p = self.picker
         p.begin(x, y, width, height)
-        self.pick_u.write(self.uniform_block(None, cam.eye, vp, time, p.tile, width as f64, height as f64))
+        self.pick_u.write(self.uniform_block(None, cam.eye, vp, time, p.tile, width as f64, height as f64, globe))
         p.custom(self.pick_pipe, [self.instances], self.pick_u, 1, 9, self.count)
         let h = p.finish()
         self.picker = p

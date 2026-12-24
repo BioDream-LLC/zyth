@@ -1,0 +1,155 @@
+// Aerial perspective (item 138's rest): `sky.aerial(f, view_proj, eye, sun, depth)` puts the
+// air between the eye and what was drawn over it (Hillaire 2020's camera volume, 32 slices of
+// 32 x 32 froxels). A flat local scene (`Sky.local`, metres) seen from 2 m up, four thin boxes
+// at 0.5, 2, 8 and 20 km straight ahead and to the sides, the sun 30 degrees up. Each box is
+// drawn unlit black and then white: the white picture minus the black one is the air's mean
+// transmittance T at the box, the black one the light L the air adds. T is compared with the
+// Beer-Lambert law along a level ray at the ground (exp(-(Rayleigh + Mie extinction) d), the
+// densities 1 and no ozone there), and T and L of the volume with every pixel marched to its
+// own distance (`aerial_volume = false`, 400 steps).
+use zyth.gfx
+use scene3d.{mul, translate, cube}
+use scene3d.sky.{Sky, ATMOSPHERE_WGSL, LUT_WGSL, AERIAL_WGSL, AERIAL_EXACT_WGSL}
+use scene3d.mat.{unit3, length3}
+use scene3d.pbr.{Renderer, Camera, Material, geometry_of}
+
+let W = 128
+let s = gfx.surface(width: W, height: W, format: "rgba16f")
+let sun = unit3([0.3, 0.5, -0.8])
+let cam = Camera { eye: [0.0, 2.0, 0.0], target: [0.0, 2.0, -1.0], fov: 0.5, near: 1.0, far: 100000.0 }
+let vp = cam.view_proj()
+let dists = [500.0, 2000.0, 8000.0, 20000.0]
+let sides = [-0.15, -0.05, 0.05, 0.15]
+fn renderer(white: bool) -> Renderer {
+    var r = Renderer.new(s, cascades: 0)
+    let c = if white { 1.0 } else { 0.0 }
+    let m = Material { base_color: [c, c, c, 1.0], unlit: true }
+    for (k, d) in dists.enumerate() {
+        let h = d * 0.025
+        r.add(geometry_of(cube()), m, model: mul(translate(sides[k] * d, 2.0, -d), [2.0 * h, 0.0, 0.0, 0.0, 0.0, 2.0 * h, 0.0, 0.0, 0.0, 0.0, 0.002 * d, 0.0, 0.0, 0.0, 0.0, 1.0]))
+    }
+    r.prepare(cam)
+    return r
+}
+let rb = renderer(false)
+let rw = renderer(true)
+var sky = Sky.local(s)
+var exact = Sky.local(s)
+exact.aerial_volume = false
+exact.aerial_exact = s.pipeline(gfx.shader(ATMOSPHERE_WGSL + LUT_WGSL + AERIAL_WGSL + AERIAL_EXACT_WGSL.replace("t, 40)", "t, 400)")), blend: "premultiplied")
+fn picture(k: Sky, r: Renderer, haze: bool) -> any {
+    let d = r.depth()
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f ->
+        k.draw(f, vp, cam.eye, sun)
+        r.draw(f)
+        if haze { k.aerial(f, vp, cam.eye, sun, d) }
+    }
+    return s.read()
+}
+// (each box's middle on the screen)
+fn at(k: i64) -> (i64, i64) {
+    let x = (sides[k] / 0.25534192122103627 * 0.5 + 0.5) * (W as f64)
+    return (floor(x) as i64, W / 2)
+}
+fn tl(pb: any, pw: any, k: i64) -> (f64, f64[]) {
+    let (x, y) = at(k)
+    var t = 0.0
+    var l: f64[] = []
+    for c in 0..3 {
+        t += (pw[y, x, c].item() as f64 - pb[y, x, c].item() as f64) / 3.0
+        l.push(pb[y, x, c].item() as f64)
+    }
+    return (t, l)
+}
+let vb = picture(sky, rb, true)
+let vw = picture(sky, rw, true)
+let eb = picture(exact, rb, true)
+let ew = picture(exact, rw, true)
+var worst_law = 0.0
+var worst_t = 0.0
+var worst_l = 0.0
+var ts: f64[] = []
+var blue_over_red: f64[] = []
+for k in 0..4 {
+    let (t, l) = tl(vb, vw, k)
+    let (te, le) = tl(eb, ew, k)
+    // (the box's front, km)
+    let dk = length3([sides[k] * dists[k], 0.0, dists[k] * 0.999]) / 1000.0
+    let ext = [5.802e-3 + 4.40e-3, 13.558e-3 + 4.40e-3, 33.1e-3 + 4.40e-3]
+    let law = (exp(-ext[0] * dk) + exp(-ext[1] * dk) + exp(-ext[2] * dk)) / 3.0
+    print("~box at {dists[k]} m: T {round(t, 4)} (marched {round(te, 4)}, Beer-Lambert {round(law, 4)}), L {l.map(|x| round(x, 4))} (marched {le.map(|x| round(x, 4))})")
+    worst_law = max(worst_law, abs(t - law))
+    worst_t = max(worst_t, abs(t - te))
+    for c in 0..3 { worst_l = max(worst_l, abs(l[c] - le[c]) / max(le[c], 1e-6)) }
+    ts.push(t)
+    blue_over_red.push(l[2] / max(l[0], 1e-9))
+}
+print("~largest differences: T from Beer-Lambert {round(worst_law, 4)}, T from the per-pixel march {round(worst_t, 4)}, L from it {round(worst_l * 100.0, 2)}%")
+print("boxes at 0.5, 2, 8, 20 km: the air's transmittance falls with distance ({ts[0] > ts[1] && ts[1] > ts[2] && ts[2] > ts[3]}) as Beer-Lambert's law says along a level ray (within 0.01: {worst_law < 0.01}); the haze is blue ({blue_over_red.all(|x| x > 1.0)})")
+print("the camera volume against every pixel marched to its distance: transmittance within 0.005 ({worst_t < 0.005}), light within 3% ({worst_l < 0.03})")
+
+// where nothing was drawn (the sky) the picture is what it was without aerial perspective
+let plain = picture(sky, rb, false)
+var sky_same = true
+for y in [4, 20, 40] {
+    for x in [3, 60, 120] {
+        for c in 0..3 { if vb[y, x, c].item() != plain[y, x, c].item() { sky_same = false } }
+    }
+}
+print("the sky itself is left alone: {sky_same}")
+
+// single scattering against its formula: with `multiple = false` the light a level ray at the
+// ground gathers over d km is, per colour, sun radiance x the sun's transmittance x (Rayleigh's
+// and Mie's scattering times their phase functions) x (1 - exp(-extinction d)) / extinction; the
+// sun's transmittance here integrated along the sun's ray in plain Zyth (4000 steps)
+var single = Sky.local(s)
+single.multiple = false
+let sb = picture(single, rb, true)
+fn sun_trans(h0: f64) -> f64[] {
+    let R = 6360.0
+    let top = 6460.0
+    let o = [0.0, R + h0, 0.0]
+    // (the distance to the top along the sun)
+    let b = o[1] * sun[1]
+    let tmax = -b + sqrt(b * b - (o[1] * o[1] - top * top))
+    var od = [0.0, 0.0, 0.0]
+    let n = 4000
+    for i in 0..n {
+        let ta = tmax * ((i as f64) / (n as f64)) * ((i as f64) / (n as f64))
+        let tb = tmax * (((i + 1) as f64) / (n as f64)) * (((i + 1) as f64) / (n as f64))
+        let t = (ta + tb) * 0.5
+        let p = [sun[0] * t, o[1] + sun[1] * t, sun[2] * t]
+        let h = length3(p) - R
+        let dr = exp(-h / 8.0)
+        let dm = exp(-h / 1.2)
+        let dz = max(0.0, 1.0 - abs(h - 25.0) / 15.0)
+        let ext = [5.802e-3 * dr + 4.40e-3 * dm + 0.650e-3 * dz, 13.558e-3 * dr + 4.40e-3 * dm + 1.881e-3 * dz, 33.1e-3 * dr + 4.40e-3 * dm + 0.085e-3 * dz]
+        for c in 0..3 { od[c] += ext[c] * (tb - ta) }
+    }
+    return [exp(-od[0]), exp(-od[1]), exp(-od[2])]
+}
+let tsun = sun_trans(0.004)
+var worst_single = 0.0
+for k in 0..4 {
+    let (x, y) = at(k)
+    let nx = ((x as f64) + 0.5) / ((W / 2) as f64) - 1.0
+    let ny = 1.0 - ((y as f64) + 0.5) / ((W / 2) as f64)
+    let d = unit3([nx * 0.25534192122103627, ny * 0.25534192122103627, -1.0])
+    let mu = d[0] * sun[0] + d[1] * sun[1] + d[2] * sun[2]
+    let pr = 3.0 / (16.0 * 3.14159265) * (1.0 + mu * mu)
+    let g = 0.8
+    let pm = 3.0 / (8.0 * 3.14159265) * ((1.0 - g * g) * (1.0 + mu * mu)) / ((2.0 + g * g) * pow(1.0 + g * g - 2.0 * g * mu, 1.5))
+    let dk = length3([sides[k] * dists[k], 0.0, dists[k] * 0.999]) / 1000.0
+    let beta = [5.802e-3, 13.558e-3, 33.1e-3]
+    var line: f64[] = []
+    for c in 0..3 {
+        let ext = beta[c] + 4.40e-3
+        let want = 20.0 * tsun[c] * (beta[c] * pr + 3.996e-3 * pm) * (1.0 - exp(-ext * dk)) / ext
+        let got = sb[y, x, c].item() as f64
+        worst_single = max(worst_single, abs(got - want) / want)
+        line.push(round(got / want, 4))
+    }
+    print("~single scattering at {dists[k]} m: drawn over formula {line}")
+}
+print("~single scattering against its formula: largest difference {round(worst_single * 100.0, 2)}%")
+print("single scattering (multiple off) at the four boxes as its formula gives, within 2%: {worst_single < 0.02}")

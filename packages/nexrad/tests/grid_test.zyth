@@ -187,3 +187,63 @@ fn whole_volumes_against_pyart() {
         assert(c["count"] > 0.6 * c["pyart_count"] && c["count"] < 1.4 * c["pyart_count"], "{name}: cells with a value {c["count"]}, Py-ART {c["pyart_count"]}")
     }
 }
+
+/// Two sweeps (means 0.5 and 1.5 degrees) whose radials wander: in the first, those of
+/// azimuths 0 to 180 are at 0.8 degrees and the others at 0.2; values 10 in the first sweep, 20
+/// in the second. Each gate is read at its own radial's elevation.
+pub fn wandering() -> Volume {
+    var sweeps: Sweep[] = []
+    let n = 360
+    let g = 400
+    for (k, el) in [0.5, 1.5].enumerate() {
+        let az = tensor.arange(n).to(f64) + 0.5
+        let els = if k == 0 { (tensor.zeros(n).to(f64) + 0.8).where(az < 180.0, 0.2) } else { tensor.zeros(n).to(f64) + el }
+        let codes = (tensor.zeros(n, g).to(i64) + (if k == 0 { 12 } else { 22 })).to(u16)
+        let ones = tensor.zeros(n).to(f64) + 1.0
+        var ms: map<str, Moment> = {}
+        ms["REF"] = Moment { name: "REF", gates: g, first: 1000.0, spacing: 500.0, word: 16, scale: 1.0, offset: 2.0, radials: n, codes: codes, scales: ones, offsets: ones * 2.0 }
+        sweeps.push(Sweep { index: k, number: k + 1, message: 31, radials: n, elevation: el, fixed_angle: el, azimuths: az, elevations: els, times: tensor.zeros(n).to(i64), status: tensor.zeros(n).to(i64) + 1, az_spacing: 1.0, sector: 1, nyquist: 0.0, unambiguous_range: 466000.0, moments: ms })
+    }
+    return Volume { version: "AR2V0006.", volume: "001", site: "TEST", time: 0.0, lat: 47.0, lon: -123.0, height: 60.0, feedhorn: 40.0, vcp_number: 0, vcp: None, status: None, sweeps: sweeps, messages: {} }
+}
+
+/// The value a cell at ground distance `s` and height `z` should get from `wandering()`
+/// (antenna 100 m): linear between the first sweep's radial elevation `e0` and 1.5 degrees.
+pub fn wandering_want(s: f64, z: f64, e0: f64) -> ?f64 {
+    let th = beam_inverse(s, z - 100.0)[1]
+    if th < e0 - 0.475 || th > 1.5 + 0.475 { return None }
+    if th <= e0 { return Some(10.0) }
+    if th >= 1.5 { return Some(20.0) }
+    return Some(10.0 + 10.0 * (th - e0) / (1.5 - e0))
+}
+
+@test
+fn each_gate_is_at_its_own_radials_elevation() {
+    let v = wandering()
+    // a column 20 km east (radials at 0.8 degrees) and one 20 km west (0.2 degrees), levels
+    // every 100 m up to 1 km
+    let g = box(47.0, -123.0, nx: 33, ny: 1, nz: 10, dx: 1250.0, dz: 100.0, z0: 100.0)
+    let t = to_grid_cpu([v], "REF", g, method: "linear").unwrap().to(f64)
+    let ll = g.latlons()
+    var worst = 0.0
+    var checked = 0
+    var mean_way = 0
+    for ix in [0, 32] {
+        let s = distance(47.0, -123.0, ll[0][0, ix].item(), ll[1][0, ix].item())
+        let e0 = if ix == 32 { 0.8 } else { 0.2 }
+        for iz in 0..10 {
+            let x = t[iz, 0, ix].item()
+            match wandering_want(s, g.z0 + (iz as f64) * g.dz, e0) {
+                Some(w) => {
+                    worst = max(worst, abs(x - w))
+                    checked += 1
+                    // with the sweep's mean elevation (0.5) the value would differ here
+                    let m = wandering_want(s, g.z0 + (iz as f64) * g.dz, 0.5)
+                    if m != None && abs(m.unwrap() - w) > 0.5 { mean_way += 1 }
+                }
+                None => assert(x != x, "column {ix} level {iz}: {x} where the beams do not reach"),
+            }
+        }
+    }
+    assert(checked >= 12 && worst < 1.0e-6 && mean_way >= 6, "{checked} cells, largest difference {worst} dBZ, {mean_way} where the mean elevation would give another value")
+}

@@ -31,6 +31,7 @@
 
 use zyth.bzip2
 use zyth.gzip
+use nexrad.adaptation.{FIELDS}
 
 // ------------------------------------------------------------------ bytes
 
@@ -350,6 +351,31 @@ pub struct Volume {
     /// messages 15 and 13 when the volume carries them (in the metadata record)
     clutter_map: ?ClutterMap = None,
     bypass_map: ?BypassMap = None,
+    /// message 18, the RDA's adaptation data (in the metadata record; not read for the old
+    /// ARCHIVE2 and AR2V0001 layouts, which do not document it, as MetPy)
+    adaptation: ?Adaptation = None,
+    /// messages 29 (model data the RPG got from AWIPS, in a volume's optional last record),
+    /// each the bytes after its message header (XDR, ICD 2620001; not decoded further)
+    model_data: tensor[] = [],
+}
+
+/// Message 18, RDA adaptation data: every field of MetPy's table (`nexrad.adaptation.FIELDS`,
+/// descriptions by `nexrad.adaptation.describe(name)`).
+pub struct Adaptation {
+    /// numeric fields (32-bit floats, exactly; 32-bit integers)
+    values: map<str, f64>,
+    /// text fields, NULs and trailing spaces taken off
+    texts: map<str, str>,
+    /// the VCPs it holds (VCPAT11, VCPAT21, VCPAT31, VCPAT32, VCPAT300, VCPAT301) where they
+    /// are VCPs (spare in newer builds)
+    vcps: map<str, Vcp>,
+}
+
+impl Adaptation {
+    /// A numeric field by name (None when there is none).
+    pub fn get(self, name: str) -> ?f64 = self.values.get(name)
+    /// A text field by name.
+    pub fn text(self, name: str) -> ?str = self.texts.get(name)
 }
 
 impl Volume {
@@ -690,6 +716,8 @@ struct Found {
     end_of_volume: bool,
     clutter_map: ?ClutterMap = None,
     bypass_map: ?BypassMap = None,
+    adaptation: ?Adaptation = None,
+    model_data: tensor[] = [],
 }
 
 /// A segmented message's bytes as signed 16-bit numbers (big-endian).
@@ -763,6 +791,91 @@ fn decode13(t: tensor) -> ?BypassMap {
         maps.push(bits.reshape([1, az, 512]))
     }
     return Some(BypassMap { time: time, segments: segs, azimuths: az, bypass: tensor.concat(maps).to(u8) })
+}
+
+/// Message 18 (MetPy's `_decode_msg18`): the fields of `FIELDS` in order from the joined
+/// segments; None when they are shorter than the table (9,468 bytes).
+fn decode18(t: tensor, p2: tensor) -> ?Adaptation {
+    var names: str[] = []
+    var kinds: str[] = []
+    var offs: i64[] = []
+    var lens: i64[] = []
+    var at = 0
+    for l in FIELDS.split("\n") {
+        let p = l.trim().split(" ")
+        if p.len() != 2 { continue }
+        let f = p[1]
+        let k = f[f.len() - 1..f.len()]
+        let n = if f.len() > 1 { f[0..f.len() - 1].parse_int().unwrap() } else { 1 }
+        let size = if k == "f" || k == "L" || k == "l" { 4 } else { n }
+        if p[0] != "-" && k != "x" {
+            names.push(p[0])
+            kinds.push(k)
+            offs.push(at)
+            lens.push(size)
+        }
+        at += size
+    }
+    if t.shape[0] < at { return None }
+    var values: map<str, f64> = {}
+    var texts: map<str, str> = {}
+    var vcps: map<str, Vcp> = {}
+    var fo: i64[] = []
+    var fi: i64[] = []
+    for (i, k) in kinds.enumerate() {
+        if k == "f" || k == "L" || k == "l" { fo.push(offs[i])  fi.push(i) }
+    }
+    let h = gather(t, tensor.from(fo).to(i64), 4)
+    let fl = col_f32(h, 0, p2).tolist()
+    let u = col32(h, 0).tolist()
+    for (j, i) in fi.enumerate() {
+        let k = kinds[i]
+        values[names[i]] = if k == "f" { fl[j] } else if k == "l" && u[j] >= 2147483648 { (u[j] - 4294967296) as f64 } else { u[j] as f64 }
+    }
+    for (i, k) in kinds.enumerate() {
+        if k != "s" { continue }
+        let nm = names[i]
+        if nm.starts_with("VCPAT") {
+            // a VCP where its header says so (MetPy: its number and a size that fits)
+            let num = nm[5..nm.len()].parse_int().unwrap()
+            let hb = bytes_at(t, offs[i], 6)
+            let size_hw = hb[0] * 256 + hb[1]
+            let vnum = u16_at(t, offs[i] + 4)
+            if vnum == num && size_hw > 0 && 2 * size_hw <= lens[i] {
+                if let Some(v) = decode_vcp(t, offs[i]) { vcps[nm] = v }
+            }
+            continue
+        }
+        texts[nm] = bytes_at(t, offs[i], lens[i]).filter(|c| c != 0).map(|c| chr(c)).join("").trim_end()
+    }
+    return Some(Adaptation { values: values, texts: texts, vcps: vcps })
+}
+
+/// A compressed message 31 (compression indicator 1: bzip2, 2: zlib; ICD 2620002 Table
+/// XVII-A) as the uncompressed message: the data header block (32 bytes and its block
+/// pointers) as it is, the indicator set to 0, then the rest decompressed (its pointers count
+/// from the header's start as in an uncompressed radial). `m` is the message from its
+/// 12-byte CTM header on.
+fn expand31(m: tensor) -> Result<tensor, str> {
+    let how = m[28 + 16].item()
+    if how == 0 { return Ok(m) }
+    let nblk = u16_at(m, 28 + 30)
+    let hl = 28 + 32 + 4 * nblk
+    let body = m[hl..m.shape[0]]
+    if how != 1 && how != 2 { return Err("message 31 compressed by an unknown method ({how})") }
+    // one stream; what follows it (the message's padding to whole halfwords) is left
+    var d = if how == 1 { bzip2.decoder(multi: false) } else { gzip.decoder(format: "zlib", multi: false, tensor: true) }
+    let got = d.push(body)?
+    let raw: tensor = if type_of(got) == "tensor" { got } else { tensor.from(got).to(u8) }
+    if !d.done { return Err("a compressed message 31 stops before its end") }
+    let total = hl + raw.shape[0]
+    var head = m[0..hl].tolist()
+    head[28 + 16] = 0
+    // the message's size in halfwords (from the size field on: after the 12-byte CTM header)
+    let hw = (total - 12) / 2
+    head[12] = hw / 256
+    head[13] = hw % 256
+    return Ok(tensor.concat([tensor.from(head).to(u8), raw]))
 }
 
 fn decode_vcp(b: tensor, at: i64) -> ?Vcp {
@@ -846,6 +959,9 @@ fn messages(b: tensor, p2: tensor) -> Found {
     var segs: map<str, tensor[]> = {}
     var clutter: ?ClutterMap = None
     var bypass: ?BypassMap = None
+    var adapt: ?Adaptation = None
+    var model: tensor[] = []
+    var packed = false
     while at + 28 <= size {
         let h = bytes_at(b, at + 12, 16)
         let hw = h[0] * 256 + h[1]
@@ -858,11 +974,15 @@ fn messages(b: tensor, p2: tensor) -> Found {
                 len = 12 + 2 * hw
             }
             counts["{ty}"] = (counts.get("{ty}") ?? 0) + 1
-            if ty == 31 { m31.push(at + 28) }
+            if ty == 31 {
+                m31.push(at + 28)
+                if at + 28 + 16 < size && b[at + 28 + 16].item() != 0 { packed = true }
+            }
+            if ty == 29 && at + len <= size { model.push(b[at + 28..at + len]) }
             if ty == 1 { m1.push(at + 28) }
             if ty == 5 && vcp == None { vcp = decode_vcp(b, at + 28) }
             if ty == 2 && status == None && at + 28 + 54 <= size { status = Some(decode_status(b, at + 28)) }
-            if (ty == 15 || ty == 13) && hw < 65535 && at + 12 + 2 * hw <= size {
+            if (ty == 15 || ty == 13 || ty == 18) && hw < 65535 && at + 12 + 2 * hw <= size {
                 let total = h[12] * 256 + h[13]
                 let k = "{ty}"
                 var have = segs.get(k) ?? []
@@ -872,6 +992,7 @@ fn messages(b: tensor, p2: tensor) -> Found {
                     let whole = tensor.concat(have)
                     if ty == 15 && clutter == None { clutter = decode15(whole) }
                     if ty == 13 && bypass == None { bypass = decode13(whole) }
+                    if ty == 18 && adapt == None { adapt = decode18(whole, p2) }
                     segs[k] = []
                 }
             }
@@ -879,6 +1000,25 @@ fn messages(b: tensor, p2: tensor) -> Found {
         at += len
     }
     var parts: Rads[] = []
+    var b = b
+    if packed {
+        // compressed radials: the buffer again with every message 31 uncompressed
+        var pieces: tensor[] = []
+        var offs: i64[] = []
+        var n = 0
+        for o in m31 {
+            let st = o - 28
+            let h2 = bytes_at(b, st + 12, 16)
+            let hw2 = h2[0] * 256 + h2[1]
+            let ln = if hw2 == 65535 { (h2[12] * 256 + h2[13]) * 65536 + h2[14] * 256 + h2[15] + 12 } else { 12 + 2 * hw2 }
+            let m = match expand31(b[st..min(st + ln, size)]) { Ok(x) => x, Err(_e) => b[st..min(st + ln, size)] }
+            pieces.push(m)
+            offs.push(n + 28)
+            n += m.shape[0]
+        }
+        b = tensor.concat(pieces)
+        m31 = offs
+    }
     let bf = b.to(f32)
     if m31.len() > 0 {
         // batches of 1,000 radials keep the gathers' temporaries small
@@ -898,7 +1038,7 @@ fn messages(b: tensor, p2: tensor) -> Found {
     let rads = join(parts)
     var end = false
     if rads.n > 0 { end = (rads.status == 4).to(i64).sum().item() > 0 }
-    return Found { rads: rads, parts: parts, vcp: vcp, status: status, counts: counts, end_of_volume: end, clutter_map: clutter, bypass_map: bypass }
+    return Found { rads: rads, parts: parts, vcp: vcp, status: status, counts: counts, end_of_volume: end, clutter_map: clutter, bypass_map: bypass, adaptation: adapt, model_data: model }
 }
 
 /// What several buffers' messages hold, together (the first VCP and status).
@@ -907,9 +1047,13 @@ fn merge(fs: Found[]) -> Found {
     var status: ?Status = None
     var clutter: ?ClutterMap = None
     var bypass: ?BypassMap = None
+    var adapt: ?Adaptation = None
+    var model: tensor[] = []
     var counts: map<str, i64> = {}
     var end = false
     for f in fs {
+        if adapt == None { adapt = f.adaptation }
+        for m in f.model_data { model.push(m) }
         if vcp == None { vcp = f.vcp }
         if status == None { status = f.status }
         if clutter == None { clutter = f.clutter_map }
@@ -923,7 +1067,7 @@ fn merge(fs: Found[]) -> Found {
     for f in fs {
         for p in f.parts { parts.push(p) }
     }
-    return Found { rads: join(parts), parts: parts, vcp: vcp, status: status, counts: counts, end_of_volume: end, clutter_map: clutter, bypass_map: bypass }
+    return Found { rads: join(parts), parts: parts, vcp: vcp, status: status, counts: counts, end_of_volume: end, clutter_map: clutter, bypass_map: bypass, adaptation: adapt, model_data: model }
 }
 
 // ------------------------------------------------------------------ records and volumes
@@ -1074,6 +1218,8 @@ fn volume_of(h: Header, f: Found) -> Volume {
         messages: f.counts,
         clutter_map: f.clutter_map,
         bypass_map: f.bypass_map,
+        adaptation: if h.version.starts_with("ARCHIVE2") || h.version.starts_with("AR2V0001") { None } else { f.adaptation },
+        model_data: f.model_data,
     }
 }
 
@@ -1114,6 +1260,8 @@ pub struct Realtime {
     counts: map<str, i64>,
     clutter_map: ?ClutterMap = None,
     bypass_map: ?BypassMap = None,
+    adaptation: ?Adaptation = None,
+    model_data: tensor[] = [],
     p2: tensor,
     /// chunks pushed, radials so far, and whether the end of the volume has arrived
     chunks: i64,
@@ -1144,6 +1292,8 @@ impl Realtime {
         if self.vcp == None { self.vcp = f.vcp }
         if self.status == None { self.status = f.status }
         if self.clutter_map == None { self.clutter_map = f.clutter_map }
+        if self.adaptation == None { self.adaptation = f.adaptation }
+        for m in f.model_data { self.model_data.push(m) }
         if self.bypass_map == None { self.bypass_map = f.bypass_map }
         for (k, v) in f.counts.items() {
             self.counts[k] = (self.counts.get(k) ?? 0) + v
@@ -1157,7 +1307,7 @@ impl Realtime {
     /// The volume as far as it has arrived (the last sweep may be partly there).
     pub fn volume(self) -> Volume {
         let h = self.header ?? Header { version: "", volume: "", time: 0.0, site: "" }
-        return volume_of(h, Found { rads: join(self.parts), parts: self.parts, vcp: self.vcp, status: self.status, counts: self.counts, end_of_volume: self.done, clutter_map: self.clutter_map, bypass_map: self.bypass_map })
+        return volume_of(h, Found { rads: join(self.parts), parts: self.parts, vcp: self.vcp, status: self.status, counts: self.counts, end_of_volume: self.done, clutter_map: self.clutter_map, bypass_map: self.bypass_map, adaptation: self.adaptation, model_data: self.model_data })
     }
 }
 

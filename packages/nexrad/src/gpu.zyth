@@ -10,24 +10,42 @@
 use zyth.gfx
 use geo.{EARTH_RADIUS}
 use nexrad.{Volume}
-use nexrad.grid.{Box, prepare, columns, check_args}
+use nexrad.grid.{Box, box, prepare, columns, check_args, to_grid_cpu}
 
 const KERNEL: str = r"""
-// params: nx ny nz nsweeps | z0 dz antenna re | beam_half min_weight linear radar_index | blend
+// params: nx ny nz nsweeps | z0 dz antenna re | beam_half min_weight linear radials | blend
+// (7 storage buffers: browsers allow 8 a shader stage)
 @group(0) @binding(0) var<storage, read> prm: array<f32>;
 @group(0) @binding(1) var<storage, read> fmeta: array<f32>;   // per sweep: elev first spacing max_gap
 @group(0) @binding(2) var<storage, read> umeta: array<u32>;   // per sweep: val_at az_at radials gates
 @group(0) @binding(3) var<storage, read> vals: array<f32>;
-@group(0) @binding(4) var<storage, read> azs: array<f32>;
+@group(0) @binding(4) var<storage, read> azs: array<f32>;     // every radial's azimuth, then its elevation
 @group(0) @binding(5) var<storage, read> cols: array<f32>;    // per column: ground distance, bearing
-@group(0) @binding(6) var<storage, read_write> acc: array<f32>;
-@group(0) @binding(7) var<storage, read_write> wsum: array<f32>;
-@group(0) @binding(8) var<storage, read_write> best: array<f32>;  // blend nearest: range, value
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;  // per cell: sum, weight, nearest range, taken
 
-struct S { s: f32, wv: f32, wall: f32 }
+struct S { s: f32, wv: f32, wall: f32, e: f32 }
+
+// sin and atan of our own (Taylor series of sin for the small angles at the Earth's centre;
+// Cephes' atanf): WGSL lets an implementation's sin, cos and atan2 be off by thousands of
+// ulps, and SwiftShader's (Chromium's WebGPU on the CPU) are, enough to move a cell to the
+// next gate or radial; these are within a few ulps everywhere
+fn sin_small(p: f32) -> f32 {
+    let z = p * p;
+    return p * (1.0 + z * (-1.0 / 6.0 + z * (1.0 / 120.0 + z * (-1.0 / 5040.0 + z * (1.0 / 362880.0)))));
+}
+fn atan_f(x: f32) -> f32 {
+    var t = abs(x);
+    var y0 = 0.0;
+    if (t > 2.414213562373095) { y0 = 1.5707963267948966; t = -1.0 / t; }
+    else if (t > 0.4142135623730950) { y0 = 0.7853981633974483; t = (t - 1.0) / (t + 1.0); }
+    let z = t * t;
+    let r = y0 + ((((8.05374449538e-2 * z - 1.38776856032e-1) * z + 1.99777106478e-1) * z - 3.33329491539e-1) * z * t + t);
+    return select(r, -r, x < 0.0);
+}
 
 fn sample(k: u32, r: f32, az: f32, linear: bool) -> S {
-    var o = S(0.0, 0.0, 0.0);
+    var o = S(0.0, 0.0, 0.0, fmeta[4u * k]);
+    let el0 = u32(prm[11]);
     let va = umeta[4u * k];
     let aa = umeta[4u * k + 1u];
     let n = umeta[4u * k + 2u];
@@ -68,6 +86,7 @@ fn sample(k: u32, r: f32, az: f32, linear: bool) -> S {
         if (near) { ta = d0 / clamp(gap, 1.0e-9, 1.0e9); }
         if (!near && d1 < d0) { ta = 1.0; }
         let okaz = near || d0 <= maxgap / 2.0 || d1 <= maxgap / 2.0;
+        if (okaz) { o.e = azs[el0 + aa + j0] * (1.0 - ta) + azs[el0 + aa + j1] * ta; }
         if (!(inside && okaz)) { return o; }
         rows[0] = j0 * gates + u32(ia); wts[0] = (1.0 - ta) * (1.0 - t);
         rows[1] = j0 * gates + u32(ib); wts[1] = (1.0 - ta) * t;
@@ -79,6 +98,7 @@ fn sample(k: u32, r: f32, az: f32, linear: bool) -> S {
         var jj = j1;
         var dd = d1;
         if (d0 <= d1) { jj = j0; dd = d0; }
+        if (dd <= maxgap / 2.0) { o.e = azs[el0 + aa + jj]; }
         if (!(i >= 0.0 && i <= gl && dd <= maxgap / 2.0)) { return o; }
         rows[0] = jj * gates + u32(i); wts[0] = 1.0;
         m = 1u;
@@ -108,55 +128,73 @@ fn sample(k: u32, r: f32, az: f32, linear: bool) -> S {
     let h = prm[4] + f32(id.z) * prm[5] - prm[6];
     let re = prm[7];
     let phi = s / re;
-    let x = (h + re) * sin(phi);
-    let half = sin(phi / 2.0);
-    let y = h * cos(phi) - 2.0 * re * half * half;
+    let x = (h + re) * sin_small(phi);
+    let half = sin_small(phi / 2.0);
+    // (h cos(phi) - 2 re sin(phi / 2)^2, with cos(phi) = 1 - 2 sin(phi / 2)^2)
+    let y = h - 2.0 * (h + re) * half * half;
     let r = sqrt(x * x + y * y);
-    let theta = degrees(atan2(y, x));
+    var theta = 90.0;
+    if (x > 0.0) { theta = degrees(atan_f(y / x)); } else if (y < 0.0) { theta = -90.0; }
     let beam_half = prm[8];
     let lo = fmeta[0];
     let hi = fmeta[4u * (ns - 1u)];
-    if (theta < lo - beam_half || theta > hi + beam_half) { return; }
-    // the two sweeps around theta and their weights
-    var k0 = 0u;
-    var k1 = 0u;
-    var t = 0.0;
-    if (theta >= hi) {
-        k0 = ns - 1u; k1 = k0;
-    } else if (theta >= lo) {
-        var k = 0u;
-        loop {
-            if (k + 1u >= ns || fmeta[4u * (k + 1u)] > theta) { break; }
-            k = k + 1u;
-        }
-        k0 = k; k1 = k + 1u;
-        let e0 = fmeta[4u * k0];
-        let e1 = fmeta[4u * k1];
-        t = (theta - e0) / (e1 - e0);
-    }
+    if (theta < lo - beam_half - 1.0 || theta > hi + beam_half + 1.0) { return; }
+    // the two sweeps around theta by their mean elevations; the weights by the elevations of
+    // the radials sampled there (each gate at its own radial's elevation), as to_grid_cpu
     let linear = prm[10] > 0.5;
     var sum = 0.0;
     var wv = 0.0;
     var wall = 0.0;
-    let a = sample(k0, r, az, linear);
-    sum = sum + a.s * (1.0 - t); wv = wv + a.wv * (1.0 - t); wall = wall + a.wall * (1.0 - t);
-    if (k1 != k0 && t > 0.0) {
-        let b = sample(k1, r, az, linear);
-        sum = sum + b.s * t; wv = wv + b.wv * t; wall = wall + b.wall * t;
+    // k: the lower sweep of the pair around theta, or one sweep alone below or above them all
+    var k = 0u;
+    var alone = false;
+    var single = S(0.0, 0.0, 0.0, 0.0);
+    if (theta < lo) {
+        single = sample(0u, r, az, linear);
+        if (ns == 1u || theta < single.e) {
+            if (theta < single.e - beam_half) { return; }
+            alone = true;
+        }
+    } else if (theta >= hi) {
+        single = sample(ns - 1u, r, az, linear);
+        if (ns == 1u || theta >= single.e) {
+            if (theta > single.e + beam_half) { return; }
+            alone = true;
+        } else {
+            k = ns - 2u;
+        }
+    } else {
+        loop {
+            if (k + 1u >= ns || fmeta[4u * (k + 1u)] > theta) { break; }
+            k = k + 1u;
+        }
+    }
+    if (alone) {
+        sum = single.s; wv = single.wv; wall = single.wall;
+    } else {
+        let a = sample(k, r, az, linear);
+        let b = sample(k + 1u, r, az, linear);
+        var t = (theta - fmeta[4u * k]) / (fmeta[4u * (k + 1u)] - fmeta[4u * k]);
+        if (b.e > a.e + 1.0e-6) { t = clamp((theta - a.e) / (b.e - a.e), 0.0, 1.0); }
+        sum = a.s * (1.0 - t) + b.s * t;
+        wv = a.wv * (1.0 - t) + b.wv * t;
+        wall = a.wall * (1.0 - t) + b.wall * t;
     }
     if (!(wall > 0.0 && wv >= wall * prm[9] && wv > 0.0)) { return; }
     let v = sum / wv;
     let rk = r / 1000.0;
     let w = 1.0 / (rk * rk + 1.0);
-    acc[cell] = acc[cell] + v * w;
-    wsum[cell] = wsum[cell] + w;
+    let o = 4u * cell;
     if (prm[12] > 0.5) {
-        if (best[2u * cell + 1u] == 0.0 || r < best[2u * cell]) {
-            best[2u * cell] = r;
-            best[2u * cell + 1u] = 1.0;
-            acc[cell] = v;
-            wsum[cell] = 1.0;
+        if (out[o + 3u] == 0.0 || r < out[o + 2u]) {
+            out[o + 2u] = r;
+            out[o + 3u] = 1.0;
+            out[o] = v;
+            out[o + 1u] = 1.0;
         }
+    } else {
+        out[o] = out[o] + v * w;
+        out[o + 1u] = out[o + 1u] + w;
     }
 }
 """;
@@ -170,9 +208,7 @@ pub fn to_grid(vols: Volume[], moment: str, g: Box, method: str = "linear", blen
     let linear = check_args(method, blend)?
     let cells = g.nz * g.ny * g.nx
     let cs = pipeline()
-    let acc = gfx.buffer(tensor.zeros(cells).to(f32), type: "f32")
-    let wsum = gfx.buffer(tensor.zeros(cells).to(f32), type: "f32")
-    let best = gfx.buffer(tensor.zeros(2 * cells).to(f32), type: "f32")
+    let out = gfx.buffer(tensor.zeros(4 * cells).to(f32), type: "f32")
     for v in vols {
         let p = prepare(v, moment)?
         let ns = p.elev.len()
@@ -184,19 +220,21 @@ pub fn to_grid(vols: Volume[], moment: str, g: Box, method: str = "linear", blen
         }
         let col = columns(g, p.lat, p.lon, radius)
         let cols = tensor.stack([col[0].reshape(g.ny * g.nx), col[1].reshape(g.ny * g.nx)], axis: 1).reshape(2 * g.ny * g.nx).to(f32)
-        let prm = [g.nx as f64, g.ny as f64, g.nz as f64, ns as f64, g.z0, g.dz, p.antenna, k * radius, beam / 2.0, min_weight, if linear { 1.0 } else { 0.0 }, 0.0, if blend == "nearest" { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
+        let prm = [g.nx as f64, g.ny as f64, g.nz as f64, ns as f64, g.z0, g.dz, p.antenna, k * radius, beam / 2.0, min_weight, if linear { 1.0 } else { 0.0 }, p.azimuths.shape[0] as f64, if blend == "nearest" { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
+        // (prm[11]: where the radials' elevations start in the azimuths' buffer)
         gfx.dispatch(cs, groups: [(g.nx + 3) / 4, (g.ny + 3) / 4, (g.nz + 3) / 4], bind: [
             gfx.buffer(tensor.from(prm, f64).to(f32), type: "f32"),
             gfx.buffer(tensor.from(fm, f64).to(f32), type: "f32"),
             gfx.buffer(tensor.from(um).to(i64), type: "u32"),
             gfx.buffer(p.values, type: "f32"),
-            gfx.buffer(p.azimuths, type: "f32"),
+            gfx.buffer(tensor.concat([p.azimuths, p.elevations]), type: "f32"),
             gfx.buffer(cols, type: "f32"),
-            acc, wsum, best,
+            out,
         ])
     }
-    let a = acc.read()
-    let w = wsum.read()
+    let o = out.read().reshape([cells, 4])
+    let a = o.select(1, 0)
+    let w = o.select(1, 1)
     let ok = w > 0.0
     let nan = tensor.zeros(cells).to(f32) / 0.0
     return Ok((a / w.where(ok, 1.0)).where(ok, nan).reshape([g.nz, g.ny, g.nx]))
@@ -208,4 +246,25 @@ pub fn to_grid(vols: Volume[], moment: str, g: Box, method: str = "linear", blen
 pub fn texture(grid: tensor, fill: f64 = -999.0, format: str = "r16f") -> any {
     let ok = grid == grid
     return gfx.texture3d(grid.where(ok, fill).to(f32), format: format)
+}
+
+/// The grid straight into bricks (`gfx.bricks`, item 202: only bricks of `brick`^3 cells that
+/// hold an echo are kept, levels of detail, r8 dBZ in 0.5 dB steps or r16f), made `slab`
+/// levels at a time (on the GPU, or `on: "cpu"`) so the whole dense box is never in memory:
+/// gives the builder (`b.value(x, y, z)`, `b.count()`; `b.finish()` makes the textures
+/// scene3d.sparse draws). `slab` is rounded up to whole bricks.
+pub fn to_bricks(vols: Volume[], moment: str, g: Box, slab: i64 = 16, brick: i64 = 8, format: str = "r8", lo: f64 = -32.0, step: f64 = 0.5, levels: i64 = 1, on: str = "gpu", method: str = "linear", blend: str = "distance", k: f64 = 4.0 / 3.0, radius: f64 = EARTH_RADIUS, beam: f64 = 0.95, min_weight: f64 = 0.5) -> Result<any, str> {
+    if on != "gpu" && on != "cpu" { return Err("on is \"gpu\" or \"cpu\", not \"{on}\"") }
+    let b = gfx.bricks(g.nx, g.ny, g.nz, brick: brick, format: format, lo: lo, step: step, levels: levels)
+    let sl = ((max(slab, 1) + brick - 1) / brick) * brick
+    var z = 0
+    while z < g.nz {
+        let n = min(sl, g.nz - z)
+        let part = box(g.lat, g.lon, nx: g.nx, ny: g.ny, nz: n, dx: g.dx, dy: g.dy, dz: g.dz, z0: g.z0 + (z as f64) * g.dz)
+        let d = if on == "gpu" { to_grid(vols, moment, part, method: method, blend: blend, k: k, radius: radius, beam: beam, min_weight: min_weight)? } else { to_grid_cpu(vols, moment, part, method: method, blend: blend, k: k, radius: radius, beam: beam, min_weight: min_weight)? }
+        // nothing (NaN) below the table: not kept
+        b.add(d.where(d == d, lo - 1000.0), z: z)
+        z += n
+    }
+    return Ok(b)
 }

@@ -11,9 +11,9 @@
 ///     }
 ///
 /// Rendering runs the page's own code (`_zyth/ssr.js`) in the JavaScript engine npm packages
-/// use, with a small DOM of its own. Effects do not run there, resources stay `None` and the
-/// WebAssembly half of a mixed package is not called (the browser does all three once it has
-/// the page). Every page shows the site's component at the path asked for (`route()` is that
+/// use, with a small DOM of its own. Effects do not run there and the WebAssembly half of a
+/// mixed package is not called (the browser does both once it has the page); resources and
+/// loads stay `None` unless `respond(req, load: true)` (or `stream: true`) loads the data. Every page shows the site's component at the path asked for (`route()` is that
 /// path), with the props given to the build (`--props`) unless `props:` says otherwise.
 /// This declares what the checker knows; the functions are built into `zyth`.
 
@@ -42,7 +42,14 @@ pub struct Site {
 
     /// The answer to a request: a file of `_zyth/` (the page's code, the WebAssembly runtime),
     /// or the page for its path (an error while rendering is a 500 with the reason).
-    fn respond(self, req: any, props: any = None) -> any {
+    /// `load: true` renders the page with its data: its loads (`load(|| ...)`,
+    /// `resource(|| ...)`) run on the server too, their `@api` calls going to `api` (default:
+    /// this server, as the request reached it, with the request's Cookie and Authorization),
+    /// and the page hydrates with what they gave (nothing is asked again or drawn again).
+    /// `stream: true` sends the page at once with each `loading { }` block showing, then each
+    /// block's content (or `failed { }` block) as its loads settle, in the same response.
+    /// `timeout`: seconds the loads may take (default 10); what is not done stays loading.
+    fn respond(self, req: any, props: any = None, load: bool = false, stream: bool = false, api: ?str = None, timeout: ?float = None) -> any {
         return None
     }
 }

@@ -47,6 +47,11 @@ for h in hazards(d, a, within: 10000.0) { print("flight {h.flight} meets core {h
   (x, y, z, t seconds ahead), how far it is from the nearest core's cell where that core will
   be after t (the point is moved back by that core's motion) and which core. `storm.route`
   has the same on the CPU from the exact distance transform (`nearest_cpu`, `near_cpu`).
+  Given `tr.motions(cores)` instead of `tr.velocities()`, the motion at each point is blended
+  from the cores with a motion (inverse distance to each core's box, Shepard weights
+  1 / max(d, 1 km)^2; `storm.route.motion_at`) and the point is followed back along it
+  (q = p - v(q) t, six times), so a point between two cores moving differently is judged
+  against the one that will reach it.
 
 Tests (`zyth test` here; crates/zyth-cli/tests/storm.rs also runs tests/gpu_test.zyth and
 bench/flights.zyth in builds that draw):
@@ -64,7 +69,8 @@ bench/flights.zyth in builds that draw):
 - tests/gpu_test.zyth: GPU labels equal the CPU's (also on a 300 x 300 x 48 field, 100
   components); jump flooding is exact for 99.999% of 4.3 million cells and never more than
   362 m over.
-- bench/flights.zyth: 15,000 flights x 60 samples against 38 moving cores.
+- bench/flights.zyth: 15,000 flights x 60 samples against 38 moving cores, with the nearest
+  core's motion and with the blended motion (GPU and CPU agree on both).
 
 Numbers on this machine, where the "GPU" is lavapipe (Mesa's software Vulkan on 24 CPU cores;
 WSL gives no access to the real GPU): 300 x 300 x 48 labels 21-38 ms on the CPU, 210-260 ms
@@ -72,8 +78,16 @@ through the GPU path (upload, three passes, read back, renumber); the distance f
 million cells 440 ms (10 passes), the query of 900,000 points 48 ms there against 108 ms +
 120 ms on the CPU; the routes on tensors 50 ms.
 
-Not done: no real GPU or browser run; storms are matched by overlap and distance with a
-greedy choice (not an optimal assignment as TITAN's); the query takes the motion of the core
-nearest the point now (a point between two cores moving differently may be judged against the
-wrong one); cores are cells above one threshold (no multi-threshold or watershed splitting of
-touching cells).
+Splitting and optimal links (STATUS item 214, 2026-12-23):
+
+- `cores(dbz, g, threshold: 45.0, split: Some(52.0), min_seed: 10)` splits touching cores by
+  a watershed from the parts above `split` (`split_labels`; `t.watershed` is scikit-image's);
+- `tracker(g)` continues tracks by the optimal assignment (`t.linear_sum_assignment`, SciPy's;
+  `assign: "greedy"` for best links first);
+- tests/split_test.zyth: the watershed and the assignment against scikit-image 0.26 and SciPy
+  1.18 (tests/make_split_reference.py); tests/track_test.zyth: a case greedy links get wrong
+  and the assignment right, two touching storms split in two;
+- tests/mrms_test.zyth (`ZYTH_TEST_NOAA=1`): six real MRMS 3D mosaics (2024-05-21, 20:20 to
+  20:30 UTC, south-west Iowa, through the mrms package) split and tracked.
+
+Not done: no real GPU or browser run.

@@ -1,0 +1,8 @@
+[project]
+name = "mrms"
+version = "0.1.0"
+description = "NOAA's MRMS 3D radar reflectivity mosaic (MergedReflectivityQC: 33 heights, 0.01 degree, all of the US every 2 minutes) from the open-data bucket noaa-mrms-pds, anonymously: the levels of a scan fetched, decoded into a [height, row, column] tensor of a region or the whole mosaic, and made into bricks or storm grids (needs the grib and geo packages beside it)"
+
+[dependencies]
+geo = { path = "../geo" }
+grib = { path = "../grib" }

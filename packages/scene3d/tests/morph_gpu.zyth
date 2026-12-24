@@ -1,0 +1,145 @@
+// Morph targets applied on the GPU (item 140's rest): `Renderer.morph_targets` puts each
+// target's displacements in a texture and `morph_weights` its weights in the object's uniforms;
+// every vertex shader (the picture, the sun's and the punctual lights' shadow maps, depth, the
+// selection mask, motion vectors) adds them. Each check draws the same scene twice: morphed on
+// the GPU, and morphed on the CPU as before (`r.gpu_morph = false`: scene3d.model writes the
+// vertex buffer again through `Renderer.morph`), and compares what comes out.
+use zyth.gfx
+use scene3d.gltf
+use scene3d.{cube, mul, translate, scale}
+use scene3d.model.{Model}
+use scene3d.pbr.{Renderer, Camera, Environment, PunctualLight, Material, material, geometry, geometry_of}
+
+fn load(p: str) -> any {
+    let r = gltf.load(p)
+    if r.is_ok() { return r.unwrap() }
+    return gltf.load("tests/" + p).unwrap()
+}
+let W = 96
+let g = load("assets/khronos/AnimatedMorphCube/glTF-Binary/AnimatedMorphCube.glb")
+let cam = Camera { eye: [2.2, 1.8, 4.5], target: [0.0, 0.0, 0.0], fov: 0.6, width: W as f64, height: W as f64 }
+
+// the largest difference between two read-backs, over the largest value in the first
+fn diff(a: any, b: any) -> f64 {
+    let most = a.abs().max().item() as f64
+    return ((a - b).abs().max().item() as f64) / max(most, 1e-9)
+}
+
+// a renderer with the sun casting (one cascade), a point light casting, a floor, and the cube
+fn scene(gpu: bool) -> (Renderer, Model, any) {
+    let s = gfx.surface(width: W, height: W, format: "rgba16f")
+    var r = Renderer.new(s, cascades: 1, shadow_distance: 12.0)
+    r.gpu_morph = gpu
+    r.environment(Environment.uniform([0.3, 0.3, 0.3]))
+    r.sun([0.4, 1.0, 0.3], intensity: 2.0)
+    r.light(PunctualLight { position: [1.5, 2.0, 1.5], intensity: 6.0, range: 20.0, shadow: true })
+    r.add(geometry_of(cube()), material(base_color: [0.7, 0.7, 0.7, 1.0], roughness: 0.8), model: mul(translate(0.0, -1.6, 0.0), [6.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
+    var m = Model.new(r, g)
+    r.select(m.parts[0].object)
+    return (r, m, s)
+}
+var (ra, ma, sa) = scene(true)
+var (rb, mb, sb) = scene(false)
+let ia = ma.parts[0].object
+print("the cube's targets on the GPU: {ma.parts[0].gpu} (texture made: {ra.objects[ia].morph_tex != None}), on the CPU in the other: {!mb.parts[0].gpu}")
+
+var worst_pic = 0.0
+var worst_depth = 0.0
+var worst_mask = 0.0
+var worst_motion = 0.0
+var worst_atlas = 0.0
+var largest_motion = 0.0
+for t in [0.0, 0.6, 1.3, 2.05, 2.1, 3.1, 3.7] {
+    ma.animate(ra, 0, t)
+    mb.animate(rb, 0, t)
+    ra.prepare(cam)
+    rb.prepare(cam)
+    let da = ra
+    let db = rb
+    sa.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> da.draw(f) }
+    sb.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> db.draw(f) }
+    worst_pic = max(worst_pic, diff(sa.read(), sb.read()))
+    worst_depth = max(worst_depth, diff(ra.depth().read(), rb.depth().read()))
+    worst_mask = max(worst_mask, diff(ra.mask().read(), rb.mask().read()))
+    // (x and y: alpha is 1 where an object is seen)
+    let mo_a = ra.motion().read()[0..W, 0..W, 0..2]
+    let mo_b = rb.motion().read()[0..W, 0..W, 0..2]
+    largest_motion = max(largest_motion, (mo_b.abs().max().item() as f64) * (W as f64))
+    worst_motion = max(worst_motion, ((mo_a - mo_b).abs().max().item() as f64) * (W as f64))
+    worst_atlas = max(worst_atlas, diff(ra.atlas.read(), rb.atlas.read()))
+}
+print("~GPU against CPU morphing over 7 times: picture {round(worst_pic, 5)}, depth {round(worst_depth, 7)}, mask {round(worst_mask, 5)}, light's map {round(worst_atlas, 7)} (of the largest value), motion {round(worst_motion, 5)} px (largest {round(largest_motion, 2)} px)")
+print("AnimatedMorphCube morphed on the GPU and on the CPU, lit by the sun and a point light, both casting: the same picture (within 0.2%): {worst_pic < 0.002}, depth (1e-5): {worst_depth < 1e-5}, selection mask: {worst_mask < 1e-6}, the light's shadow map (1e-5): {worst_atlas < 1e-5}")
+// (the motion surface is rgba16f: a motion of 19 px, 0.2 of the width, is held to 1/8192 of the width, 0.012 px here)
+print("motion vectors the same within 0.03 px (rgba16f's step at this size): {worst_motion < 0.03}; the cube moves more than a pixel: {largest_motion > 1.0}")
+
+// a still frame gives no motion (the weights before are those now)
+ra.prepare(cam)
+print("the weights held: no motion at the next prepare: {(ra.motion().read()[0..W, 0..W, 0..2].abs().max().item() as f64) < 1e-6}")
+// the renderer's own API on a made card of 9 x 9 vertices: three targets, one moving only
+// normals, weights beyond 1 and below 0, against the same displacements added on the CPU
+var pos: f64[] = []
+var nor: f64[] = []
+var idx: i64[] = []
+var t0: f64[] = []
+var t1: f64[] = []
+var n2: f64[] = []
+for j in 0..9 {
+    for i in 0..9 {
+        let x = (i as f64) / 8.0 - 0.5
+        let y = (j as f64) / 8.0 - 0.5
+        pos = pos + [x, y, 0.0]
+        nor = nor + [0.0, 0.0, 1.0]
+        t0 = t0 + [0.0, 0.0, 0.3 * sin(6.0 * x)]
+        t1 = t1 + [0.2 * y, 0.0, 0.0]
+        n2 = n2 + [0.6 * x, 0.6 * y, 0.0]
+    }
+}
+for j in 0..8 {
+    for i in 0..8 {
+        let k = j * 9 + i
+        idx = idx + [k, k + 1, k + 10, k, k + 10, k + 9]
+    }
+}
+let none: f64[] = []
+let card_cam = Camera { eye: [0.6, 0.5, 1.6], target: [0.0, 0.0, 0.0], fov: 0.9, width: W as f64, height: W as f64 }
+let red = material(base_color: [0.9, 0.3, 0.2, 1.0], roughness: 0.4, double_sided: true)
+fn card(weights: f64[], gpu: bool) -> any {
+    let s = gfx.surface(width: W, height: W, format: "rgba16f")
+    var r = Renderer.new(s, cascades: 0)
+    r.sun([0.2, 0.5, 1.0], intensity: 3.0)
+    var p = pos
+    var n = nor
+    if !gpu {
+        for k in 0..p.len() {
+            p[k] += weights[0] * t0[k] + weights[1] * t1[k]
+            n[k] += weights[2] * n2[k]
+        }
+    }
+    let k = r.add(geometry(p, idx, normals: n), red)
+    if gpu {
+        r.morph_targets(k, [t0, t1, [0.0; 243]], normals: [none, none, n2])
+        r.morph_weights(k, weights)
+    }
+    r.prepare(card_cam)
+    s.frame(clear: [0.0, 0.0, 0.0, 1.0]) { f -> r.draw(f) }
+    return s.read()
+}
+var worst_card = 0.0
+for w in [[1.0, 0.0, 0.0], [0.5, 1.5, 0.0], [-0.7, 0.3, 1.0], [1.2, -1.0, -0.5]] {
+    worst_card = max(worst_card, diff(card(w, true), card(w, false)))
+}
+print("~a card with three targets (one moving only normals), GPU against CPU: {round(worst_card, 5)} of the largest value")
+print("a made card's targets (positions, and one of normals only) at 4 sets of weights: the same picture as the CPU's within 0.2%: {worst_card < 0.002}")
+
+// bounds: a target that moves the card 3 units up widens its bounding sphere by weight times 3
+let sb = gfx.surface(width: 8, height: 8, format: "rgba16f")
+var rb = Renderer.new(sb, cascades: 0)
+let kb = rb.add(geometry(pos, idx, normals: nor), red)
+var up: f64[] = []
+for _ in 0..81 { up = up + [0.0, 3.0, 0.0] }
+rb.morph_targets(kb, [up])
+let (_, r0) = rb.bounds(kb)
+rb.morph_weights(kb, [0.5])
+let (_, r1) = rb.bounds(kb)
+print("a morphed object's bound grows with its weights: radius {round(r0, 3)} at weight 0, {round(r1, 3)} at 0.5")

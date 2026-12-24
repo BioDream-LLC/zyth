@@ -11,7 +11,9 @@
 //! The storms move: a sample t seconds ahead is compared with the cores where they will be
 //! then, each core moved by its track's motion (`Tracker.velocities`). Since the cores are
 //! one field, the motion is taken from the core nearest the sample now, and the sample is moved
-//! back by that core's motion over t (the same as moving the core forward); the distance is
+//! back by that core's motion over t (the same as moving the core forward), or, given
+//! `Tracker.motions(cores)`, the motion there is blended from the nearby cores by inverse
+//! distance and the point followed back along it (`motion_at`); the distance is
 //! to the nearest core cell's box (0 inside it). `near_cpu` does the same with the exact
 //! distance transform; storm.gpu's field comes from jump flooding (equal for 99.99% of cells).
 
@@ -42,9 +44,48 @@ fn cell_of(g: Grid, x: tensor, y: tensor, z: tensor) -> tensor {
     return (k * g.ny + j) * g.nx + i
 }
 
+/// The motion (m/s east, north) at points (x, y metres, f64 [P]) blended from the cores of a
+/// motions table (`Tracker.motions`, [labels + 1, 7]): inverse distance weighting (Shepard) of
+/// the cores with a motion, each weighted 1 / max(d, `floor`)^`power`, d the horizontal
+/// distance from the point to the core's box (0 inside). [vx, vy], f64 [P] each; no motion
+/// where the table has no core with one.
+pub fn motion_at(motions: tensor, x: tensor, y: tensor, floor: f64 = 1000.0, power: f64 = 2.0) -> tensor[] {
+    let p = x.numel()
+    let m = motions.to(f64)
+    let known = m.select(1, 6) > 0.5
+    if !known.any() { return [tensor.zeros(p).to(f64), tensor.zeros(p).to(f64)] }
+    let mk = m.index_select(known.nonzero().reshape([-1]))
+    let k = mk.shape[0]
+    let row = |c: i64| mk.select(1, c).reshape([1, k])
+    let vx = row(0)
+    let vy = row(1)
+    var ox: tensor[] = []
+    var oy: tensor[] = []
+    let step = max(1, 4000000 / k)
+    var a = 0
+    while a < p {
+        let b = min(p, a + step)
+        let xs = x[a:b].reshape([b - a, 1])
+        let ys = y[a:b].reshape([b - a, 1])
+        let dx = (row(2) - xs).clamp(0.0, 1.0e30) + (xs - row(4)).clamp(0.0, 1.0e30)
+        let dy = (row(3) - ys).clamp(0.0, 1.0e30) + (ys - row(5)).clamp(0.0, 1.0e30)
+        let d = (dx * dx + dy * dy).sqrt().clamp(floor, 1.0e30)
+        let w = d.pow(-power)
+        let sw = w.sum(axis: 1)
+        ox.push((w * vx).sum(axis: 1) / sw)
+        oy.push((w * vy).sum(axis: 1) / sw)
+        a = b
+    }
+    return [tensor.concat(ox, axis: 0), tensor.concat(oy, axis: 0)]
+}
+
 /// `Field.query` on the CPU: f32 [P, 2] (metres to the nearest core where it will be, its
-/// label), from `nearest` (`nearest_cpu`, or a field's `nearest()` flattened).
-pub fn near_cpu(g: Grid, nearest: tensor, points: tensor, labels: tensor, velocities: tensor) -> tensor {
+/// label), from `nearest` (`nearest_cpu`, or a field's `nearest()` flattened). `velocities` is
+/// `Tracker.velocities()` (each point takes the motion of the core nearest it now) or
+/// `Tracker.motions(cores)` (the motion blended from nearby cores, `motion_at`, and the point
+/// followed back along it: `iterations` fixed-point steps of q = p - v(q) t, so a fast core
+/// further off that will reach the point counts more than a slow one beside it).
+pub fn near_cpu(g: Grid, nearest: tensor, points: tensor, labels: tensor, velocities: tensor, iterations: i64 = 6, floor: f64 = 1000.0, power: f64 = 2.0) -> tensor {
     let p = points.shape[0]
     let pts = points.to(f64)
     let x = pts.select(1, 0)
@@ -56,10 +97,20 @@ pub fn near_cpu(g: Grid, nearest: tensor, points: tensor, labels: tensor, veloci
     let vel = velocities.to(f64)
     let s = near.index_select(cell_of(g, x, y, z))
     let has = s >= 0
-    let l = lab.index_select(s.clamp(0, near.numel() - 1))
-    let v = vel.index_select(l)
-    let bx = x - v.select(1, 0) * t
-    let by = y - v.select(1, 1) * t
+    var bx = x
+    var by = y
+    if vel.shape[1] >= 7 {
+        for _ in 0..max(1, iterations) {
+            let v = motion_at(vel, bx, by, floor: floor, power: power)
+            bx = x - v[0] * t
+            by = y - v[1] * t
+        }
+    } else {
+        let l = lab.index_select(s.clamp(0, near.numel() - 1))
+        let v = vel.index_select(l)
+        bx = x - v.select(1, 0) * t
+        by = y - v.select(1, 1) * t
+    }
     let s2 = near.index_select(cell_of(g, bx, by, z)).clamp(0, near.numel() - 1)
     let o = g.origin()
     let ci = s2 % g.nx

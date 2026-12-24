@@ -23,10 +23,12 @@
 //!     r = sqrt(x^2 + y^2),  theta = atan2(y, x)
 //!
 //! (the exact inverse of `geo.beam_height` and `geo.beam_ground_range`). The value: in each
-//! of the two sweeps whose elevations bracket theta, the gate at range r on the radial at the
-//! bearing, nearest (`method: "nearest"`) or bilinear in range and azimuth (`"linear"`), then
-//! linear between the two elevations; below the lowest and above the highest sweep by more
-//! than half a beam width (`beam: 0.95` degrees, the WSR-88D's) there is none. Gates with no
+//! of the two sweeps whose mean elevations bracket theta, the gate at range r on the radial at
+//! the bearing, nearest (`method: "nearest"`) or bilinear in range and azimuth (`"linear"`),
+//! then linear between the elevations of the radials sampled (each gate is at its own radial's
+//! elevation, which wanders a tenth of a degree or so around the sweep's); below the lowest
+//! and above the highest beam by more than half a beam width (`beam: 0.95` degrees, the
+//! WSR-88D's) there is none. Gates with no
 //! value count as missing: a cell gets a value when the samples that have one carry at least
 //! `min_weight` (0.5) of the interpolation weight, and it is their weighted mean. Where several
 //! radars see a cell, each radar's value is weighted by 1 / (1 + (r / 1 km)^2), so the
@@ -140,6 +142,8 @@ pub struct Prepared {
     az_at: i64[],
     values: tensor,
     azimuths: tensor,
+    /// each radial's own elevation (degrees), in the azimuths' order
+    elevations: tensor,
     antenna: f64,
     lat: f64,
     lon: f64,
@@ -150,9 +154,10 @@ const MISSING: f64 = -1.0e30
 pub fn prepare(v: Volume, moment: str) -> Result<Prepared, str> {
     let sw = v.sweeps_of(moment)
     if sw.len() == 0 { return Err("the {v.site} volume has no {moment}") }
-    var p = Prepared { elev: [], first: [], spacing: [], gates: [], radials: [], max_gap: [], val_at: [], az_at: [], values: tensor.zeros(0).to(f32), azimuths: tensor.zeros(0).to(f32), antenna: v.antenna_height(), lat: v.lat, lon: v.lon }
+    var p = Prepared { elev: [], first: [], spacing: [], gates: [], radials: [], max_gap: [], val_at: [], az_at: [], values: tensor.zeros(0).to(f32), azimuths: tensor.zeros(0).to(f32), elevations: tensor.zeros(0).to(f32), antenna: v.antenna_height(), lat: v.lat, lon: v.lon }
     var vals: tensor[] = []
     var azs: tensor[] = []
+    var els: tensor[] = []
     var nv = 0
     var na = 0
     for s in sw {
@@ -162,6 +167,7 @@ pub fn prepare(v: Volume, moment: str) -> Result<Prepared, str> {
         let ok = d == d
         vals.push(d.where(ok, MISSING).reshape(s.radials * m.gates).to(f32))
         azs.push(s.azimuths.index_select(order).to(f32))
+        els.push(s.elevations.index_select(order).to(f32))
         p.elev.push(s.elevation)
         p.first.push(m.first)
         p.spacing.push(m.spacing)
@@ -175,6 +181,7 @@ pub fn prepare(v: Volume, moment: str) -> Result<Prepared, str> {
     }
     p.values = tensor.concat(vals)
     p.azimuths = tensor.concat(azs)
+    p.elevations = tensor.concat(els)
     return Ok(p)
 }
 
@@ -194,12 +201,14 @@ pub fn columns(g: Box, lat: f64, lon: f64, radius: f64) -> tensor[] {
 
 // ------------------------------------------------------------------ the CPU version
 
-/// One sweep's sample for every cell: [sum of w * v, weight with a value, all weight], each
-/// f64 [cells]; `r`, `az` the cells' slant ranges and bearings.
+/// One sweep's sample for every cell: [sum of w * v, weight with a value, all weight, the
+/// elevation of the beam sampled (the radials' own, as weighted in azimuth; the sweep's mean
+/// where no radial is near)], each f64 [cells]; `r`, `az` the cells' slant ranges and bearings.
 fn sample_sweep(p: Prepared, k: i64, r: tensor, az: tensor, linear: bool) -> tensor[] {
     let n = p.radials[k]
     let gates = p.gates[k]
     let azs = p.azimuths[p.az_at[k]..p.az_at[k] + n].to(f64)
+    let els = p.elevations[p.az_at[k]..p.az_at[k] + n].to(f64)
     let vals = p.values[p.val_at[k]..p.val_at[k] + n * gates]
     let cells = r.shape[0]
     let zero = tensor.zeros(cells).to(f64)
@@ -217,6 +226,7 @@ fn sample_sweep(p: Prepared, k: i64, r: tensor, az: tensor, linear: bool) -> ten
     let q = (r - p.first[k]) / p.spacing[k]
     var rows: tensor[] = []
     var wts: tensor[] = []
+    var elev = zero + p.elev[k]
     if linear {
         let i0f = q.floor()
         let t = q - i0f
@@ -236,6 +246,7 @@ fn sample_sweep(p: Prepared, k: i64, r: tensor, az: tensor, linear: bool) -> ten
         let ta2 = ta.where(use1 == false, 1.0)
         let okaz = wa_near | ok_far
         let ok = inside & okaz
+        elev = (els.index_select(j0) * (ta2 * -1.0 + 1.0) + els.index_select(j1) * ta2).where(okaz, elev)
         for (jj, wa) in [(j0, ta2 * -1.0 + 1.0), (j1, ta2)] {
             for (ii, wr) in [(ia2, tr * -1.0 + 1.0), (ib, tr)] {
                 rows.push(jj * gates + ii.to(i64))
@@ -249,6 +260,7 @@ fn sample_sweep(p: Prepared, k: i64, r: tensor, az: tensor, linear: bool) -> ten
         let jj = j0.where(near0, j1)
         let dd = d0.where(near0, d1)
         let ok = inside & (dd <= maxgap / 2.0)
+        elev = els.index_select(jj).where(dd <= maxgap / 2.0, elev)
         rows.push(jj * gates + i.clamp(0.0, ((gates - 1) as f64)).to(i64))
         wts.push(zero.where(ok == false, 1.0))
     }
@@ -263,7 +275,7 @@ fn sample_sweep(p: Prepared, k: i64, r: tensor, az: tensor, linear: bool) -> ten
         wv = wv + w.where(has, 0.0)
         s = s + (w * v).where(has, 0.0)
     }
-    return [s, wv, wall]
+    return [s, wv, wall, elev]
 }
 
 /// One radar's value in every cell (f64 [cells], NaN where none) and its slant range.
@@ -285,33 +297,54 @@ fn radar_cpu(p: Prepared, g: Box, linear: bool, k: f64, radius: f64, beam: f64, 
     var sum = zero
     var wv = zero
     var wall = zero
-    let lo = p.elev[0]
-    let hi = p.elev[ns - 1]
-    let seen = (theta >= lo - beam / 2.0) & (theta <= hi + beam / 2.0)
+    // The sweeps around each cell are found by their mean elevations; the weights between
+    // them by the elevations of the radials actually sampled there (each gate is at its own
+    // radial's elevation), and the edges, half a beam below the lowest and above the highest,
+    // by those too.
+    let means = p.elev
+    var prev: tensor[] = []
     for kk in 0..ns {
-        // this sweep's weight in each cell: linear between it and its neighbours
-        let e = p.elev[kk]
+        let e = means[kk]
+        // the cells that may need this sweep (1 degree of room for radials that wander)
+        let lo_b = if kk == 0 { e - beam / 2.0 - 1.0 } else { means[kk - 1] - 1.0 }
+        let hi_b = if kk + 1 == ns { e + beam / 2.0 + 1.0 } else { means[kk + 1] + 1.0 }
+        let need = (theta >= lo_b) & (theta < hi_b)
+        if (need).to(i64).sum().item() == 0 {
+            prev = []
+            continue
+        }
+        let cur = sample_sweep(p, kk, r, az, linear)
+        let ec = cur[3]
         var w = zero
-        if kk + 1 < ns {
-            let up = p.elev[kk + 1]
-            let t = (theta - e) / (up - e)
-            w = w + (t * -1.0 + 1.0).where((theta >= e) & (theta < up), 0.0)
-        } else {
-            w = w + zero.where(theta < e, 1.0)
+        // below the lowest beam (within half a beam width) and above the highest; with one
+        // sweep its mean parts the two
+        if kk == 0 {
+            let under = if ns == 1 { theta < e } else { (theta < e) & (theta < ec) }
+            w = w + (zero + 1.0).where(under & (theta >= ec - beam / 2.0), 0.0)
         }
-        if kk > 0 {
-            let dn = p.elev[kk - 1]
-            let t = (theta - dn) / (e - dn)
-            w = w + t.where((theta >= dn) & (theta < e), 0.0)
-        } else {
-            w = w + zero.where(theta >= e, 1.0)
+        if kk + 1 == ns {
+            let over = if ns == 1 { theta >= e } else { (theta >= e) & (theta >= ec) }
+            w = w + (zero + 1.0).where(over & (theta <= ec + beam / 2.0), 0.0)
         }
-        w = w.where(seen, 0.0)
-        if (w > 0.0).to(i64).sum().item() == 0 { continue }
-        let part = sample_sweep(p, kk, r, az, linear)
-        sum = sum + part[0] * w
-        wv = wv + part[1] * w
-        wall = wall + part[2] * w
+        if kk > 0 && prev.len() == 4 {
+            let m0 = means[kk - 1]
+            let ep = prev[3]
+            // between the two: by the means, widened at the ends to the radials' own elevations
+            let from = if kk == 1 { (theta >= m0) | (theta >= ep) } else { theta >= m0 }
+            let upto = if kk + 1 == ns { (theta < e) | (theta < ec) } else { theta < e }
+            let between = from & upto
+            let fine = ec > ep + 1.0e-6
+            let t = ((theta - ep) / (ec - ep).where(fine, 1.0)).clamp(0.0, 1.0).where(fine, (theta - m0) / (e - m0)).where(between, 0.0)
+            let wp = (t * -1.0 + 1.0).where(between, 0.0)
+            sum = sum + prev[0] * wp
+            wv = wv + prev[1] * wp
+            wall = wall + prev[2] * wp
+            w = w + t
+        }
+        sum = sum + cur[0] * w
+        wv = wv + cur[1] * w
+        wall = wall + cur[2] * w
+        prev = cur
     }
     let ok = (wall > 0.0) & (wv >= wall * min_weight) & (wv > 0.0)
     let nan = zero / 0.0
