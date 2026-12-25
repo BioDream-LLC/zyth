@@ -1,0 +1,21 @@
+fn main() {
+    let n = 2000000
+    var is = [true; n + 1]
+    is[0] = false
+    is[1] = false
+    var i = 2
+    while i * i <= n {
+        if is[i] {
+            var j = i * i
+            while j <= n {
+                is[j] = false
+                j += i
+            }
+        }
+        i += 1
+    }
+    var count = 0
+    for b in is { if b { count += 1 } }
+    print(count)
+}
+main()

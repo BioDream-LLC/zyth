@@ -1,0 +1,22 @@
+struct P {
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+}
+fn step(ps: P[], dt: f64) -> P[] {
+    return ps.map(|p| P { x: p.x + p.vx * dt, y: p.y + p.vy * dt, vx: p.vx * 0.99, vy: p.vy - 9.8 * dt })
+}
+fn main() {
+    var ps: P[] = []
+    for i in 0..1000 {
+        ps.push(P { x: i as f64, y: 0.0, vx: 1.0, vy: (i % 7) as f64 })
+    }
+    for _ in 0..200 {
+        ps = step(ps, 0.01)
+    }
+    var sx = 0.0
+    for p in ps { sx += p.x + p.y }
+    print("{sx:.3f}")
+}
+main()

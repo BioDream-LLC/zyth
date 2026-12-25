@@ -1,0 +1,9 @@
+fn main() {
+    var counts = {}
+    for i in 0..300000 {
+        let w = "w{i % 1000}"
+        counts[w] = (counts[w] ?? 0) + 1
+    }
+    print(counts.len(), counts["w7"])
+}
+main()

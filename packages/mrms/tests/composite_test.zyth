@@ -1,0 +1,113 @@
+// mrms.composite (STATUS item 232) on invented data: a bucket listing shaped like S3's, a
+// composite made here (two storms on a 0.01 degree grid), and the grib package's PNG-packed
+// test file (template 5.41, as MRMS packs its files) read as a composite.
+use zyth.fs
+use zyth.gzip
+use zyth.net
+use zyth.datetime.{datetime, timezone}
+use mrms.composite.{reverse, url, list_url, times_in, pick, seconds, newest, Composite, of_message, read, codes, hotspots, around, coarse}
+use grib.{parse}
+
+fn key(t: str) -> str = "<Contents><Key>CONUS/MergedReflectivityQCComposite_00.50/{t[0..8]}/MRMS_MergedReflectivityQCComposite_00.50_{t}.grib2.gz</Key><Size>3500000</Size></Contents>"
+
+@test
+fn addresses_and_listings() {
+    assert(url("20261224-134840") == "https://noaa-mrms-pds.s3.amazonaws.com/CONUS/MergedReflectivityQCComposite_00.50/20261224/MRMS_MergedReflectivityQCComposite_00.50_20261224-134840.grib2.gz")
+    let l = list_url("20261224", after: "20261224-13")
+    assert(l.contains("prefix=CONUS/MergedReflectivityQCComposite_00.50/20261224/&start-after=CONUS/MergedReflectivityQCComposite_00.50/20261224/MRMS_MergedReflectivityQCComposite_00.50_20261224-13"), l)
+    let xml = "<?xml version=\"1.0\"?><ListBucketResult><Name>noaa-mrms-pds</Name>" + key("20261224-134640") + key("20261224-130040") + key("20261224-134840") + "<Contents><Key>CONUS/x/readme.txt</Key></Contents></ListBucketResult>"
+    let ts = times_in(xml)
+    assert(ts == ["20261224-130040", "20261224-134640", "20261224-134840"], "{ts}")
+    assert(seconds("20261224-134840") - seconds("20261224-134640") == 120)
+    // every 10 minutes, counted back from the newest
+    let all = ["20261224-120040", "20261224-121040", "20261224-122040", "20261224-123040", "20261224-123240", "20261224-124040"]
+    assert(pick(all, 3, every: 10) == ["20261224-122040", "20261224-123040", "20261224-124040"], "{pick(all, 3, every: 10)}")
+    assert(pick(all, 2) == ["20261224-123240", "20261224-124040"])
+}
+
+@test
+fn the_newest_scans_from_a_listing() {
+    let now = datetime(2026, 12, 24, 0, 30, 0, tzinfo: timezone.utc)
+    let fake = net.fake([
+        { url: list_url("20261223", after: "20261223-22"), body: "<ListBucketResult>" + key("20261223-235840") + "</ListBucketResult>" },
+        { url: list_url("20261224"), body: "<ListBucketResult>" + key("20261224-000040") + key("20261224-002840") + "</ListBucketResult>" },
+    ])
+    let ts = newest(3, now: Some(now)).unwrap()
+    assert(ts == ["20261223-235840", "20261224-000040", "20261224-002840"], "{ts} {fake.calls()}")
+    assert(fake.calls().len() == 2)
+}
+
+// two invented storms: a strong one (a 20 x 20 cell core of 55 dBZ in 30 dBZ rain) and a wide
+// area of 42 dBZ rain, on a grid of 400 x 600 cells from 40 N, 100 W
+fn invented() -> Composite {
+    var v = tensor.full([400, 600], 0.0 / 0.0).to(f32)
+    v[100..160, 100..160] = 30.0
+    v[120..140, 120..140] = 55.0
+    v[250..350, 300..400] = 42.0
+    v[0..10, 0..10] = -999.0
+    return Composite { time: "20261224-134840", values: v.where(v > -90.0, 0.0 / 0.0), north: 40.0, west: -100.0, dlat: 0.01, dlon: 0.01 }
+}
+
+@test
+fn places_values_and_codes() {
+    let c = invented()
+    assert(c.rows() == 400 && c.cols() == 600)
+    assert(abs(c.lat(130.0) - 38.7) < 1.0e-9 && abs(c.lon(130.0) + 98.7) < 1.0e-9)
+    assert(c.at(38.7, -98.7) == Some(55.0) && c.at(39.95, -99.95) == None && c.at(45.0, -98.0) == None)
+    let b = c.bounds()
+    assert(abs(b[0] + 100.005) < 1.0e-9 && abs(b[3] - 40.005) < 1.0e-9 && abs(b[1] - 36.005) < 1.0e-9 && abs(b[2] + 94.005) < 1.0e-9, "{b}")
+    let q = codes(c)
+    assert(q[130, 130].item() == 174 && q[110, 110].item() == 124 && q[0, 0].item() == 0 && q[5, 300].item() == 0)
+    assert(codes(c, floor: 35.0)[110, 110].item() == 0)
+}
+
+@test
+fn the_strongest_storm_first() {
+    let h = hotspots(invented(), n: 5, size: 0.5, apart: 1.2)
+    assert(h.len() == 2, "{h.len()} hotspots")
+    assert(h[0].max == 55.0 && h[0].cells50 == 400 && abs(h[0].lat - 38.8) < 0.21 && abs(h[0].lon + 98.8) < 0.21, "{h[0]}")
+    assert(h[1].max == 42.0 && h[1].cells50 == 0 && h[1].cells40 > 0 && h[0].score > h[1].score, "{h[1]}")
+    // nothing above 40 dBZ: nothing busy
+    var calm = invented()
+    calm.values = calm.values.clamp(-30.0, 35.0)
+    assert(hotspots(calm).len() == 0)
+}
+
+@test
+fn parts_and_coarse_copies() {
+    let c = invented()
+    let w = around(c, 38.7, -98.7, 0.2)
+    assert(w.at(38.7, -98.7) == Some(55.0) && w.rows() == 40, "{w.rows()} x {w.cols()}")
+    assert(abs(w.north - 38.9) < 1.0e-9)
+    let k = coarse(c, 10)
+    assert(k.rows() == 40 && k.cols() == 60 && abs(k.dlat - 0.1) < 1.0e-12)
+    assert(k.at(38.7, -98.7) == Some(55.0) && k.at(39.97, -99.97) == None)
+    assert(abs(k.lat(0.0) - 39.955) < 1.0e-9 && abs(k.lon(0.0) + 99.955) < 1.0e-9)
+}
+
+@test
+fn a_png_packed_grib_file_as_a_composite() {
+    let raw = tensor.from_file("../grib/tests/data/png.grib2", dtype: u8)
+    let m = parse(raw, dtype: f32).unwrap()[0]
+    let c = of_message(m).unwrap()
+    assert(c.rows() == m.nj && c.cols() == m.ni)
+    // the corner values where the file says they are, whatever its scanning order
+    let lats = m.lats()
+    let lons = m.lons()
+    let v = m.values
+    let j = if lats[0] > lats[lats.len() - 1] { 0 } else { m.nj - 1 }
+    let lon0 = if lons[0] > 180.0 { lons[0] - 360.0 } else { lons[0] }
+    assert(abs(c.lat(0.0) - lats[j]) < 1.0e-6 && abs(c.lon(0.0) - min(lon0, lon0)) < 1.0e-6 || m.scan % 256 >= 128, "{c.north} {c.west}")
+    let got = c.at(lats[j], lon0)
+    assert(got == None || abs(got.unwrap() - v[j, 0].item()) < 1.0e-3, "{got} vs {v[j, 0].item()}")
+    // gzipped as NOAA's files are, read from the bytes
+    let z = read(gzip.compress(raw)).unwrap()
+    assert(z.rows() == c.rows() && z.time.len() == 15, z.time)
+}
+
+@test
+fn rows_and_columns_turned_round() {
+    let x = tensor.from([[1.0, 2.0, 5.0], [3.0, 4.0, 6.0]])
+    assert(reverse(x, 0).tolist() == [[3.0, 4.0, 6.0], [1.0, 2.0, 5.0]])
+    assert(reverse(x, 1).tolist() == [[5.0, 2.0, 1.0], [6.0, 4.0, 3.0]])
+}

@@ -1,0 +1,260 @@
+//! The newest radar picture of the whole US (STATUS item 232): NOAA's MRMS composite
+//! reflectivity (`MergedReflectivityQCComposite`, the highest reflectivity in each column over
+//! every radar, 0.01 degree, 7000 x 3500 points, every 2 minutes, one gzipped GRIB2 file of
+//! about 3.5 MB) read from the open-data bucket over plain HTTPS, so it works in a web page
+//! too (the bucket allows any origin), and where the strongest storms are in it.
+//!
+//!     use mrms.composite.{newest, fetch, hotspots}
+//!     let ts = newest(6)?                       // the last six scans' times, oldest first
+//!     let c = fetch(ts[ts.len() - 1])?          // a Composite: dBZ f32 [3500, 7000], NaN missing
+//!     let h = hotspots(c, n: 5)                 // the five most active places, most active first
+//!     print(h[0].lat, h[0].lon, h[0].max)
+//!
+//! `codes(c)` gives the values as bytes (0.5 dB steps from -32 dBZ, 0 for nothing), as an r8
+//! texture takes them (`scene3d.globewind.Drape.values` draws them through a colour table).
+use zyth.net
+use zyth.gzip
+use zyth.datetime.{datetime, timezone, timedelta}
+use grib.{parse, Message}
+
+pub const ROOT: str = "https://noaa-mrms-pds.s3.amazonaws.com"
+pub const PRODUCT: str = "MergedReflectivityQCComposite_00.50"
+
+/// The address of the composite of the scan at `time` ("YYYYMMDD-HHMMSS", UTC).
+pub fn url(time: str, product: str = PRODUCT, root: str = ROOT) -> str = "{root}/CONUS/{product}/{time[0..8]}/MRMS_{product}_{time}.grib2.gz"
+
+/// The bucket listing of a day's composites (`day` "YYYYMMDD"), starting after the scan at
+/// `after` ("YYYYMMDD-HHMMSS" or a prefix of it: "20261224-13" lists from 13:00 on).
+pub fn list_url(day: str, after: str = "", product: str = PRODUCT, root: str = ROOT) -> str {
+    let pre = "CONUS/{product}/{day}/"
+    let start = if after == "" { "" } else { "&start-after={pre}MRMS_{product}_{after}" }
+    return "{root}/?list-type=2&prefix={pre}{start}"
+}
+
+/// The scan times ("YYYYMMDD-HHMMSS") in a bucket listing (S3's ListObjectsV2 XML), oldest
+/// first.
+pub fn times_in(xml: str) -> str[] {
+    var out: str[] = []
+    for part in xml.split("<Key>").skip(1) {
+        let k = part.split("</Key>")[0]
+        if !k.ends_with(".grib2.gz") { continue }
+        let name = k.split("/").last() ?? ""
+        let t = name.trim_end(".grib2.gz").split("_").last() ?? ""
+        if t.len() == 15 && t[8] == "-" { out.push(t) }
+    }
+    return out.sorted()
+}
+
+/// The newest `n` scans' times, oldest first, at least `every` minutes apart (0: as they
+/// come, 2 minutes), from the listing of the last `hours` hours (today's and, after midnight,
+/// yesterday's). `now` is the time to look back from (default: the clock).
+pub fn newest(n: i64 = 1, every: i64 = 0, hours: i64 = 2, now: ?datetime = None) -> Result<str[], str> {
+    let t = now ?? datetime.now(timezone.utc)
+    let from = t - timedelta(hours: hours)
+    var all: str[] = []
+    var days = [from.strftime("%Y%m%d")]
+    if t.strftime("%Y%m%d") != days[0] { days.push(t.strftime("%Y%m%d")) }
+    for (i, day) in days.enumerate() {
+        let after = if i == 0 { from.strftime("%Y%m%d-%H") } else { "" }
+        let r = net.fetch(list_url(day, after: after), timeout: 30)?
+        if r.status != 200 { return Err("NOAA's MRMS listing answered {r.status}") }
+        all = all + times_in(r.text())
+    }
+    return Ok(pick(all, n, every))
+}
+
+/// The last `n` of `times` (sorted), keeping only those at least `every` minutes after the
+/// one kept before them, counted back from the newest.
+pub fn pick(times: str[], n: i64, every: i64 = 0) -> str[] {
+    var out: str[] = []
+    var last = -1
+    var i = times.len() - 1
+    while i >= 0 && out.len() < n {
+        let s = seconds(times[i])
+        if last < 0 || last - s >= every * 60 - 30 {
+            out.insert(0, times[i])
+            last = s
+        }
+        i -= 1
+    }
+    return out
+}
+
+/// Seconds since 1970 of a scan time "YYYYMMDD-HHMMSS".
+pub fn seconds(time: str) -> i64 {
+    match datetime.strptime(time, "%Y%m%d-%H%M%S") {
+        Ok(d) => return d.timestamp() as i64,
+        Err(_e) => return -1,
+    }
+}
+
+/// A composite (or any latitude/longitude field): `values` f32 [rows, columns], rows north to
+/// south from `north` (the first row's centre, degrees), columns west to east from `west`, a
+/// row `dlat` and a column `dlon` degrees apart; NaN where there is nothing (no radar, or
+/// below -90 as MRMS marks it).
+pub struct Composite {
+    time: str,
+    values: any,
+    north: f64,
+    west: f64,
+    dlat: f64,
+    dlon: f64,
+}
+
+impl Composite {
+    pub fn rows(self) -> i64 = self.values.shape[0]
+    pub fn cols(self) -> i64 = self.values.shape[1]
+    /// The latitude of row `j` (its centre) and the longitude of column `i`.
+    pub fn lat(self, j: f64) -> f64 = self.north - j * self.dlat
+    pub fn lon(self, i: f64) -> f64 = self.west + i * self.dlon
+    /// [west, south, east, north] of the whole grid (its cells' outer edges), as
+    /// `scene3d.globewind.Drape` takes bounds.
+    pub fn bounds(self) -> f64[] = [self.west - self.dlon / 2.0, self.north - ((self.rows() as f64) - 0.5) * self.dlat, self.west + ((self.cols() as f64) - 0.5) * self.dlon, self.north + self.dlat / 2.0]
+    /// The value nearest (lat, lon), None outside or where there is nothing.
+    pub fn at(self, lat: f64, lon: f64) -> ?f64 {
+        let j = round((self.north - lat) / self.dlat) as i64
+        let i = round((lon - self.west) / self.dlon) as i64
+        if j < 0 || i < 0 || j >= self.rows() || i >= self.cols() { return None }
+        let v = self.values[j, i].item()
+        return if v == v { Some(v) } else { None }
+    }
+}
+
+/// A decoded GRIB2 message on a latitude/longitude grid (template 3.0) as a Composite, rows
+/// turned north to south and columns west to east whatever the file's scanning order; longitudes
+/// above 180 are given as negative ones.
+pub fn of_message(m: Message, time: str = "") -> Result<Composite, str> {
+    if m.grid_template != 0 { return Err("not a latitude/longitude grid (template 3.{m.grid_template})") }
+    var v = m.values.to(f32)
+    var north = m.lat1
+    if m.lat2 > m.lat1 {
+        v = reverse(v, 0)
+        north = m.lat2
+    }
+    let dlat = abs(m.lat1 - m.lat2) / (max(m.nj - 1, 1) as f64)
+    let east = m.scan % 256 < 128
+    var span = m.lon2 - m.lon1
+    if east && span < 0.0 { span += 360.0 }
+    if !east && span > 0.0 { span -= 360.0 }
+    var west = if east { m.lon1 } else { m.lon1 + span }
+    if !east { v = reverse(v, 1) }
+    if west > 180.0 { west -= 360.0 }
+    let dlon = abs(span) / (max(m.ni - 1, 1) as f64)
+    let t = if time != "" { time } else { "{m.year}{pad(m.month)}{pad(m.day)}-{pad(m.hour)}{pad(m.minute)}{pad(m.second)}" }
+    return Ok(Composite { time: t, values: v.where(v > -90.0, 0.0 / 0.0), north: north, west: west, dlat: dlat, dlon: dlon })
+}
+
+/// A 2D tensor with its rows (`axis` 0) or columns (1) in the other order.
+pub fn reverse(t: any, axis: i64) -> any {
+    if axis == 0 { return t.index_select(tensor.arange(t.shape[0]).to(i64) * -1 + (t.shape[0] - 1)) }
+    return t.transpose(0, 1).index_select(tensor.arange(t.shape[1]).to(i64) * -1 + (t.shape[1] - 1)).transpose(0, 1)
+}
+
+fn pad(x: i64) -> str = if x < 10 { "0{x}" } else { "{x}" }
+
+/// A composite from a file's bytes (gzipped or not).
+pub fn read(bytes: any, time: str = "") -> Result<Composite, str> {
+    var b = tensor.from(bytes, dtype: u8)
+    if b.shape[0] >= 2 && b[0].item() == 31 && b[1].item() == 139 { b = gzip.decompress(b)? }
+    let ms = parse(b, dtype: f32)?
+    if ms.len() == 0 { return Err("no GRIB field in the file") }
+    return of_message(ms[0], time: time)
+}
+
+/// The composite of the scan at `time`, fetched from NOAA (about 3.5 MB).
+pub fn fetch(time: str, product: str = PRODUCT, root: str = ROOT) -> Result<Composite, str> {
+    let r = net.fetch(url(time, product: product, root: root), timeout: 90)?
+    if r.status != 200 { return Err("the composite of {time} answered {r.status}") }
+    return read(r.bytes(), time: time)
+}
+
+/// The values as bytes [rows, columns] u8: (dBZ + 32) x 2, so 0.5 dB steps from -32 dBZ
+/// (code 1) to 95.5 dBZ; 0 for nothing and for values below `floor` dBZ.
+pub fn codes(c: Composite, floor: f64 = -31.5) -> any {
+    let v = c.values
+    let ok = (v == v) && (v >= floor)
+    return ((v.where(ok, -32.0) + 32.0) * 2.0).round().clamp(0.0, 255.0).to(u8)
+}
+
+/// A busy place in a composite: its middle (the strongest cell's latitude and longitude), the
+/// highest value there, and how many cells of the `size` x `size` degree box around it reach
+/// 40 and 50 dBZ.
+pub struct Hotspot {
+    lat: f64,
+    lon: f64,
+    max: f64,
+    cells40: i64,
+    cells50: i64,
+    score: f64,
+}
+
+/// The `n` most active places in a composite, most active first (`score`), each `apart`
+/// degrees or more from the ones before it. Activity is counted on boxes of `size` degrees:
+/// each cell of 50 dBZ and more counts 8, each of 40 dBZ and more 0.5, and the highest value
+/// adds (max - 40) x 40, at most 1,400 (so a tall core counts as much as a wide area of
+/// moderate rain). For the strongest first, sort by `max`.
+pub fn hotspots(c: Composite, n: i64 = 5, size: f64 = 1.0, apart: f64 = 3.0) -> Hotspot[] {
+    let k = max(1, round(size / c.dlat) as i64)
+    let rows = c.rows() / k
+    let cols = c.cols() / k
+    if rows == 0 || cols == 0 { return [] }
+    let v = c.values[0..rows * k, 0..cols * k]
+    let ok = v == v
+    let z = v.where(ok, -40.0)
+    let boxes = z.reshape([rows, k, cols, k])
+    let mx = boxes.max(axis: 3).max(axis: 1)
+    let n40 = (boxes >= 40.0).to(f32).sum(axis: 3).sum(axis: 1)
+    let n50 = (boxes >= 50.0).to(f32).sum(axis: 3).sum(axis: 1)
+    let score = n50 * 8.0 + n40 * 0.5 + (mx - 40.0).clamp(0.0, 35.0) * 40.0
+    let flat: f64[] = score.reshape([rows * cols]).to(f64).tolist()
+    let order: i64[] = score.reshape([rows * cols]).argsort(descending: true).tolist()
+    var out: Hotspot[] = []
+    for idx in order {
+        if out.len() >= n || flat[idx] <= 0.0 { break }
+        let r = idx / cols
+        let q = idx % cols
+        // the strongest cell of the box
+        let b = z[r * k..(r + 1) * k, q * k..(q + 1) * k]
+        let at = b.reshape([k * k]).argmax() as i64
+        let lat = c.lat(((r * k + at / k) as f64))
+        let lon = c.lon(((q * k + at % k) as f64))
+        var near = false
+        for h in out {
+            if abs(h.lat - lat) < apart && abs(h.lon - lon) * cos(lat * PI / 180.0) < apart { near = true }
+        }
+        if near { continue }
+        out.push(Hotspot { lat: lat, lon: lon, max: mx[r, q].item(), cells40: n40[r, q].item() as i64, cells50: n50[r, q].item() as i64, score: flat[idx] })
+    }
+    return out
+}
+
+/// A part of a composite: rows `j0..j1` and columns `i0..i1` (clamped to it).
+pub fn window(c: Composite, j0: i64, j1: i64, i0: i64, i1: i64) -> Composite {
+    let a = j0.clamp(0, c.rows())
+    let b = j1.clamp(a, c.rows())
+    let d = i0.clamp(0, c.cols())
+    let e = i1.clamp(d, c.cols())
+    return Composite { time: c.time, values: c.values[a..b, d..e], north: c.lat(a as f64), west: c.lon(d as f64), dlat: c.dlat, dlon: c.dlon }
+}
+
+/// The part of a composite `half` degrees each way (north-south; east-west widened by the
+/// latitude) around (lat, lon).
+pub fn around(c: Composite, lat: f64, lon: f64, half: f64) -> Composite {
+    let hw = half / max(cos(lat * PI / 180.0), 0.2)
+    let j0 = round((c.north - (lat + half)) / c.dlat) as i64
+    let j1 = round((c.north - (lat - half)) / c.dlat) as i64
+    let i0 = round((lon - hw - c.west) / c.dlon) as i64
+    let i1 = round((lon + hw - c.west) / c.dlon) as i64
+    return window(c, j0, j1, i0, i1)
+}
+
+/// The composite made `k` times coarser (each new cell the highest of its k x k cells), for a
+/// small picture of the whole US.
+pub fn coarse(c: Composite, k: i64) -> Composite {
+    let rows = c.rows() / k
+    let cols = c.cols() / k
+    let v = c.values[0..rows * k, 0..cols * k]
+    let z = v.where(v == v, -999.0).reshape([rows, k, cols, k]).max(axis: 3).max(axis: 1)
+    let dk = k as f64
+    return Composite { time: c.time, values: z.where(z > -900.0, 0.0 / 0.0), north: c.north - (dk - 1.0) / 2.0 * c.dlat, west: c.west + (dk - 1.0) / 2.0 * c.dlon, dlat: c.dlat * dk, dlon: c.dlon * dk }
+}

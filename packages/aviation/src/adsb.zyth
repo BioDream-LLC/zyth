@@ -1,0 +1,166 @@
+//! Aircraft positions from ADS-B exchanges' JSON (STATUS item 232): the readsb "aircraft.json"
+//! shape that adsb.lol, adsb.fi, airplanes.live and ADS-B Exchange answer with (`ac` or
+//! `aircraft`, each with `hex`, `flight`, `lat`, `lon`, `alt_baro` (feet, or "ground"),
+//! `gs` (knots), `track`, `baro_rate`, `t` (type), `r` (registration), `seen_pos`), read into
+//! columns for `zyth.net.pack.aircraft()` and the names that go with them.
+//!
+//!     use aviation.adsb.{parse, point_url}
+//!     let r = net.get(point_url("adsb.fi", 36.5, -75.0, 120))     // 120 nautical miles round
+//!     let f = parse(r.text())?
+//!     let m = encoder.update(f.ids, f.columns())                  // pack.aircraft() fields
+//!     print(f.flights[0].callsign, f.flights[0].alt_ft)
+//!
+//! Positions without a latitude and longitude are left out, and so are those older than
+//! `max_age` seconds. None of these services allows a web page on another site to read it
+//! (no CORS headers, checked 2026-12-24), so a page gets them through its own server (the
+//! radar demo's relay, deploy/www/demos/radar/flights.zyth).
+
+/// One aircraft's latest report.
+pub struct Flight {
+    /// the ICAO 24-bit address as a number (the "hex" code), and as text
+    id: i64,
+    hex: str,
+    callsign: str,
+    lat: f64,
+    lon: f64,
+    /// barometric altitude in feet (0 on the ground), NaN when not known
+    alt_ft: f64,
+    ground: bool,
+    /// ground speed in knots, track in degrees from true north, climb in feet a minute (NaN
+    /// when not known)
+    speed_kt: f64,
+    track: f64,
+    vrate_fpm: f64,
+    /// ICAO type designator ("B738") and registration ("N123AB"), "" when not given
+    kind: str,
+    reg: str,
+    /// seconds since the position was received
+    age: f64,
+}
+
+/// A batch of reports: the flights and when the service made the answer (seconds since 1970,
+/// 0 when it does not say).
+pub struct Flights {
+    flights: Flight[],
+    time: f64,
+    ids: i64[],
+}
+
+impl Flights {
+    /// The columns of `zyth.net.pack.aircraft()` (feet, knots, feet a minute; `flags` 1 on the
+    /// ground), one value per aircraft in `ids` order.
+    pub fn columns(self) -> any {
+        var lat: f64[] = []
+        var lon: f64[] = []
+        var alt: f64[] = []
+        var hdg: f64[] = []
+        var spd: f64[] = []
+        var vr: f64[] = []
+        var flags: i64[] = []
+        var age: f64[] = []
+        for f in self.flights {
+            lat.push(f.lat)
+            lon.push(f.lon)
+            alt.push(f.alt_ft)
+            hdg.push(f.track)
+            spd.push(f.speed_kt)
+            vr.push(f.vrate_fpm)
+            flags.push(if f.ground { 1 } else { 0 })
+            age.push(f.age)
+        }
+        return {"lat": lat, "lon": lon, "alt": alt, "heading": hdg, "speed": spd, "vrate": vr, "flags": flags, "age": age}
+    }
+}
+
+/// The number of a hex ICAO address ("a3befa"; a leading "~" marks a non-ICAO address, which
+/// is kept as the number with bit 24 set so it does not meet a real one). -1 when it is not hex.
+pub fn hex_id(s: str) -> i64 {
+    var t = s.trim().lower()
+    var extra = 0
+    if t.starts_with("~") {
+        t = t[1..]
+        extra = 1 << 24
+    }
+    if t.len() == 0 || t.len() > 6 { return -1 }
+    var n = 0
+    for c in t.chars() {
+        let d = "0123456789abcdef".find(c) ?? -1
+        if d < 0 { return -1 }
+        n = n * 16 + d
+    }
+    return n + extra
+}
+
+fn number(v: any) -> f64 {
+    let k = type_of(v)
+    if k == "int" || k == "float" { return v as f64 }
+    return 0.0 / 0.0
+}
+
+/// The aircraft in an answer (JSON text, or the value `json.parse` made of it).
+pub fn parse(answer: any, max_age: f64 = 60.0) -> Result<Flights, str> {
+    let v = if type_of(answer) == "str" { json.parse(answer)? } else { answer }
+    if type_of(v) != "map" { return Err("an ADS-B answer is a JSON object") }
+    let list = v.get("ac") ?? v.get("aircraft") ?? []
+    if type_of(list) != "list" { return Err("an ADS-B answer has a list `ac` or `aircraft`") }
+    let now = v.get("now") ?? v.get("ctime") ?? 0
+    // (adsb.lol gives `now` in milliseconds, readsb's aircraft.json in seconds)
+    var t = number(now)
+    if t > 100000000000.0 { t = t / 1000.0 }
+    var out: Flight[] = []
+    var ids: i64[] = []
+    var seen = set()
+    for a in list {
+        if type_of(a) != "map" { continue }
+        let lat = number(a.get("lat") ?? a.get("rr_lat"))
+        let lon = number(a.get("lon") ?? a.get("rr_lon"))
+        if !(lat == lat) || !(lon == lon) { continue }
+        let age = number(a.get("seen_pos") ?? a.get("seen") ?? 0)
+        if age == age && age > max_age { continue }
+        let id = hex_id(a.get("hex") ?? "")
+        if id < 0 || seen.contains(id) { continue }
+        seen.add(id)
+        let ab = a.get("alt_baro")
+        let ground = ab == "ground"
+        var alt = if ground { 0.0 } else { number(ab) }
+        if !(alt == alt) { alt = number(a.get("alt_geom")) }
+        let vr = number(a.get("baro_rate") ?? a.get("geom_rate"))
+        let track = number(a.get("track") ?? a.get("true_heading") ?? a.get("mag_heading"))
+        out.push(Flight { id: id, hex: (a.get("hex") ?? "").trim(), callsign: (a.get("flight") ?? "").trim(), lat: lat, lon: lon, alt_ft: alt, ground: ground, speed_kt: number(a.get("gs")), track: track, vrate_fpm: vr, kind: a.get("t") ?? "", reg: a.get("r") ?? "", age: if age == age { age } else { 0.0 } })
+        ids.push(id)
+    }
+    return Ok(Flights { flights: out, time: t, ids: ids })
+}
+
+/// The address of the aircraft within `nm` nautical miles of (lat, lon) at a service:
+/// "adsb.fi" (opendata.adsb.fi, at most 250 nm), "adsb.lol" (api.adsb.lol) or "airplanes.live"
+/// (it now asks for a key: give it in the request's headers yourself).
+pub fn point_url(service: str, lat: f64, lon: f64, nm: i64) -> str {
+    let r = nm.clamp(1, 250)
+    let la = round(lat, 4)
+    let lo = round(lon, 4)
+    if service == "adsb.lol" { return "https://api.adsb.lol/v2/point/{la}/{lo}/{r}" }
+    if service == "airplanes.live" { return "https://api.airplanes.live/v2/point/{la}/{lo}/{r}" }
+    return "https://opendata.adsb.fi/api/v2/lat/{la}/lon/{lo}/dist/{r}"
+}
+
+/// What a page shows of an aircraft: its callsign (or registration, or hex code) and its
+/// height as a flight level above 18,000 ft ("FL350") or in feet ("8,500 ft"), "GND" on the
+/// ground.
+pub fn label(f: Flight) -> str {
+    let name = if f.callsign != "" { f.callsign } else if f.reg != "" { f.reg } else { f.hex.upper() }
+    return "{name} {height(f.alt_ft, f.ground)}"
+}
+
+/// A height in feet as pilots say it: "FL350" from 18,000 ft up, "8,500 ft" below (to the
+/// nearest 100 ft), "GND" on the ground, "" when not known.
+pub fn height(alt_ft: f64, ground: bool = false) -> str {
+    if ground { return "GND" }
+    if !(alt_ft == alt_ft) { return "" }
+    if alt_ft >= 18000.0 { return "FL{round(alt_ft / 100.0) as i64}" }
+    let h = (round(alt_ft / 100.0) as i64) * 100
+    if h >= 1000 { return "{h / 1000},{pad3(h % 1000)} ft" }
+    return "{h} ft"
+}
+
+fn pad3(n: i64) -> str = if n < 10 { "00{n}" } else if n < 100 { "0{n}" } else { "{n}" }

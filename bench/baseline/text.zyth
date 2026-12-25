@@ -1,0 +1,15 @@
+fn main() {
+    var lines: str[] = []
+    for i in 0..100000 {
+        lines.push("{i},{i * 3},name{i % 97}")
+    }
+    var total = 0
+    var longest = ""
+    for line in lines {
+        let parts = line.split(",")
+        total += parts[1].parse_int() ?? 0
+        if parts[2].len() > longest.len() { longest = parts[2] }
+    }
+    print(total, longest, lines.join("\n").len())
+}
+main()

@@ -1,0 +1,44 @@
+// aviation.adsb (STATUS item 232) on invented answers in the readsb shape that adsb.lol and
+// adsb.fi give (`ac` / `aircraft`, `now` in milliseconds or seconds).
+use aviation.adsb.{parse, hex_id, point_url, label, height}
+
+const LOL: str = r"""{"ac":[
+ {"hex":"a1b2c3","type":"adsb_icao","flight":"ZYT123  ","r":"N12345","t":"B738","alt_baro":35000,"alt_geom":35425,"gs":452.3,"track":271.4,"baro_rate":-64,"lat":36.51,"lon":-75.12,"seen_pos":0.4},
+ {"hex":"a1b2c4","flight":"ZYT9    ","alt_baro":"ground","gs":3.1,"track":90.0,"lat":36.9,"lon":-76.2,"seen_pos":1.0},
+ {"hex":"~2b0e11","r":"N7Q","alt_baro":4500,"gs":120,"lat":36.0,"lon":-75.5},
+ {"hex":"a1b2c5","flight":"NOPOS","alt_baro":12000},
+ {"hex":"a1b2c6","flight":"OLD","alt_baro":12000,"lat":35.0,"lon":-75.0,"seen_pos":300.0},
+ {"hex":"a1b2c3","flight":"DUP","lat":1.0,"lon":1.0}
+],"msg":"No error","now":1798120163000,"total":6}"""
+
+@test
+fn reports_become_columns() {
+    let f = parse(LOL).unwrap()
+    assert(f.flights.len() == 3, "{f.flights.len()}")
+    assert(f.time == 1798120163.0)
+    let a = f.flights[0]
+    assert(a.id == 0xa1b2c3 && a.callsign == "ZYT123" && a.kind == "B738" && a.reg == "N12345" && a.alt_ft == 35000.0 && !a.ground)
+    assert(a.speed_kt == 452.3 && a.track == 271.4 && a.vrate_fpm == -64.0 && a.age == 0.4)
+    let g = f.flights[1]
+    assert(g.ground && g.alt_ft == 0.0 && !(g.vrate_fpm == g.vrate_fpm))
+    let c = f.columns()
+    assert(c["lat"] == [36.51, 36.9, 36.0] && c["flags"] == [0, 1, 0] && c["alt"][2] == 4500.0 && f.ids[2] == 0x2b0e11 + (1 << 24))
+}
+
+@test
+fn readsb_aircraft_json_in_seconds() {
+    let f = parse({"now": 1798120182.5, "aircraft": [{"hex": "abcdef", "lat": 1.5, "lon": 2.5, "alt_baro": 1200, "geom_rate": 640}]}).unwrap()
+    assert(f.time == 1798120182.5 && f.flights[0].vrate_fpm == 640.0 && f.ids == [0xabcdef])
+    assert(parse("[1, 2]").is_err() && parse("{\"ac\": 3}").is_err() && parse("not json").is_err())
+    assert(parse("{\"ac\": []}").unwrap().flights.len() == 0)
+}
+
+@test
+fn ids_addresses_and_labels() {
+    assert(hex_id("A3BEFA") == 0xa3befa && hex_id("~000001") == (1 << 24) + 1 && hex_id("xyz") == -1 && hex_id("") == -1 && hex_id("1234567") == -1)
+    assert(point_url("adsb.fi", 36.46512, -75.0451, 400) == "https://opendata.adsb.fi/api/v2/lat/36.4651/lon/-75.0451/dist/250")
+    assert(point_url("adsb.lol", 36.5, -75.0, 100) == "https://api.adsb.lol/v2/point/36.5/-75.0/100")
+    let f = parse(LOL).unwrap().flights
+    assert(label(f[0]) == "ZYT123 FL350" && label(f[1]) == "ZYT9 GND" && label(f[2]) == "N7Q 4,500 ft", "{label(f[2])}")
+    assert(height(950.0) == "1,000 ft" && height(17949.0) == "17,900 ft" && height(0.0 / 0.0) == "" && height(512.0) == "500 ft")
+}

@@ -89,6 +89,54 @@ struct V { @builtin(position) pos: vec4f, @location(0) p: vec3f }
 }
 """
 
+// the same drape for a picture of values (its red channel, 0..1, such as an r8 texture of
+// reflectivity) shown through a colour table (binding 4, [1, N] RGBA, `d.m.y` = N; entry k
+// holds value k / (N - 1)), blended between two pictures (`d.m.x`: 0 the first, 1 the second); a
+// colour's alpha comes from the table times the opacity
+const DRAPE_TABLE_WGSL: str = r"""
+struct U { vp: mat4x4f, rg: vec4f, rf: vec4f, uvt: vec4f, uvc: vec4f, light: vec4f, tint: vec4f, pu: vec4f }
+struct D { eye: vec4f, b: vec4f, k: vec4f, m: vec4f }
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<uniform> d: D;
+@group(0) @binding(2) var pic: texture_2d<f32>;
+@group(0) @binding(3) var smp: sampler;
+@group(0) @binding(4) var table: texture_2d<f32>;
+@group(0) @binding(5) var tsmp: sampler;
+@group(0) @binding(6) var pic2: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) p: vec3f }
+@vertex fn vs(@location(0) g: vec3f, @location(1) f: vec3f, @location(2) uv: vec2f, @location(3) n: vec3f) -> V {
+    let t = u.rg.w;
+    let w = mix(u.rg.xyz + g, u.rf.xyz + f, t);
+    var v: V;
+    v.pos = u.vp * vec4f(w, 1.0);
+    v.pos.z = v.pos.z - 4.8e-7 * v.pos.w;
+    v.p = d.eye.xyz + u.rg.xyz + g;
+    return v;
+}
+@fragment fn fs(v: V) -> @location(0) vec4f {
+    let p = v.p;
+    let lon = degrees(atan2(p.y, p.x));
+    let lat = degrees(atan2(p.z, length(p.xy) * (1.0 - d.k.z)));
+    var dl = lon - d.b.x;
+    if (d.k.x > 0.5) { dl = dl - floor(dl / 360.0) * 360.0; }
+    let x = dl / (d.b.z - d.b.x);
+    let y = (d.b.w - lat) / (d.b.w - d.b.y);
+    let a0 = textureSampleLevel(pic, smp, vec2f(x, y), 0.0).r;
+    let a1 = textureSampleLevel(pic2, smp, vec2f(x, y), 0.0).r;
+    let val = mix(a0, a1, d.m.x);
+    // (value 0 at the first entry's centre, 1 at the last's: entry k holds k / (N - 1), so an
+    // r8 code k reads entry k of a 256-entry table)
+    let c = textureSampleLevel(table, tsmp, vec2f((clamp(val, 0.0, 1.0) * (d.m.y - 1.0) + 0.5) / d.m.y, 0.5), 0.0);
+    let inside = x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0;
+    // (`fade` > 0: faded out towards a circle round the picture's middle, as a radar's range)
+    let r = length(vec2f(x, y) - vec2f(0.5, 0.5)) * 2.0;
+    let edge = select(1.0, 1.0 - smoothstep(1.0 - d.m.z, 1.0, r), d.m.z > 0.0);
+    let a = select(0.0, clamp(c.a, 0.0, 1.0) * d.k.y * edge, inside);
+    if (a <= 0.0) { discard; }
+    return vec4f(c.rgb, a);
+}
+"""
+
 /// A picture over longitudes and latitudes (a texture or a surface; row 0 at `bounds`' north
 /// edge, column 0 at its west edge) laid on a `Globe`. `wrap: true` when longitudes are taken
 /// round by 360 degrees to find the picture (a picture that goes all the way round, its east
@@ -107,9 +155,37 @@ pub struct Drape {
     wrap: bool,
     opacity: f64 = 1.0,
     premultiplied: bool = false,
+    /// a colour table for pictures of values (`Drape.values`): its pipeline, texture and
+    /// sampler; None for plain pictures
+    table_pipe: any = None,
+    table: any = None,
+    table_sampler: any = None,
+    table_size: i64 = 0,
+    /// pictures of values: above 0, they fade out over this share of the way from their
+    /// middle to a circle touching their edges (a radar's range), 0: drawn to their edges
+    fade: f64 = 0.0,
 }
 
 impl Drape {
+    /// A drape for pictures of values (the red channel, 0..1, such as an `r8` texture) shown
+    /// through a colour table: `table` is `scene3d.playback.palette(...)`'s tensor (or any
+    /// [N, 4] / [1, N, 4] of RGBA codes 0 to 255, sRGB colours, alpha 0 where nothing should
+    /// show), entry k for value k / (N - 1) (so an r8 code k reads entry k of a 256-entry
+    /// table: `palette(stops, -32.0, 96.0)` for reflectivity in 0.5 dB steps from -32 dBZ),
+    /// interpolated (`smooth`) or stepped. `draw(..., picture2:, mix:)` blends two pictures' values first (a radar loop
+    /// between two scans).
+    pub fn values(surface: any, bounds: f64[], table: any, opacity: f64 = 1.0, smooth: bool = true, filter: str = "linear") -> Drape {
+        var d = Drape.new(surface, bounds, wrap: Some(false), opacity: opacity, filter: filter)
+        let t = table.to(f32).reshape([-1, 4]) / 255.0
+        let n = t.shape[0]
+        d.table_pipe = surface.pipeline(gfx.shader(DRAPE_TABLE_WGSL), buffers: [["f32x3", "f32x3", "f32x2", "f32x3"]], depth: "test", cull: "none", blend: "alpha")
+        d.table = gfx.texture(t.reshape([1, n, 4]), format: "rgba8srgb")
+        d.table_size = n
+        d.table_sampler = gfx.sampler(filter: if smooth { "linear" } else { "nearest" }, wrap: ["clamp", "clamp", "clamp"])
+        d.uniforms = gfx.buffer([0.0] * 16)
+        return d
+    }
+
     pub fn new(surface: any, bounds: f64[] = [-180.0, -90.0, 180.0, 90.0], wrap: ?bool = None, opacity: f64 = 1.0, premultiplied: bool = false, filter: str = "linear") -> Drape {
         let full = abs(bounds[2] - bounds[0] - 360.0) < 0.000001
         let round = wrap ?? full
@@ -127,18 +203,23 @@ impl Drape {
     }
 
     /// Lay `picture` (a texture or surface) on the tiles `globe` drew in frame `f` for `cam`.
-    pub fn draw(mut self, f: any, cam: Camera, globe: Globe, picture: any) {
+    pub fn draw(mut self, f: any, cam: Camera, globe: Globe, picture: any, picture2: any = None, mix: f64 = 0.0) {
         let b = self.bounds
         let e = cam.eye
-        self.uniforms.write([e[0], e[1], e[2], 0.0, b[0], b[1], b[2], b[3], if self.wrap { 1.0 } else { 0.0 }, self.opacity, WGS84_E2, if self.premultiplied { 1.0 } else { 0.0 }])
+        let k4 = [if self.wrap { 1.0 } else { 0.0 }, self.opacity, WGS84_E2, if self.premultiplied { 1.0 } else { 0.0 }]
+        let valued = self.table != None
+        self.uniforms.write([e[0], e[1], e[2], 0.0, b[0], b[1], b[2], b[3]] + k4 + (if valued { [mix.clamp(0.0, 1.0), self.table_size as f64, self.fade, 0.0] } else { [] }))
+        let p2 = if picture2 == None { picture } else { picture2 }
+        let pipe = if valued { self.table_pipe } else { self.pipe }
+        let bind = if valued { [self.uniforms, picture, self.sampler, self.table, self.table_sampler, p2] } else { [self.uniforms, picture, self.sampler] }
         for k in globe.selected {
             let m = globe.meshes[k]
             let key = str(m.segments)
             if !self.indices.contains_key(key) { self.indices[key] = gfx.buffer(grid_indices(m.segments), type: "u32") }
-            f.draw(self.pipe, vertices: [m.vertices], indices: self.indices[key], bind: [m.uniforms, self.uniforms, picture, self.sampler])
+            f.draw(pipe, vertices: [m.vertices], indices: self.indices[key], bind: [m.uniforms] + bind)
         }
         for m in globe.caps {
-            f.draw(self.pipe, vertices: [m.vertices], indices: m.indices, bind: [m.uniforms, self.uniforms, picture, self.sampler])
+            f.draw(pipe, vertices: [m.vertices], indices: m.indices, bind: [m.uniforms] + bind)
         }
     }
 }

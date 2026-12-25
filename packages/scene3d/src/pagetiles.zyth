@@ -51,3 +51,66 @@ pub fn page_tiles(template: str, cache: str = "zyth-tiles", max_zoom: i64 = 19, 
     let wait = || { let _ = gfx.fetch_wait(0) }
     return TileSource { kind: "page", make: get, max_zoom: max_zoom, background: true, start: start, host: host, wait: wait }
 }
+
+// colours as 0..1 (a page's decoded tile comes as codes 0..255)
+fn unit(t: any) -> any = if t.numel() > 0 && t.max().item() > 1.5 { t / 255.0 } else { t }
+
+/// A day picture with a night picture's brightness in its alpha (`Globe.night`'s city lights):
+/// both tensors `[H, W, 3|4]` of 0..1, or pictures (`.tensor()` is taken); the night one is
+/// resized to the day one's size first when they differ. Gives `[H, W, 4]`.
+pub fn with_lights(day: any, night: any) -> any {
+    let d = if type_of(day).starts_with("tensor") { day } else { day.tensor() }
+    var nv = night
+    if !type_of(night).starts_with("tensor") {
+        if night.width != d.shape[1] || night.height != d.shape[0] { nv = night.resize(d.shape[1], d.shape[0]) }
+        nv = nv.tensor()
+    }
+    let n = unit(nv.to(f32))
+    let lum = (n[:, :, 0] * 0.3 + n[:, :, 1] * 0.5 + n[:, :, 2] * 0.2).clamp(0.0, 1.0)
+    let df = unit(d.to(f32))
+    return tensor.stack([df[:, :, 0], df[:, :, 1], df[:, :, 2], lum], axis: 2)
+}
+
+/// Two fetches of one tile (day and night pictures) looked at as one.
+pub struct PairFetch {
+    day: PageFetch,
+    night: PageFetch,
+}
+
+impl PairFetch {
+    pub fn is_done(self) -> bool = self.day.is_done() && self.night.is_done()
+    pub fn join(self) -> Result<any, any> {
+        let d = self.day.join()
+        let n = self.night.join()
+        return match d {
+            Ok(dv) => match n {
+                Ok(nv) => Ok(with_lights(dv, nv)),
+                // (no night picture there: no lights)
+                Err(_e) => Ok(with_lights(dv, tensor.zeros(1, 1, 3))),
+            },
+            Err(e) => Err(e),
+        }
+    }
+    pub fn cancel(self) {
+        self.day.cancel()
+        self.night.cancel()
+    }
+}
+
+/// Tiles from two URL templates fetched by the page, a day picture and a night picture (city
+/// lights, such as NASA's Black Marble) of the same tile, made into one tile with the night
+/// picture's brightness in its alpha for a `Globe` with `night: true` (STATUS item 232).
+pub fn lit_tiles(day: str, night: str, cache: str = "zyth-tiles", max_zoom: i64 = 19, subdomains: str[] = ["a", "b", "c"]) -> TileSource {
+    let url = |tpl: str, z: i64, x: i64, y: i64| -> str { return tile_url(tpl, Tile { z: z, x: x, y: y }, subdomains: subdomains) }
+    let get = |z: i64, x: i64, y: i64| -> Result<any, str> {
+        let d = gfx.fetch_image(url(day, z, x, y), cache: cache)
+        let n = gfx.fetch_image(url(night, z, x, y), cache: cache)
+        return Ok(with_lights(d, n))
+    }
+    let start = |z: i64, x: i64, y: i64| -> PairFetch {
+        return PairFetch { day: PageFetch { id: gfx.fetch_start(url(day, z, x, y), cache: cache) }, night: PageFetch { id: gfx.fetch_start(url(night, z, x, y), cache: cache) } }
+    }
+    let host = |z: i64, x: i64, y: i64| -> str { return host_of(url(day, z, x, y)) }
+    let wait = || { let _ = gfx.fetch_wait(0) }
+    return TileSource { kind: "page", make: get, max_zoom: max_zoom, background: true, start: start, host: host, wait: wait }
+}
